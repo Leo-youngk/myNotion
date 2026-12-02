@@ -24,6 +24,7 @@ import { blocksToMarkdown } from '../lib/workspaceLogic';
 import { api } from '../lib/api';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { ActionSheet } from './ActionSheet';
+import { NotionGlassSegmented } from './liquid-glass';
 
 interface SettingsViewProps {
   theme: ThemePreference;
@@ -213,50 +214,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Header */}
       <header
-        className="shrink-0 px-3 sm:px-5 pb-3 flex items-center justify-between border-b border-black/[0.06] dark:border-white/[0.07]"
-        style={{ paddingTop: 'calc(var(--safe-top) + 10px)' }}
+        data-ui-header
+        className="shrink-0 px-3.5 sm:px-5 pb-2.5 flex items-center justify-between border-b border-black/[0.06] dark:border-white/[0.07]"
+        style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
       >
         <button
           type="button"
           onClick={onClose}
           aria-label="返回"
-          className="h-10 px-1.5 rounded-xl flex items-center gap-0.5 text-[#777773] dark:text-[#ABA9A4] hover:text-[#272725] dark:hover:text-[#EBEBEB]"
+          className="notion-press h-10 px-1.5 -ml-1.5 rounded-xl flex items-center gap-0.5 text-[#787774] dark:text-[#ABA9A4] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
         >
-          <ChevronLeft className="w-5 h-5" />
-          <span className="text-[16px] font-semibold text-[#272725] dark:text-[#EBEBEB]">设置</span>
+          <ChevronLeft className="w-[21px] h-[21px]" strokeWidth={1.95} />
+          <span className="text-[16px] font-semibold text-[#191919] dark:text-[#EBEBEB]">设置</span>
         </button>
       </header>
 
       {/* Scrollable Settings Sections */}
-      <main className="notion-scroll flex-1 px-4 sm:px-6 py-5">
-        <div className="max-w-[640px] mx-auto space-y-7 pb-12">
-          {/* 1. Theme & Appearance */}
+      <main
+        className="notion-scroll flex-1 px-4 sm:px-6 pt-5"
+        style={{ paddingBottom: 'calc(var(--safe-bottom) + 32px)' }}
+      >
+        <div className="max-w-[640px] mx-auto space-y-7 pb-8">
+          {/* 1. Theme & Appearance — Sliding Liquid Glass Droplet Lens */}
           <section aria-label="外观与主题">
-            <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-2.5 px-1">
+            <h2 className="text-[13.5px] font-medium text-[#787774] dark:text-[#8E8C87] mb-2.5 px-1">
               外观与主题
             </h2>
-            <div className="grid grid-cols-3 gap-2 p-1 rounded-2xl bg-[#F4F4F3] dark:bg-[#2B2B29]">
-              {[
-                { id: 'system' as const, label: '跟随系统', icon: <Monitor className="w-4 h-4" /> },
-                { id: 'dark' as const, label: '深色模式', icon: <Moon className="w-4 h-4" /> },
-                { id: 'light' as const, label: '浅色模式', icon: <Sun className="w-4 h-4" /> },
-              ].map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => onChangeTheme(opt.id)}
-                  aria-pressed={theme === opt.id}
-                  className={`h-11 rounded-xl flex items-center justify-center gap-1.5 text-[14px] font-medium transition-colors whitespace-nowrap ${
-                    theme === opt.id
-                      ? 'bg-[#FFFFFF] dark:bg-[#373735] text-[#272725] dark:text-[#EBEBEB] shadow-sm'
-                      : 'text-[#777773] dark:text-[#ABA9A4]'
-                  }`}
-                >
-                  {opt.icon}
-                  <span>{opt.label}</span>
-                </button>
-              ))}
-            </div>
+            <NotionGlassSegmented<ThemePreference>
+              ariaLabel="外观与主题"
+              value={theme}
+              onChange={onChangeTheme}
+              options={[
+                { value: 'system', label: '跟随系统', icon: <Monitor className="w-4 h-4" /> },
+                { value: 'dark', label: '深色模式', icon: <Moon className="w-4 h-4" /> },
+                { value: 'light', label: '浅色模式', icon: <Sun className="w-4 h-4" /> },
+              ]}
+            />
           </section>
 
           {/* 2. PWA Installation (Mandatory per pwa-integration skill) */}

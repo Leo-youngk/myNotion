@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
@@ -100,10 +101,12 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
     }
   };
 
-  return (
+  const rootTarget = typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
+  const bar = (
     <div
-      className="sm:hidden fixed inset-x-0 z-30 bg-[#F7F7F5]/95 dark:bg-[#232321]/95 backdrop-blur-xl border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
-      style={{ bottom: 'var(--safe-bottom)' }}
+      data-glass-skip=""
+      className="sm:hidden absolute inset-x-0 bottom-0 z-[150] bg-[#F7F7F5]/96 dark:bg-[#232321]/96 backdrop-blur-xl border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
+      style={{ paddingBottom: 'var(--safe-bottom)' }}
       onMouseDown={keepFocus}
     >
       {/* Optional compact sub-tray for '+' (Insert) or 'Aa' (Turn into) */}
@@ -366,4 +369,5 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
       </div>
     </div>
   );
+  return rootTarget ? createPortal(bar, rootTarget) : bar;
 };

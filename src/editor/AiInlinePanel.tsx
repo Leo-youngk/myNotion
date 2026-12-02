@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { TextSelection } from '@tiptap/pm/state';
 import { motion } from 'motion/react';
 import {
@@ -409,21 +410,23 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   );
 
   const showMenu = menu.length > 0 && (!isMobile || phase === 'result' || showPresetsOnMobile || Boolean(input.trim()));
+  const rootTarget = isMobile && typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
 
-  return (
+  const panel = (
     <motion.div
       ref={panelRef}
+      data-glass-skip=""
       initial={{ opacity: 0, y: 12, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={NOTION_SPRINGS.actionSheet}
-      className={`notion-ai-panel z-40 ${
+      className={`notion-ai-panel ${
         isMobile
-          ? 'fixed inset-x-0 px-2.5 pt-2 pb-2 rounded-t-[20px] bg-white/96 dark:bg-[#232321]/96 backdrop-blur-2xl border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-8px_36px_rgba(0,0,0,0.14)] max-h-[62vh] flex flex-col'
-          : 'absolute left-0 right-0'
+          ? 'absolute inset-x-0 bottom-0 z-[170] px-2.5 pt-2.5 rounded-t-[22px] bg-white/97 dark:bg-[#232321]/97 backdrop-blur-2xl border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-8px_36px_rgba(0,0,0,0.14)] max-h-[64%] flex flex-col'
+          : 'absolute left-0 right-0 z-40'
       }`}
       style={
         isMobile
-          ? { bottom: 'var(--safe-bottom)' }
+          ? { paddingBottom: 'max(8px, var(--safe-bottom))' }
           : { top: session.top }
       }
       onMouseDown={(e) => e.stopPropagation()}
@@ -602,4 +605,6 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
       )}
     </motion.div>
   );
+
+  return rootTarget ? createPortal(panel, rootTarget) : panel;
 };

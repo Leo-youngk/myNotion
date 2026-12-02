@@ -5,6 +5,7 @@ import { api } from '../lib/api';
 import { splitHighlightSegments } from '../lib/workspaceLogic';
 import { usePersistedScroll } from '../lib/hooks';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
+import { GlassLayer, NOTION_BACKDROP_SELECTOR, NOTION_FIELD_OPTICS, NOTION_SKIP_SELECTOR } from './liquid-glass';
 
 interface SearchViewProps {
   initialQuery: string;
@@ -106,34 +107,52 @@ export const SearchView: React.FC<SearchViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#191919]">
-      {/* Header matching PDF p.6 Global Search */}
+    <div
+      data-glass-backdrop=""
+      className="flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#191919]"
+    >
+      {/* Header */}
       <header
-        className="shrink-0 px-3 sm:px-5 pb-3 border-b border-black/[0.06] dark:border-white/[0.07]"
-        style={{ paddingTop: 'calc(var(--safe-top) + 10px)' }}
+        data-ui-header
+        className="shrink-0 px-3.5 sm:px-5 pb-2.5 border-b border-black/[0.06] dark:border-white/[0.07]"
+        style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
       >
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center justify-between mb-2.5">
           <button
             type="button"
             onClick={onClose}
             aria-label="返回"
-            className="h-10 px-1.5 rounded-xl flex items-center gap-0.5 text-[#777773] dark:text-[#ABA9A4] hover:text-[#272725] dark:hover:text-[#EBEBEB]"
+            className="notion-press h-10 px-1.5 -ml-1.5 rounded-xl flex items-center gap-0.5 text-[#787774] dark:text-[#ABA9A4] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
           >
-            <ChevronLeft className="w-5 h-5" />
-            <span className="text-[16px] font-medium text-[#272725] dark:text-[#EBEBEB]">搜索</span>
+            <ChevronLeft className="w-[21px] h-[21px]" strokeWidth={1.95} />
+            <span className="text-[16px] font-semibold text-[#191919] dark:text-[#EBEBEB]">搜索</span>
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="h-10 px-3 rounded-xl text-[15px] text-[#777773] dark:text-[#ABA9A4] hover:text-[#272725] dark:hover:text-[#EBEBEB]"
+            className="notion-press h-10 px-2.5 rounded-xl text-[15px] text-[#787774] dark:text-[#ABA9A4] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
           >
             取消
           </button>
         </div>
 
-        {/* Search Input */}
-        <div className="notion-glass-field relative flex items-center h-11 rounded-full">
-          <Search className="w-[18px] h-[18px] absolute z-[2] left-3.5 text-[#777773] dark:text-[#8E8C87] pointer-events-none" />
+        {/* Liquid Glass Search Input */}
+        <div
+          data-glass-host=""
+          data-glass-static=""
+          className="notion-glass-field overflow-visible relative flex items-center h-11 rounded-full"
+        >
+          <GlassLayer
+            material="clear"
+            tint={0.86}
+            blur={10}
+            backdrop={NOTION_BACKDROP_SELECTOR}
+            except={NOTION_SKIP_SELECTOR}
+            swell={false}
+            pull={false}
+            optics={NOTION_FIELD_OPTICS}
+          />
+          <Search className="w-[18px] h-[18px] absolute z-10 left-3.5 text-[#787774] dark:text-[#8E8C87] pointer-events-none" />
           <input
             type="text"
             role="searchbox"
@@ -142,14 +161,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
             autoFocus
             placeholder="搜索页面标题、正文或对话…"
             aria-label="搜索工作区"
-            className="w-full h-11 pl-10 pr-10 rounded-full bg-transparent text-[#272725] dark:text-[#EBEBEB] placeholder:text-[#777773] dark:placeholder:text-[#8E8C87] focus:outline-none"
+            className="relative z-10 w-full h-11 pl-10 pr-10 rounded-full bg-transparent text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8E8C87] focus:outline-none"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery('')}
               aria-label="清除搜索词"
-              className="absolute z-[2] right-2 w-8 h-8 rounded-full flex items-center justify-center text-[#777773] dark:text-[#ABA9A4]"
+              className="absolute z-10 right-2 w-8 h-8 rounded-full flex items-center justify-center text-[#787774] dark:text-[#ABA9A4]"
             >
               <X className="w-4 h-4" />
             </button>
@@ -171,8 +190,8 @@ export const SearchView: React.FC<SearchViewProps> = ({
               onClick={() => setFilter(tab.id)}
               className={`pb-1.5 text-[14.5px] font-medium border-b-2 transition-colors whitespace-nowrap ${
                 filter === tab.id
-                  ? 'border-[#272725] dark:border-[#EBEBEB] text-[#272725] dark:text-[#EBEBEB]'
-                  : 'border-transparent text-[#777773] dark:text-[#8E8C87] hover:text-[#272725] dark:hover:text-[#EBEBEB]'
+                  ? 'border-[#191919] dark:border-[#EBEBEB] text-[#191919] dark:text-[#EBEBEB]'
+                  : 'border-transparent text-[#787774] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB]'
               }`}
             >
               {tab.label}
@@ -185,7 +204,8 @@ export const SearchView: React.FC<SearchViewProps> = ({
       <main
         ref={scrollRef}
         onScroll={persistScroll}
-        className="notion-scroll flex-1 px-3 sm:px-5 py-3"
+        className="notion-scroll flex-1 px-3 sm:px-5 pt-3"
+        style={{ paddingBottom: 'calc(var(--safe-bottom) + 24px)' }}
       >
         {!query.trim() ? (
           <div>

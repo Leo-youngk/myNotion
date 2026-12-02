@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useDragControls, type PanInfo } from 'motion/react';
 import { X } from 'lucide-react';
 import { NOTION_SPRINGS } from '../lib/motion';
@@ -24,11 +25,14 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+
   useEffect(() => {
     if (!open) return;
     const focusWas = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const frame = requestAnimationFrame(() => {
-      dialog.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+      const autoInput = dialog.current?.querySelector<HTMLElement>('[autofocus], input, textarea');
+      if (autoInput) autoInput.focus({ preventScroll: true });
+      else dialog.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
     });
     const onKeyDown = (e: KeyboardEvent) => {
       const top = Array.from(document.querySelectorAll('[aria-modal=true]')).at(-1);
@@ -43,17 +47,21 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
   }, [open]);
 
   const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
-    if (info.offset.y > 88 || info.velocity.y > 420) {
+    if (info.offset.y > 84 || info.velocity.y > 400) {
       onClose();
     }
   };
 
-  return (
+  const portalTarget = typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
+  if (!portalTarget) return null;
+
+  return createPortal(
     <AnimatePresence>
       {open && (
         <div
           ref={dialog}
-          className="absolute inset-0 z-50 flex items-end sm:items-center justify-center"
+          data-glass-skip=""
+          className="absolute inset-0 z-[220] flex items-end sm:items-center justify-center sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label={title || '操作菜单'}
@@ -63,13 +71,13 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
-            className="absolute inset-0 bg-black/40"
+            className="absolute inset-0 bg-black/36 dark:bg-black/55 backdrop-blur-[2px]"
             onClick={onClose}
           />
           <motion.div
-            initial={{ y: '100%', opacity: 0.85 }}
+            initial={{ y: '100%', opacity: 0.9 }}
             animate={{ y: 0, opacity: 1 }}
-            exit={{ y: '100%', opacity: 0.7 }}
+            exit={{ y: '100%', opacity: 0.78 }}
             transition={NOTION_SPRINGS.actionSheet}
             drag="y"
             dragListener={false}
@@ -77,24 +85,27 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
             dragConstraints={{ top: 0, bottom: 0 }}
             dragElastic={{ top: 0.04, bottom: 0.38 }}
             onDragEnd={handleDragEnd}
-            className={`relative z-10 w-full ${maxWidthClass} max-h-[84%] flex flex-col rounded-t-[24px] sm:rounded-[20px] bg-[#FFFFFF] dark:bg-[#262624] border-t sm:border border-black/[0.08] dark:border-white/[0.09] shadow-2xl overflow-hidden`}
-            style={{ paddingBottom: 'calc(var(--safe-bottom) + 8px)' }}
+            className={`relative z-10 w-full ${maxWidthClass} max-h-[85%] flex flex-col rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF]/98 dark:bg-[#252523]/98 backdrop-blur-2xl border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
+            style={{ paddingBottom: 'var(--sheet-bottom)' }}
           >
             {/* Mobile iOS drag grabber */}
-            <div onPointerDown={(event) => controls.start(event)} className="sm:hidden flex justify-center pt-2.5 pb-1 touch-none cursor-grab active:cursor-grabbing">
-              <div className="w-9 h-1 rounded-full bg-black/15 dark:bg-white/22" />
+            <div
+              onPointerDown={(event) => controls.start(event)}
+              className="sm:hidden flex justify-center pt-2.5 pb-1 touch-none cursor-grab active:cursor-grabbing"
+            >
+              <div className="w-9 h-[4.5px] rounded-full bg-black/[0.16] dark:bg-white/[0.22]" />
             </div>
 
             {(title || subtitle) && (
-              <div className="px-4 pt-2.5 pb-3 flex items-center justify-between gap-3 border-b border-black/[0.06] dark:border-white/[0.07]">
+              <div className="px-4 pt-2 pb-3 flex items-center justify-between gap-3 border-b border-black/[0.06] dark:border-white/[0.07]">
                 <div className="min-w-0">
                   {title && (
-                    <h2 className="text-[16px] font-semibold text-[#272725] dark:text-[#EBEBEB] truncate">
+                    <h2 className="text-[16px] font-semibold text-[#191919] dark:text-[#EBEBEB] truncate">
                       {title}
                     </h2>
                   )}
                   {subtitle && (
-                    <p className="text-[12.5px] text-[#777773] dark:text-[#ABA9A4] truncate mt-0.5">
+                    <p className="text-[12.5px] text-[#787774] dark:text-[#9B9A97] truncate mt-0.5">
                       {subtitle}
                     </p>
                   )}
@@ -103,9 +114,9 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
                   type="button"
                   onClick={onClose}
                   aria-label="关闭弹窗"
-                  className="notion-press shrink-0 w-9 h-9 rounded-full flex items-center justify-center text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                  className="notion-press shrink-0 w-8 h-8 rounded-full bg-black/[0.045] dark:bg-white/[0.07] flex items-center justify-center text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.08] dark:hover:bg-white/[0.12]"
                 >
-                  <X className="w-[18px] h-[18px]" />
+                  <X className="w-4 h-4" strokeWidth={2.1} />
                 </button>
               </div>
             )}
@@ -114,6 +125,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+    </AnimatePresence>,
+    portalTarget
   );
 };

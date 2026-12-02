@@ -2,16 +2,15 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="mynotion-release" content="2.0.0" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="mynotion-release" content="2.1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
     <title>Notion 个人 AI 工作台</title>
     <meta name="description" content="个人 AI 知识工作台 — 高度复刻 Notion iOS 界面与交互体验，支持无限层级块编辑、全栈持久化与可执行页面读写工具的个人 AI Agent。" />
     <meta property="og:title" content="Notion 个人 AI 工作台" />
     <meta property="og:description" content="个人 AI 知识工作台 — 高度复刻 Notion iOS 界面与交互体验，支持无限层级块编辑、全栈持久化与可执行页面读写工具的个人 AI Agent。" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#191919" media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)" />
+    <meta id="mynotion-theme-color" name="theme-color" content="#F9F9F8" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -24,11 +23,13 @@
           var saved = localStorage.getItem('notion_pwa_theme') || 'system';
           var isDark = saved === 'dark' || (saved === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
           document.documentElement.classList.toggle('dark', isDark);
+          var meta = document.getElementById('mynotion-theme-color');
+          if (meta) meta.setAttribute('content', isDark ? '#191919' : '#F9F9F8');
         } catch (e) {}
       })();
     </script>
   </head>
-  <body class="bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB] antialiased selection:bg-[#2383E2]/25">
+  <body class="bg-[#F9F9F8] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB] antialiased selection:bg-[#2383E2]/25">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

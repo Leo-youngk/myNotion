@@ -101,21 +101,26 @@ export const ChatsView = memo(function ChatsView({
     <div
       ref={scrollRef}
       onScroll={onScroll}
-      className="notion-scroll flex-1 px-3 sm:px-4 pb-28"
-      style={{ paddingTop: 'calc(var(--safe-top) + 64px)' }}
+      className="notion-scroll flex-1 px-3 sm:px-4"
+      style={{
+        paddingTop: 'calc(var(--safe-top) + 60px)',
+        paddingBottom: 'calc(var(--dock-bottom) + 74px)',
+      }}
     >
       {/* Agents section — strictly Personal AI + All Personal Agents (Video 00:01) */}
-      <section aria-label="代理" className="mb-4">
-        <div className="px-2.5 py-1 notion-ui-small font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
+      <section aria-label="代理" className="mb-5">
+        <div className="px-2.5 py-1 text-[13px] font-medium tracking-[0.01em] text-[#8A8985] dark:text-[#8E8C87]">
           代理
         </div>
         <div>
           <button
             type="button"
             onClick={() => onStartNewChat(defaultAgent?.id)}
-            className="notion-row w-full min-h-[40px] md:min-h-[36px] px-2.5 py-1 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[42px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
           >
-            <NotionAiAvatar size={23} className="shrink-0" />
+            <span className="shrink-0 w-6 h-6 flex items-center justify-center">
+              <NotionAiAvatar size={23} className="shrink-0" />
+            </span>
             <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
               {defaultAgent?.name || 'Notion AI'}
             </span>
@@ -124,9 +129,9 @@ export const ChatsView = memo(function ChatsView({
           <button
             type="button"
             onClick={() => setShowAllAgents(true)}
-            className="notion-row w-full min-h-[40px] md:min-h-[36px] px-2.5 py-1 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[42px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
           >
-            <span className="w-[23px] h-[23px] flex items-center justify-center text-[#8F8E8A] dark:text-[#ABA9A4]">
+            <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[#8A8985] dark:text-[#ABA9A4]">
               <NotionAllAgentsIcon className="w-[18px] h-[18px]" />
             </span>
             <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB]">所有代理</span>
@@ -136,25 +141,26 @@ export const ChatsView = memo(function ChatsView({
 
       {/* Date-grouped conversation history (clean list rows, NO cards - Video 00:01, 01:55) */}
       {grouped.length === 0 ? (
-        <p className="px-3 py-8 text-[14.5px] text-[#8F8E8A] dark:text-[#8F8D88]">
+        <p className="px-3 py-8 text-[14.5px] text-[#8A8985] dark:text-[#8E8C87]">
           还没有对话记录，点击下方“万事问 AI”开始新会话。
         </p>
       ) : (
         grouped.map((group) => (
-          <section key={group.key} aria-label={group.label} className="mb-4">
-            <div className="px-2.5 py-1 notion-ui-small font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
+          <section key={group.key} aria-label={group.label} className="mb-5">
+            <div className="px-2.5 py-1 text-[13px] font-medium tracking-[0.01em] text-[#8A8985] dark:text-[#8E8C87]">
               {group.label}
             </div>
             <div>
               {group.threads.map((thread) => {
                 const isSelected = activeThreadId === thread.id;
+                const untitled = !thread.title.trim() || thread.title === '新对话';
                 return (
                   <div
                     key={thread.id}
-                    className={`group flex items-center min-h-[40px] md:min-h-[36px] rounded-[10px] transition-colors ${
+                    className={`group flex items-center min-h-[42px] md:min-h-[36px] rounded-[11px] transition-colors ${
                       isSelected
-                        ? 'bg-black/[0.055] dark:bg-white/[0.08]'
-                        : 'hover:bg-black/[0.038] dark:hover:bg-white/[0.045]'
+                        ? 'bg-black/[0.06] dark:bg-white/[0.085]'
+                        : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
                     }`}
                     onTouchStart={() => startLongPress(thread)}
                     onTouchEnd={cancelLongPress}
@@ -174,13 +180,19 @@ export const ChatsView = memo(function ChatsView({
                         e.preventDefault();
                         setActionThread(thread);
                       }}
-                      className="notion-row flex-1 min-w-0 min-h-[40px] md:min-h-[36px] px-2.5 py-1 flex items-center gap-2 text-left rounded-lg"
+                      className="notion-row flex-1 min-w-0 min-h-[42px] md:min-h-[36px] px-2.5 py-1.5 flex items-center gap-2 text-left rounded-[11px]"
                     >
                       {thread.pinned && (
-                        <Pin className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A] dark:text-[#ABA9A4]" />
+                        <Pin className="w-3.5 h-3.5 shrink-0 text-[#8A8985] dark:text-[#ABA9A4]" />
                       )}
-                      <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
-                        {thread.title}
+                      <span
+                        className={`notion-ui-text truncate ${
+                          untitled
+                            ? 'text-[#9B9A97] dark:text-[#6E6D69]'
+                            : 'text-[#191919] dark:text-[#EBEBEB]'
+                        }`}
+                      >
+                        {thread.title.trim() || '新对话'}
                       </span>
                     </button>
 
@@ -191,7 +203,7 @@ export const ChatsView = memo(function ChatsView({
                         setActionThread(thread);
                       }}
                       aria-label={`更多操作：${thread.title}`}
-                      className="hidden sm:flex shrink-0 w-8 h-8 mr-1 rounded-lg items-center justify-center text-[#8F8E8A] dark:text-[#8E8C87] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
+                      className="notion-press shrink-0 w-8 h-8 mr-1 rounded-lg flex items-center justify-center text-[#C0BFBA] dark:text-[#656460] sm:text-[#8F8E8A] dark:sm:text-[#8E8C87] sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
                     >
                       <MoreHorizontal className="w-[16px] h-[16px]" />
                     </button>

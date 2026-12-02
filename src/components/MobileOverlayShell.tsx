@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { animate, motion, motionValue, useMotionValue, useTransform, type MotionValue } from 'motion/react';
 import { NOTION_SPRINGS } from '../lib/motion';
+import { getViewportRect } from '../lib/viewport';
 
 export interface ModalPullHandlers {
   onTouchStart: (e: React.TouchEvent) => void;
@@ -64,7 +65,7 @@ export function dismissLayer(layer: LayerMotion, presentation: Presentation): Pr
 /** Dimming scrim + parallax a layer receives from whatever is presented above it. */
 export const COVER_PARALLAX_PERCENT = 24;
 export function coveredScrimOpacity([push, modal]: number[]): number {
-  return push * 0.12 + modal * 0.22;
+  return push * 0.12 + modal * 0.24;
 }
 
 interface MobileOverlayShellProps {
@@ -75,14 +76,15 @@ interface MobileOverlayShellProps {
   isTop: boolean;
   /** Animate from dismissed to presented on mount (false when re-mounting an already-open layer). */
   animateIn: boolean;
-  /** Mount heavy content a beat later (layer revealed while another transition is still running). */
   zIndex: number;
   /** Called after an interactive dismiss gesture has finished animating out. */
   onGestureDismissed: () => void;
   children: (modalPullHandlers: ModalPullHandlers) => React.ReactNode;
 }
 
-const EDGE_ZONE_PX = 36;
+const EDGE_ZONE_PX = 38;
+const SHEET_RADIUS = 32;
+const SHEET_CONTENT_INSET = 10;
 
 function clamp(v: number, min: number, max: number) {
   return Math.min(max, Math.max(min, v));
@@ -112,37 +114,16 @@ function useVelocityTracker() {
   };
 }
 
-function defaultModalOrigin(): RectLike {
-  const vw = window.innerWidth || 390;
-  const vh = window.innerHeight || 844;
-  const side = 16 + 46 + 10;
-  return { x: side, y: vh - 34 - 12 - 46, width: Math.max(120, vw - side * 2), height: 46 };
-}
-
-/** Corner radius of the resting AI sheet's top edge (Video 00:18: ~38 px at the recording's scale). */
-const SHEET_RADIUS = 34;
-/** Space between the sheet's top edge and its header (Video 00:18: header capsule ~18 pt below). */
-const SHEET_CONTENT_INSET = 8;
-
-/**
- * Where the sheet's top edge rests: 6 px into the status-bar inset (Notion's card sits just under
- * the Dynamic Island), at least 12 px when there is no inset (Safari tab, desktop emulation).
- */
-function measureSheetTop(): number {
-  const probe = document.createElement('div');
-  probe.style.cssText =
-    'position:fixed;left:0;width:0;height:0;visibility:hidden;pointer-events:none;top:max(12px, calc(env(safe-area-inset-top, 0px) - 6px))';
-  document.body.appendChild(probe);
-  const top = probe.getBoundingClientRect().top;
-  probe.remove();
-  return Number.isFinite(top) && top > 0 ? top : 12;
+function defaultModalOrigin(vw: number, vh: number, safeBottom: number): RectLike {
+  const side = 16 + 48 + 10;
+  const dockBottom = Math.max(12, safeBottom - 14);
+  return { x: side, y: vh - dockBottom - 48, width: Math.max(120, vw - side * 2), height: 48 };
 }
 
 /**
  * Native iOS navigation layer.
  * - 'push': slides in from the right; 1:1 left-edge swipe-back with live parallax of the layer below.
- * - 'modal': iOS zoom transition out of the dock pill; drag the card in any direction to shrink it,
- *   release to fly back into the pill or spring back (Video 02:01-02:07).
+ * - 'modal': iOS zoom transition out of the dock pill; rests cleanly below the Dynamic Island safe area.
  */
 export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   presentation,
@@ -163,32 +144,29 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const onGestureDismissedRef = useRef(onGestureDismissed);
   onGestureDismissedRef.current = onGestureDismissed;
 
-  // Zoom geometry is captured once per layer; the viewport doesn't change mid-transition.
-  // The card rests as an iOS sheet: just under the status bar, the dimmed layer showing above it
-  // (Video 00:16-00:18, 02:01).
+  // Measure true full-screen rect via getViewportRect() so iOS Standalone PWA never misaligns zoom targets.
   const geometryRef = useRef<{ vw: number; vh: number; top: number; ox: number; oy: number; s0: number } | null>(null);
   if (!geometryRef.current) {
-    const vw = window.innerWidth || 390;
-    const vh = window.innerHeight || 844;
-    const top = presentation === 'modal' ? measureSheetTop() : 0;
-    const o = origin || defaultModalOrigin();
+    const vp = getViewportRect();
+    const vw = vp.width;
+    const vh = vp.height;
+    const top = presentation === 'modal' ? Math.max(14, vp.safeTop + 4) : 0;
+    const o = origin || defaultModalOrigin(vw, vh, vp.safeBottom);
     geometryRef.current = {
       vw,
       vh,
       top,
       ox: o.x + o.width / 2 - vw / 2,
       oy: o.y + o.height / 2 - (top + (vh - top) / 2),
-      s0: clamp(o.width / vw, 0.22, 0.92),
+      s0: clamp(o.width / vw, 0.24, 0.92),
     };
   }
 
   useEffect(() => {
     if (animateIn && progress.get() < 1) void presentLayer(layer, presentation);
-    // Mount-only: the entry decides once whether it animates in.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // coverage = how opaque this layer is for the one underneath.
   useEffect(() => {
     const update = () => {
       const p = progress.get();
@@ -222,7 +200,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     [progress, dragShrink],
     ([p, k]: number[]) => (g.s0 + (1 - g.s0) * p) * (1 - k * p)
   );
-  const modalOpacity = useTransform(progress, (p) => clamp(p / 0.28, 0, 1));
+  const modalOpacity = useTransform(progress, (p) => clamp(p / 0.26, 0, 1));
   const modalRadius = useTransform([progress, dragShrink], ([p, k]: number[]) => {
     const r = clamp((1 - p) * 5 + k * 10, 0, 1) * 42;
     const t = Math.max(SHEET_RADIUS, r);
@@ -233,11 +211,13 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const edgeRef = useRef<{ startX: number; startY: number; active: boolean; lockedOut: boolean } | null>(null);
 
   const onPushTouchStart = (e: React.TouchEvent) => {
-    // A second finger (or a lost touchend) must never leave the layer stuck half-way.
     if (edgeRef.current?.active) onPushTouchEnd();
     if (presentation !== 'push' || !isTop || dismissingRef.current || e.touches.length !== 1) return;
     const t = e.touches[0];
-    if (t.clientX > EDGE_ZONE_PX || (e.target as Element).closest('input, textarea, [contenteditable], table, pre, [draggable="true"]')) {
+    if (
+      t.clientX > EDGE_ZONE_PX ||
+      (e.target as Element).closest('input, textarea, [contenteditable], table, pre, [draggable="true"]')
+    ) {
       edgeRef.current = null;
       return;
     }
@@ -271,7 +251,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     if (!st || !st.active || dismissingRef.current) return;
     const { vx } = tracker.velocity();
     const travelled = 1 - progress.get();
-    const shouldDismiss = vx > 480 || (travelled > 0.33 && vx > -240);
+    const shouldDismiss = vx > 460 || (travelled > 0.32 && vx > -220);
     if (shouldDismiss) {
       dismissingRef.current = true;
       animate(progress, 0, {
@@ -294,7 +274,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     if (!st || !st.active || dismissingRef.current) return;
     const { vy } = tracker.velocity();
     const pulled = dragY.get();
-    if (vy > 560 || (pulled > 96 && vy > -200)) {
+    if (vy > 520 || (pulled > 92 && vy > -200)) {
       dismissingRef.current = true;
       animate(progress, 0, {
         ...NOTION_SPRINGS.iosZoom,
@@ -353,6 +333,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const scrim = (
     <motion.div
       aria-hidden="true"
+      data-glass-skip=""
       style={{ opacity: scrimOpacity }}
       className="pointer-events-none absolute inset-0 z-[70] bg-black"
     />
@@ -364,20 +345,28 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     return (
       <motion.div
         inert={!isTop}
+        data-glass-backdrop=""
         style={{
           zIndex,
-          top: g.top,
-          height: `calc(100% - ${g.top}px)`,
+          top: 'var(--modal-sheet-top)',
+          bottom: 0,
           x: modalX,
           y: modalY,
           scale: modalScale,
           opacity: modalOpacity,
           borderRadius: modalRadius,
-          // Content inside the sheet starts below its own rounded top, not below the status bar.
           ['--safe-top' as string]: `${SHEET_CONTENT_INSET}px`,
         }}
-        className="absolute inset-x-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] shadow-[0_24px_64px_rgba(0,0,0,0.20)]"
+        className="absolute inset-x-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] ring-1 ring-black/[0.06] dark:ring-white/[0.09] shadow-[0_-4px_32px_rgba(0,0,0,0.14),0_24px_64px_rgba(0,0,0,0.22)]"
       >
+        {/* Subtle iOS sheet drag indicator */}
+        <div
+          aria-hidden="true"
+          data-glass-skip=""
+          className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center"
+        >
+          <div className="w-9 h-1 rounded-full bg-black/[0.12] dark:bg-white/[0.18]" />
+        </div>
         {content}
         {scrim}
       </motion.div>
@@ -387,6 +376,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   return (
     <motion.div
       inert={!isTop}
+      data-glass-backdrop=""
       onTouchStart={onPushTouchStart}
       onTouchMove={onPushTouchMove}
       onTouchEnd={onPushTouchEnd}
@@ -395,7 +385,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         animate(progress, 1, NOTION_SPRINGS.iosSnapBack);
       }}
       style={{ zIndex, height: '100%', x: pushX }}
-      className="absolute inset-x-0 top-0 flex flex-col bg-[#FFFFFF] dark:bg-[#191919] shadow-[-10px_0_30px_rgba(0,0,0,0.14)] dark:shadow-[-12px_0_36px_rgba(0,0,0,0.5)]"
+      className="absolute inset-x-0 top-0 flex flex-col bg-[#FFFFFF] dark:bg-[#191919] border-l border-black/[0.05] dark:border-white/[0.06] shadow-[-12px_0_34px_rgba(0,0,0,0.12)] dark:shadow-[-14px_0_40px_rgba(0,0,0,0.52)]"
     >
       {content}
       {scrim}

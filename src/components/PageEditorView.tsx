@@ -29,6 +29,9 @@ import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
+import { rectOf } from './FloatingDock';
+import type { RectLike } from './MobileOverlayShell';
+import { NotionGlassButton } from './liquid-glass';
 import type { EditorBlocks, NotionEditorHandle, OutlineHeading } from '../editor/NotionEditor';
 
 // The block editor is the heaviest chunk; load it on demand (and preload when idle, see App).
@@ -55,7 +58,7 @@ interface PageEditorViewProps {
   isOnline: boolean;
   onBack: () => void;
   onOpenPage: (pageId: string) => void;
-  onOpenPageAi: (page: PageWithBlocks, selection?: { blockId: string; text: string }) => void;
+  onOpenPageAi: (page: PageWithBlocks, selection?: { blockId: string; text: string }, origin?: RectLike) => void;
   onCreateSubpage: (parentId: string) => void;
   onPageMutated: (page: PageWithBlocks) => void;
   onTrashPage: (pageId: string) => void;
@@ -325,10 +328,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     void sync.flush().then(() => onCreateSubpage(pageId));
   }, [sync, onCreateSubpage, pageId]);
 
-  const askPageAi = () => {
+  const askPageAi = (origin?: RectLike) => {
     if (!page) return;
     editorRef.current?.flush();
-    onOpenPageAi({ ...page, title, blocks: toPageBlocks(pageId, blocksRef.current) });
+    onOpenPageAi({ ...page, title, blocks: toPageBlocks(pageId, blocksRef.current) }, undefined, origin);
   };
 
   const openOutlineSheet = () => {
@@ -343,18 +346,27 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   if (loading && !page) {
     return (
       <div className="flex-1 flex flex-col bg-[#FFFFFF] dark:bg-[#191919]">
-        <div className="h-14 px-3 flex items-center gap-2" style={{ paddingTop: 'var(--safe-top)' }}>
+        <div
+          className="px-2.5 pb-1.5 flex items-center gap-2 min-h-[44px]"
+          style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
+        >
           {!hideBack && (
-            <button type="button" onClick={onBack} aria-label="返回" className="w-10 h-10 flex items-center justify-center rounded-full text-[#191919] dark:text-[#EBEBEB]">
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="返回"
+              className="w-10 h-10 flex items-center justify-center rounded-full text-[#191919] dark:text-[#EBEBEB]"
+            >
               <ChevronLeft className="w-5 h-5" />
             </button>
           )}
         </div>
-        {/* Minimalist Notion iOS 3-bar skeleton (Video 01:16) */}
+        {/* Minimalist Notion iOS 3-bar skeleton */}
         <div className="max-w-[760px] w-full mx-auto px-6 sm:px-[54px] pt-4 space-y-3.5 animate-pulse">
-          <div className="h-4 w-44 rounded-full bg-black/[0.06] dark:bg-white/[0.08]" />
-          <div className="h-4 w-36 rounded-full bg-black/[0.055] dark:bg-white/[0.07]" />
-          <div className="h-4 w-56 rounded-full bg-black/[0.05] dark:bg-white/[0.06]" />
+          <div className="h-7 w-48 rounded-lg bg-black/[0.06] dark:bg-white/[0.08] mb-5" />
+          <div className="h-4 w-44 rounded-full bg-black/[0.055] dark:bg-white/[0.075]" />
+          <div className="h-4 w-36 rounded-full bg-black/[0.05] dark:bg-white/[0.07]" />
+          <div className="h-4 w-56 rounded-full bg-black/[0.045] dark:bg-white/[0.06]" />
         </div>
       </div>
     );
@@ -376,14 +388,18 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   }
 
   return (
-    <div className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919]">
-      {/* Top bar — Native Notion iOS sticky collapsed title + editing undo/redo/done (Video 01:04, 01:17-01:39, 01:44-01:51) */}
+    <div
+      data-glass-backdrop=""
+      className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919]"
+    >
+      {/* Top bar — Native Notion iOS sticky collapsed title + editing undo/redo/done */}
       <header
         data-ui-header
-        className={`shrink-0 z-20 px-2 sm:px-3 pb-1.5 flex items-center justify-between gap-2 bg-[#FFFFFF]/90 dark:bg-[#191919]/90 backdrop-blur-xl transition-[border-color] duration-150 border-b ${
+        data-glass-skip=""
+        className={`shrink-0 z-20 px-2.5 sm:px-3.5 pb-1.5 min-h-[44px] flex items-center justify-between gap-2 bg-[#FFFFFF]/92 dark:bg-[#191919]/92 backdrop-blur-xl transition-[border-color] duration-150 border-b ${
           scrolledPastTitle ? 'border-black/[0.06] dark:border-white/[0.07]' : 'border-transparent'
         }`}
-        style={{ paddingTop: 'calc(var(--safe-top) + 6px)' }}
+        style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
       >
         <div className="flex items-center gap-1 min-w-0 flex-1">
           {!hideBack && (
@@ -393,18 +409,18 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               aria-label={`返回${parentLabel}`}
               className="notion-press shrink-0 w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
             >
-              <ChevronLeft className="w-[21px] h-[21px]" strokeWidth={1.9} />
+              <ChevronLeft className="w-[22px] h-[22px]" strokeWidth={1.95} />
             </button>
           )}
 
-          {/* Mobile sticky scrolled title stack (Video 01:18, 01:45-01:51) */}
+          {/* Mobile sticky scrolled title stack */}
           <div
             className={`sm:hidden min-w-0 flex-1 transition-[opacity,transform] duration-150 ${
               scrolledPastTitle ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1 pointer-events-none'
             }`}
           >
             <div className="text-[14.5px] font-semibold leading-[1.2] text-[#191919] dark:text-[#EBEBEB] truncate">
-              {title || '无标题'}
+              {title.trim() || '无标题'}
             </div>
             <div className="text-[11.5px] leading-[1.2] text-[#8F8E8A] dark:text-[#8E8C87] truncate mt-0.5">
               {parentLabel}
@@ -416,17 +432,21 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             {!hideBack && <span className="text-[#8F8E8A]">{parentLabel} /</span>}
             <span className="truncate max-w-[280px] px-1 py-0.5 font-medium">
               {page?.icon ? `${page.icon} ` : ''}
-              {title || '无标题'}
+              {title.trim() || '无标题'}
             </span>
           </nav>
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
-          <span className="w-12 text-right text-[11px] text-[#9B9A97] px-1 tabular-nums" aria-live="polite" aria-label={saveState === 'synced' ? '已同步到云端' : undefined}>
+          <span
+            className="w-12 text-right text-[11px] text-[#9B9A97] px-1 tabular-nums"
+            aria-live="polite"
+            aria-label={saveState === 'synced' ? '已同步到云端' : undefined}
+          >
             {saveState === 'saving' ? '同步中' : saveState === 'local' ? '已存本机' : !isOnline || saveState === 'offline' ? '离线' : ''}
           </span>
 
-          {/* Mobile editing controls: Undo / Redo / Done (Video 01:19-01:39) */}
+          {/* Mobile editing controls: Undo / Redo / Done */}
           {isEditing ? (
             <div className="flex items-center gap-0.5 sm:hidden">
               <button
@@ -455,7 +475,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                   setIsEditing(false);
                 }}
                 aria-label="完成编辑"
-                className="notion-press h-8 px-2.5 rounded-full text-[15px] font-medium text-[#2383E2] hover:bg-[#2383E2]/10"
+                className="notion-press h-8 px-2.5 rounded-full text-[15px] font-semibold text-[#2383E2] hover:bg-[#2383E2]/10"
               >
                 完成
               </button>
@@ -473,10 +493,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
           <button
             type="button"
-            onClick={askPageAi}
+            onClick={(e) => askPageAi(rectOf(e.currentTarget))}
             aria-label="向当前页提问 AI"
             title="针对此页问 AI"
-            className="hidden sm:flex h-8 px-2 rounded-lg items-center gap-1.5 text-[14px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            className="hidden sm:flex h-8 px-2.5 rounded-lg items-center gap-1.5 text-[14px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
           >
             <NotionAiAvatar size={18} />
             <span>问 AI</span>
@@ -496,7 +516,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       </header>
 
       {(saveState === 'error' || saveState === 'missing') && (
-        <div role="status" className="absolute z-30 right-3 top-[calc(var(--safe-top)+52px)] px-3 py-2 rounded-xl bg-amber-100 dark:bg-amber-900 text-[13px] shadow-md">
+        <div role="status" className="absolute z-30 right-3 top-[calc(var(--safe-top)+54px)] px-3 py-2 rounded-xl bg-amber-100 dark:bg-amber-900 text-[13px] shadow-md">
           {saveState === 'missing' ? '线上页面已删除，本地草稿可导出' : '本地保存或云端同步失败'}
           <button className="ml-2 underline" type="button" onClick={exportPageMarkdown}>导出</button>
           {saveState === 'error' && <button className="ml-2 underline" type="button" onClick={() => void sync.flush()}>重试</button>}
@@ -504,7 +524,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       )}
       {/* Conflict banner */}
       {saveState === 'conflict' && conflictPage && (
-        <div className="absolute z-30 inset-x-2 top-[calc(var(--safe-top)+52px)] rounded-xl px-4 py-2.5 bg-amber-100 dark:bg-amber-900 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[13.5px]">
+        <div className="absolute z-30 inset-x-2 top-[calc(var(--safe-top)+54px)] rounded-xl px-4 py-2.5 bg-amber-100 dark:bg-amber-900 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[13.5px]">
           <span className="text-amber-700 dark:text-amber-300">
             页面已在别处更新（r{conflictPage.revision}），你的修改暂存在本地。
           </span>
@@ -529,19 +549,19 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         }}
       >
         {activeCover && (
-          <div className={`group relative h-[28vh] max-h-[260px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
+          <div className={`group relative h-[24vh] max-h-[240px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
             <button
               type="button"
               onClick={() => setShowCoverPicker(true)}
-              className="absolute right-4 bottom-3 h-7 px-2.5 rounded-md bg-white/80 dark:bg-black/50 text-[#191919] dark:text-white/90 text-[12px] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+              className="absolute right-4 bottom-3 h-7 px-2.5 rounded-md bg-white/85 dark:bg-black/55 text-[#191919] dark:text-white/90 text-[12px] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
             >
               更换封面
             </button>
           </div>
         )}
 
-        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[42vh]">
-          <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[84px]'}`}>
+        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[36vh]">
+          <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[76px]'}`}>
             {page?.icon && (
               <button
                 type="button"
@@ -553,24 +573,33 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               </button>
             )}
 
-            {/* Keep mobile reading header 100% pure like Video 01:04/01:17/01:44; show add icon/cover only on blank new page or desktop hover */}
             <div
-              className={`items-center gap-1 h-7 -ml-1.5 mb-1 text-[13.5px] text-[#9B9A97] transition-opacity ${
+              className={`items-center flex-wrap gap-1 min-h-7 -ml-1.5 mb-1.5 text-[13.5px] text-[#9B9A97] transition-opacity ${
                 isFreshBlankPage
                   ? 'flex opacity-100'
                   : 'hidden sm:flex sm:opacity-0 sm:group-hover/title:opacity-100'
               }`}
             >
               {!page?.icon && (
-                <button type="button" onClick={() => setShowIconPicker(true)} className="h-7 px-1.5 rounded-md flex items-center gap-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
+                <button type="button" onClick={() => setShowIconPicker(true)} className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]">
                   <Smile className="w-4 h-4" />
                   <span>添加图标</span>
                 </button>
               )}
               {!page?.coverKey && (
-                <button type="button" onClick={() => setShowCoverPicker(true)} className="h-7 px-1.5 rounded-md flex items-center gap-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
+                <button type="button" onClick={() => setShowCoverPicker(true)} className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]">
                   <ImageIcon className="w-4 h-4" />
                   <span>添加封面</span>
+                </button>
+              )}
+              {isFreshBlankPage && (
+                <button
+                  type="button"
+                  onClick={() => requestAnimationFrame(() => editorRef.current?.openAi())}
+                  className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>AI 帮我写</span>
                 </button>
               )}
             </div>
@@ -595,25 +624,25 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               rows={1}
               placeholder="无标题"
               aria-label="页面标题"
-              className="notion-title w-full bg-transparent resize-none overflow-hidden text-[30px] sm:text-[40px] font-bold leading-[1.2] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#191919]/20 dark:placeholder:text-white/15 focus:outline-none"
+              className="notion-title w-full bg-transparent resize-none overflow-hidden text-[30px] sm:text-[40px] font-bold tracking-[-0.015em] leading-[1.2] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#191919]/20 dark:placeholder:text-white/15 focus:outline-none"
             />
           </div>
 
           <div className="-mx-6 sm:-mx-[54px] mt-1.5">
             {initialBlocks && (
               <Suspense fallback={<div className="h-32" />}>
-              <NotionEditor
-                key={pageId}
-                ref={editorRef}
-                pageId={pageId}
-                getPageTitle={getPageTitle}
-                initialBlocks={initialBlocks}
-                onBlocksChange={handleBlocksChange}
-                onCreateSubpage={createSubpage}
-                onNotify={onNotify}
-                onFocusChange={setIsEditing}
-                onCompositionSettled={processDeferred}
-              />
+                <NotionEditor
+                  key={pageId}
+                  ref={editorRef}
+                  pageId={pageId}
+                  getPageTitle={getPageTitle}
+                  initialBlocks={initialBlocks}
+                  onBlocksChange={handleBlocksChange}
+                  onCreateSubpage={createSubpage}
+                  onNotify={onNotify}
+                  onFocusChange={setIsEditing}
+                  onCompositionSettled={processDeferred}
+                />
               </Suspense>
             )}
           </div>
@@ -639,52 +668,55 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       </main>
 
-      {/* Native Notion iOS Reading Mode Floating Dock (Video 01:04, 01:17, 01:44-01:51): [ ≡ Outline ] [ (Nosy) 万事问 AI ] [ 📝 Compose ] */}
+      {/* Native Notion iOS 26 Reading Mode Floating Liquid Glass Dock */}
       <AnimatePresence initial={false}>
         {!isEditing && (
           <motion.div
             key="reading-dock"
+            data-glass-skip=""
             initial={{ y: 18, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 18, opacity: 0 }}
             transition={NOTION_SPRINGS.dock}
-            className="sm:hidden notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-6 px-4 flex items-center gap-2.5"
-            style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
+            className="sm:hidden notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-5 px-4 flex items-center gap-2.5"
+            style={{ paddingBottom: 'var(--dock-bottom)' }}
           >
-            <button
-              type="button"
+            <NotionGlassButton
+              variant="dock"
               onClick={openOutlineSheet}
               aria-label="页面目录大纲"
-              className="pointer-events-auto notion-glass notion-press shrink-0 w-[46px] h-[46px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
             >
-              <Menu className="w-[19px] h-[19px]" strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
-              onClick={askPageAi}
+              <Menu className="relative z-10 w-[19px] h-[19px]" strokeWidth={1.85} />
+            </NotionGlassButton>
+            <NotionGlassButton
+              variant="dock"
+              onClick={(e) => askPageAi(rectOf(e.currentTarget))}
               aria-label="万事问 AI"
-              className="pointer-events-auto notion-glass notion-press flex-1 h-[46px] rounded-full px-3 flex items-center gap-2 text-left min-w-0"
+              className="pointer-events-auto flex-1 h-[48px] rounded-full px-3.5 flex items-center gap-2.5 text-left min-w-0"
             >
-              <NotionAiAvatar size={26} className="shrink-0" />
-              <span className="text-[15.5px] text-[#8E8D89] dark:text-[#9B9A97] truncate">万事问 AI</span>
-            </button>
-            <button
-              type="button"
+              <NotionAiAvatar size={26} className="relative z-10 shrink-0" />
+              <span className="relative z-10 text-[16px] text-[#787774] dark:text-[#9B9A97] truncate select-none">
+                万事问 AI
+              </span>
+            </NotionGlassButton>
+            <NotionGlassButton
+              variant="dock"
               onClick={createSubpage}
               aria-label="新建子页面"
-              className="pointer-events-auto notion-glass notion-press shrink-0 w-[46px] h-[46px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
             >
-              <NotionComposeIcon className="w-[19px] h-[19px]" />
-            </button>
+              <NotionComposeIcon className="relative z-10 w-[19px] h-[19px]" />
+            </NotionGlassButton>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Page Outline / Table of Contents Sheet (triggered by bottom-left ≡ button) */}
+      {/* Page Outline / Table of Contents Sheet */}
       <ActionSheet
         open={showOutlineSheet}
         title="页面目录"
-        subtitle={title || '无标题'}
+        subtitle={title.trim() || '无标题'}
         onClose={() => setShowOutlineSheet(false)}
       >
         <div className="space-y-0.5 px-1 pb-2">
@@ -712,7 +744,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       </ActionSheet>
 
       {/* Page Actions (···) */}
-      <ActionSheet open={showPageActions} title={title || '页面操作'} onClose={() => setShowPageActions(false)}>
+      <ActionSheet open={showPageActions} title={title.trim() || '页面操作'} onClose={() => setShowPageActions(false)}>
         <div className="space-y-0.5 px-1 pb-1">
           {[
             {
@@ -769,8 +801,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             },
             { key: 'export', icon: <Download className="w-[18px] h-[18px] text-[#787774]" />, label: '导出 Markdown', run: exportPageMarkdown },
             {
-              key: 'duplicate', label: '复制页面', icon: <Copy className="w-4 h-4" />,
-              onClick: async () => {
+              key: 'duplicate',
+              label: '创建页面副本',
+              icon: <Copy className="w-[18px] h-[18px] text-[#787774]" />,
+              run: async () => {
                 setShowPageActions(false);
                 try {
                   editorRef.current?.flush();
@@ -778,7 +812,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                   const copy = await api.duplicatePage(pageId);
                   onPageMutated(copy);
                   onNotify('已创建副本');
-                } catch (error) { onNotify(error instanceof Error ? error.message : '复制失败'); }
+                } catch (error) {
+                  onNotify(error instanceof Error ? error.message : '复制失败');
+                }
               },
             },
             {
@@ -795,7 +831,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             <button
               key={item.key}
               type="button"
-              onClick={item.run}
+              onClick={() => void item.run()}
               className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
             >
               {item.icon}

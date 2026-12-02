@@ -10,11 +10,14 @@ import {
   FileInput,
   FileText,
   Layers,
+  ListChecks,
   MoreHorizontal,
   Paperclip,
   Plus,
   RefreshCw,
+  Sparkles,
   Square,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
@@ -35,11 +38,19 @@ import { offlineStore } from '../lib/offlineStore';
 import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
 import { AiThinkingActivity } from './AiThinkingActivity';
 import { Markdown, StreamingMarkdown } from './Markdown';
-import { INSERT_MARKDOWN_EVENT, PAGE_UPDATED_EVENT } from '../editor/pagesRegistry';
+import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { ActionSheet } from './ActionSheet';
 import type { ModalPullHandlers } from './MobileOverlayShell';
+import {
+  GlassLayer,
+  NOTION_BACKDROP_SELECTOR,
+  NOTION_COMPOSER_EXPANDED_OPTICS,
+  NOTION_DOCK_OPTICS,
+  NOTION_SKIP_SELECTOR,
+  NotionGlassButton,
+} from './liquid-glass';
 
 const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMessage }) {
   const [expanded, setExpanded] = useState(false);
@@ -805,8 +816,48 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     scope.pageIds.length > 0 ||
     Boolean(scope.selection);
 
+  const primaryScopedPage = scope.pageIds.length > 0 ? pageMap.get(scope.pageIds[0]) : undefined;
+  const starterPrompts = primaryScopedPage
+    ? [
+        {
+          label: '总结这篇页面的核心要点',
+          icon: <Sparkles className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: `请阅读并总结「${primaryScopedPage.title || '当前页面'}」的核心要点与关键结论。`,
+        },
+        {
+          label: '提炼可执行的待办清单',
+          icon: <ListChecks className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: `请从「${primaryScopedPage.title || '当前页面'}」中提炼出清晰可执行的下一步待办事项。`,
+        },
+        {
+          label: '润色结构并补充细节',
+          icon: <Wand2 className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: '请帮我梳理当前页面的结构，指出可以优化或补充的部分。',
+        },
+      ]
+    : [
+        {
+          label: '梳理我最近的工作与笔记重点',
+          icon: <Sparkles className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: '帮我检索并总结工作区里最近的笔记重点与待跟进事项。',
+        },
+        {
+          label: '起草一份结构清晰的今日计划',
+          icon: <ListChecks className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: '帮我新建或起草一份结构清晰的今日计划，包含最重要的三件事与时间安排。',
+        },
+        {
+          label: '头脑风暴并创建新笔记页面',
+          icon: <Wand2 className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: '帮我围绕近期学习或项目目标做一次头脑风暴，并整理成结构化大纲。',
+        },
+      ];
+
   return (
-    <div className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]">
+    <div
+      data-glass-backdrop=""
+      className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]"
+    >
       {/* Hidden file input for attachments */}
       <input
         ref={fileInputRef}
@@ -820,10 +871,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }}
       />
 
-      {/* Native Notion iOS Single-Row Floating Liquid Glass Header (Video 00:07, 00:17, 00:32, 01:57) */}
+      {/* Native Notion iOS 26 Single-Row Floating Liquid Glass Header */}
       <header
         data-ui-header
-        className="notion-top-fade pointer-events-none absolute inset-x-0 top-0 z-20 px-4 pb-4 flex items-center justify-between gap-2 touch-pan-y"
+        data-glass-skip=""
+        className="notion-top-fade pointer-events-none absolute inset-x-0 top-0 z-20 px-4 pb-3.5 flex items-center justify-between gap-2 touch-pan-y"
         style={{ paddingTop: compact ? '10px' : 'calc(var(--safe-top) + 10px)' }}
         onTouchStart={(e) => {
           if (modalPullHandlers) {
@@ -852,73 +904,76 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
       >
+        <div aria-hidden="true" className="notion-safe-top-shield" />
+
         <div className="pointer-events-auto flex items-center gap-2 min-w-0">
           {isModal ? (
-            <button
-              type="button"
+            <NotionGlassButton
+              variant="header"
               onClick={onOpenHistory}
               aria-label="打开对话历史"
               title="对话历史"
-              className="notion-glass-subtle notion-press shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              className="shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
             >
-              <Clock className="w-[18px] h-[18px]" strokeWidth={1.85} />
-            </button>
+              <Clock className="relative z-10 w-[18px] h-[18px]" strokeWidth={1.85} />
+            </NotionGlassButton>
           ) : (
-            <button
-              type="button"
+            <NotionGlassButton
+              variant="header"
               onClick={onClose}
               aria-label="返回"
               title="返回"
-              className="notion-glass-subtle notion-press shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              className="shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
             >
-              <ChevronLeft className="w-[20px] h-[20px]" strokeWidth={1.9} />
-            </button>
+              <ChevronLeft className="relative z-10 w-[20px] h-[20px]" strokeWidth={1.95} />
+            </NotionGlassButton>
           )}
 
-          {/* Sleek Notion AI agent pill right beside left circle (Video 00:07, 00:17, 00:32) */}
-          <button
-            type="button"
+          {/* Sleek Notion AI agent pill */}
+          <NotionGlassButton
+            variant="header"
             onClick={() => setShowAgentSheet(true)}
             aria-label="切换个人代理"
-            className="notion-glass-subtle notion-press h-10 px-3.5 rounded-full inline-flex items-center gap-2 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0"
+            className="h-10 px-3.5 rounded-full inline-flex items-center gap-2 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0"
           >
-            {activeAgent?.icon === 'notion-ai' ? (
-              <NotionAiAvatar size={21} mood={headerMood} className="shrink-0" />
-            ) : (
-              <span className="text-[16px] leading-none shrink-0">{activeAgent?.icon || '✦'}</span>
-            )}
-            <span className="truncate max-w-[140px]">
-              {activeAgent?.name || 'Notion AI'}
+            <span className="relative z-10 flex items-center gap-2 min-w-0">
+              {activeAgent?.icon === 'notion-ai' ? (
+                <NotionAiAvatar size={21} mood={headerMood} className="shrink-0" />
+              ) : (
+                <span className="text-[16px] leading-none shrink-0">{activeAgent?.icon || '✦'}</span>
+              )}
+              <span className="truncate max-w-[140px]">{activeAgent?.name || 'Notion AI'}</span>
+              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A]" />
             </span>
-          </button>
+          </NotionGlassButton>
         </div>
 
         <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
           {isBlank ? (
-            <button
-              type="button"
+            <NotionGlassButton
+              variant="header"
               onClick={isModal ? onClose : onNewChat}
               aria-label={isModal ? '收起 AI 面板' : '新建对话'}
               title={isModal ? '关闭' : '新建对话'}
-              className="notion-glass-subtle notion-press w-10 h-10 rounded-full flex items-center justify-center text-[#8F8E8A] dark:text-[#9B9A97]"
+              className="w-10 h-10 rounded-full flex items-center justify-center text-[#787774] dark:text-[#9B9A97]"
             >
-              {isModal ? <NotionComposeIcon className="w-[18px] h-[18px] opacity-45" /> : <X className="w-[18px] h-[18px]" />}
-            </button>
+              <X className="relative z-10 w-[18px] h-[18px]" strokeWidth={1.95} />
+            </NotionGlassButton>
           ) : (
-            <button
-              type="button"
+            <NotionGlassButton
+              variant="header"
               onClick={() => setShowChatMenu(true)}
               aria-label="对话更多选项"
               title="更多选项"
-              className="notion-glass-subtle notion-press w-10 h-10 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              className="w-10 h-10 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
             >
-              <MoreHorizontal className="w-[19px] h-[19px]" />
-            </button>
+              <MoreHorizontal className="relative z-10 w-[19px] h-[19px]" />
+            </NotionGlassButton>
           )}
         </div>
       </header>
 
-      {/* Main Message Canvas — Blank means truly BLANK; scrolling content dissolves under floating top bar */}
+      {/* Main Message Canvas */}
       <main
         ref={messageScrollRef}
         onScroll={(e) => {
@@ -942,11 +997,44 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onTouchCancel={(e) => {
           modalPullHandlers?.onTouchCancel(e);
         }}
-        className="notion-scroll flex-1 px-4 sm:px-6 pb-2"
-        style={{ paddingTop: compact ? '60px' : 'calc(var(--safe-top) + 66px)' }}
+        className="notion-scroll flex-1 flex flex-col px-4 sm:px-6 pb-2"
+        style={{ paddingTop: compact ? '60px' : 'calc(var(--safe-top) + 64px)' }}
       >
-        {!isBlank && (
-          <div className="max-w-[720px] mx-auto space-y-5 pb-4">
+        {isBlank ? (
+          <div className="max-w-[540px] w-full mx-auto my-auto py-6 flex flex-col items-start">
+            <div className="mb-3.5">
+              <NotionAiAvatar size={46} mood="idle" />
+            </div>
+            <h2 className="text-[21px] sm:text-[22px] font-semibold tracking-[-0.015em] text-[#191919] dark:text-[#EBEBEB] mb-1">
+              {primaryScopedPage
+                ? `围绕「${primaryScopedPage.title.trim() || '当前页面'}」提问`
+                : '今天有什么可以帮你？'}
+            </h2>
+            <p className="text-[14px] text-[#787774] dark:text-[#9B9A97] mb-5">
+              {primaryScopedPage
+                ? '可直接总结、改写、扩写或将生成内容一键写回页面。'
+                : '可跨整个工作区检索笔记、起草计划、整理知识库或直接读写页面。'}
+            </p>
+            <div className="w-full space-y-1.5">
+              {starterPrompts.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => {
+                    draftTouched.current = true;
+                    setInput(item.prompt);
+                    requestAnimationFrame(() => textareaRef.current?.focus());
+                  }}
+                  className="notion-row w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#F7F6F4] dark:bg-[#232321] border border-black/[0.045] dark:border-white/[0.06] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] flex items-center gap-2.5 text-left text-[14.5px] text-[#262624] dark:text-[#E3E3E0]"
+                >
+                  <span className="shrink-0">{item.icon}</span>
+                  <span className="truncate">{item.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
             {messages.map((msg) => {
               if (msg.role === 'system' && msg.compactedMessages) return <CompactedMessage key={msg.id} msg={msg} />;
               if (msg.role === 'user') return <UserMessage key={msg.id} msg={msg} />;
@@ -989,170 +1077,200 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </div>
       )}
 
-      {/* Adaptive Dual-State Floating Composer (Video 00:07, 00:17-00:32, 01:01) */}
+      {/* Adaptive Dual-State Floating Liquid Glass Composer */}
       <div
-        className="notion-bottom-fade pointer-events-none relative shrink-0 z-20 px-3.5 sm:px-5 pt-1"
-        style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
+        data-glass-skip=""
+        className="notion-bottom-fade pointer-events-none relative shrink-0 z-20 px-3.5 sm:px-5 pt-2"
+        style={{ paddingBottom: 'var(--dock-bottom)' }}
       >
         <div
+          data-glass-host=""
           data-expanded={composerExpanded ? '' : undefined}
           data-glass-static={composerExpanded ? '' : undefined}
           data-ui-composer
-          className="notion-glass notion-composer pointer-events-auto max-w-[720px] mx-auto"
+          className="notion-glass notion-composer overflow-visible pointer-events-auto max-w-[720px] mx-auto"
         >
-            {/* Removable Context Scope & Attachments Row */}
-            {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0) && (
-              <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
-                {scope.pageIds.map((pid) => {
-                  const p = pageMap.get(pid);
-                  return (
-                    <span
-                      key={pid}
-                      className="inline-flex items-center gap-1 max-w-[200px] h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#191919] dark:text-[#EBEBEB]"
-                    >
-                      <FileText className="w-3 h-3 shrink-0 text-[#8F8E8A]" />
-                      <span className="truncate">{p?.title || '引用页面'}</span>
-                      <button
-                        type="button"
-                        onClick={() => toggleScopePage(pid)}
-                        aria-label={`移除引用 ${p?.title || ''}`}
-                        className="shrink-0 ml-0.5 text-[#8F8E8A] hover:text-inherit"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </span>
-                  );
-                })}
-
-                {scope.selection && (
-                  <span className="inline-flex items-center gap-1 max-w-[220px] h-7 px-2.5 rounded-lg bg-[#2383E2]/12 text-[12.5px] text-[#2383E2]">
-                    <span className="truncate">选区：{scope.selection.text}</span>
-                    <button
-                      type="button"
-                      onClick={() => setScope((prev) => ({ ...prev, selection: undefined }))}
-                      aria-label="移除选区上下文"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </span>
-                )}
-
-                {attachments.map((att) => (
+          <GlassLayer
+            material="clear"
+            tint={composerExpanded ? 0.92 : 0.78}
+            blur={composerExpanded ? 12 : 8}
+            backdrop={NOTION_BACKDROP_SELECTOR}
+            except={NOTION_SKIP_SELECTOR}
+            swell={!composerExpanded}
+            pull={!composerExpanded}
+            restHeight={48}
+            optics={composerExpanded ? NOTION_COMPOSER_EXPANDED_OPTICS : NOTION_DOCK_OPTICS}
+          />
+          {/* Removable Context Scope & Attachments Row */}
+          {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0) && (
+            <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
+              {scope.pageIds.map((pid) => {
+                const p = pageMap.get(pid);
+                return (
                   <span
-                    key={att.id}
-                    className="inline-flex items-center gap-1 max-w-[180px] h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px]"
+                    key={pid}
+                    className="inline-flex items-center gap-1 max-w-[200px] h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#191919] dark:text-[#EBEBEB]"
                   >
-                    <Paperclip className="w-3 h-3 shrink-0" />
-                    <span className="truncate">{att.name}</span>
-                    {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && <span aria-label="附件解析中">…</span>}
-                    {att.parseStatus === 'failed' && (
-                      <button type="button" aria-label="重试附件解析" title={att.parseError} className="shrink-0 text-amber-700 dark:text-amber-300"
-                        onClick={async () => {
-                          try {
-                            await api.retryAttachment(att.id);
-                            setAttachments((items) => items.map((item) => item.id === att.id ? { ...item, parseStatus: 'uploaded' } : item));
-                          } catch (error) { onNotify(error instanceof Error ? error.message : '解析重试失败'); }
-                        }}><RefreshCw className="w-3 h-3" /></button>
-                    )}
+                    <FileText className="w-3 h-3 shrink-0 text-[#8F8E8A]" />
+                    <span className="truncate">{p?.title || '引用页面'}</span>
                     <button
                       type="button"
-                      onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
-                      aria-label={`移除附件 ${att.name}`}
+                      onClick={() => toggleScopePage(pid)}
+                      aria-label={`移除引用 ${p?.title || ''}`}
+                      className="shrink-0 ml-0.5 text-[#8F8E8A] hover:text-inherit"
                     >
                       <X className="w-3 h-3" />
                     </button>
                   </span>
-                ))}
-              </div>
-            )}
+                );
+              })}
 
-            {/* Row 1: Text Input */}
-            <textarea
-              ref={textareaRef}
-              value={input}
-              rows={1}
-              placeholder="万事问 AI"
-              aria-label="向 AI 输入指令"
-              onFocus={() => setComposerFocused(true)}
-              onBlur={() => {
-                if (!input.trim() && !isBlank) {
-                  setComposerFocused(false);
-                }
-              }}
-              onChange={(e) => {
-                const val = e.target.value;
-                draftTouched.current = true;
-                setInput(val);
-              }}
-              onCompositionStart={() => {
-                isComposingRef.current = true;
-              }}
-              onCompositionEnd={() => {
-                isComposingRef.current = false;
-              }}
-              onKeyDown={(e) => {
-                if (
-                  e.key === 'Enter' &&
-                  !e.shiftKey &&
-                  !isComposingRef.current &&
-                  !e.nativeEvent.isComposing &&
-                  e.keyCode !== 229
-                ) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              className="notion-composer-input w-full bg-transparent resize-none text-[17px] leading-[1.42] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none max-h-[128px]"
-            />
+              {scope.selection && (
+                <span className="inline-flex items-center gap-1 max-w-[220px] h-7 px-2.5 rounded-lg bg-[#2383E2]/12 text-[12.5px] text-[#2383E2]">
+                  <span className="truncate">选区：{scope.selection.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setScope((prev) => ({ ...prev, selection: undefined }))}
+                    aria-label="移除选区上下文"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
 
-            {/* Row 2: Left (+, @) & Right (Model Selector, Notion Blue Send/Stop) */}
-            <div className="notion-composer-add flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => fileInputRef.current?.click()}
-                  aria-label="上传附件或图片"
-                  className="w-8 h-8 rounded-full flex items-center justify-center text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="inline-flex items-center gap-1 max-w-[180px] h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px]"
                 >
-                  <Plus className="w-[19px] h-[19px]" />
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setShowPagePicker(true)}
-                  aria-label="引用工作区页面"
-                  className="notion-composer-reference w-8 h-8 rounded-full flex items-center justify-center text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
-                >
-                  <AtSign className="w-[17px] h-[17px]" />
-                </button>
-              </div>
+                  <Paperclip className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{att.name}</span>
+                  {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && (
+                    <span aria-label="附件解析中">…</span>
+                  )}
+                  {att.parseStatus === 'failed' && (
+                    <button
+                      type="button"
+                      aria-label="重试附件解析"
+                      title={att.parseError}
+                      className="shrink-0 text-amber-700 dark:text-amber-300"
+                      onClick={async () => {
+                        try {
+                          await api.retryAttachment(att.id);
+                          setAttachments((items) =>
+                            items.map((item) => (item.id === att.id ? { ...item, parseStatus: 'uploaded' } : item))
+                          );
+                        } catch (error) {
+                          onNotify(error instanceof Error ? error.message : '解析重试失败');
+                        }
+                      }}
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                    aria-label={`移除附件 ${att.name}`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
 
-              <div className="notion-composer-send flex items-center gap-1 min-w-0">
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setShowModelSheet(true)}
-                  aria-label="选择 AI 模型"
-                  className="h-8 px-2 rounded-full flex items-center gap-1 text-[13.5px] text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] whitespace-nowrap"
-                >
-                  <span className="max-w-[115px] truncate">
-                    {selectedModel ? selectedModel.label : modelRef || '选择模型'}
-                  </span>
-                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
-                </button>
+          {/* Row 1: Text Input */}
+          <textarea
+            ref={textareaRef}
+            value={input}
+            rows={1}
+            placeholder="万事问 AI"
+            aria-label="向 AI 输入指令"
+            onFocus={() => setComposerFocused(true)}
+            onBlur={() => {
+              if (!input.trim() && !isBlank) {
+                setComposerFocused(false);
+              }
+            }}
+            onChange={(e) => {
+              const val = e.target.value;
+              draftTouched.current = true;
+              setInput(val);
+            }}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false;
+            }}
+            onKeyDown={(e) => {
+              if (
+                e.key === 'Enter' &&
+                !e.shiftKey &&
+                !isComposingRef.current &&
+                !e.nativeEvent.isComposing &&
+                e.keyCode !== 229
+              ) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+            className="notion-composer-input w-full bg-transparent resize-none text-[16.5px] leading-[1.42] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none max-h-[128px]"
+          />
 
-                <button
-                  type="button"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={isStreaming ? handleStop : () => void handleSend()}
-                  disabled={!isStreaming && !input.trim()}
-                  aria-label={isStreaming ? '停止生成' : '发送消息'}
-                  data-running={isStreaming ? '' : undefined}
-                  className="notion-composer-submit notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2] text-white disabled:bg-black/[0.09] dark:disabled:bg-white/[0.11] disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
-                >
-                  {isStreaming ? <Square className="w-[11px] h-[11px] fill-current rounded-[2px]" strokeWidth={0} /> : <ArrowUp className="w-[17px] h-[17px]" strokeWidth={2.3} />}
-                </button>
-              </div>
+          {/* Row 2: Left (+, @) & Right (Model Selector, Notion Blue Send/Stop) */}
+          <div className="notion-composer-add flex items-center gap-0.5">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="上传附件或图片"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+            >
+              <Plus className="w-[19px] h-[19px]" />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setShowPagePicker(true)}
+              aria-label="引用工作区页面"
+              className="notion-composer-reference w-8 h-8 rounded-full flex items-center justify-center text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+            >
+              <AtSign className="w-[17px] h-[17px]" />
+            </button>
+          </div>
+
+          <div className="notion-composer-send flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setShowModelSheet(true)}
+              aria-label="选择 AI 模型"
+              className="h-8 px-2 rounded-full flex items-center gap-1 text-[13.5px] text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] whitespace-nowrap"
+            >
+              <span className="max-w-[115px] truncate">
+                {selectedModel ? selectedModel.label : modelRef || '选择模型'}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={isStreaming ? handleStop : () => void handleSend()}
+              disabled={!isStreaming && !input.trim()}
+              aria-label={isStreaming ? '停止生成' : '发送消息'}
+              data-running={isStreaming ? '' : undefined}
+              className="notion-composer-submit notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2] text-white disabled:bg-black/[0.09] dark:disabled:bg-white/[0.11] disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
+            >
+              {isStreaming ? (
+                <Square className="w-[11px] h-[11px] fill-current rounded-[2px]" strokeWidth={0} />
+              ) : (
+                <ArrowUp className="w-[17px] h-[17px]" strokeWidth={2.3} />
+              )}
+            </button>
+          </div>
         </div>
       </div>
 

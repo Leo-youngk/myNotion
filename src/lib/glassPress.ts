@@ -200,7 +200,7 @@ function onUp(e: PointerEvent) {
 function onDown(e: PointerEvent) {
   if (!e.isPrimary || e.button !== 0) return;
   const el = (e.target as Element | null)?.closest?.(SELECTOR) as HTMLElement | null;
-  if (!el || el.hasAttribute('data-glass-static')) return;
+  if (!el || el.hasAttribute('data-glass-static') || el.hasAttribute('data-glass-host')) return;
   if (el.matches(':disabled, [aria-disabled="true"]')) return;
   if (active) release();
 

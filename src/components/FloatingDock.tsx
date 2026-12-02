@@ -5,6 +5,7 @@ import { NOTION_SPRINGS } from '../lib/motion';
 import { useKeyboardOpen } from '../lib/viewport';
 import type { RectLike } from './MobileOverlayShell';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
+import { NotionGlassButton } from './liquid-glass';
 
 interface FloatingDockProps {
   composeLabel: string;
@@ -20,10 +21,16 @@ export function rectOf(el: Element): RectLike {
 }
 
 /**
- * Native Notion iOS floating 3-piece Liquid Glass dock (Video 00:00, 01:07, 01:52).
- * Only subscribes to keyboard visibility.
+ * Native Notion iOS 26 floating 3-piece Liquid Glass dock.
+ * Powered by bilalgursen/liquid-glass WebGL2 refracting lenses with spring & gel-pull physics,
+ * seated snugly above the Home Indicator via --dock-bottom (eliminating bottom safe-area dead space).
  */
-export const FloatingDock = memo(function FloatingDock({ composeLabel, onSearch, onAskAi, onCompose }: FloatingDockProps) {
+export const FloatingDock = memo(function FloatingDock({
+  composeLabel,
+  onSearch,
+  onAskAi,
+  onCompose,
+}: FloatingDockProps) {
   const isKeyboardOpen = useKeyboardOpen();
 
   return (
@@ -31,41 +38,44 @@ export const FloatingDock = memo(function FloatingDock({ composeLabel, onSearch,
       {!isKeyboardOpen && (
         <motion.div
           key="floating-dock"
-          initial={{ y: 20, opacity: 0, scale: 0.96 }}
+          data-glass-skip=""
+          initial={{ y: 18, opacity: 0, scale: 0.96 }}
           animate={{ y: 0, opacity: 1, scale: 1 }}
-          exit={{ y: 20, opacity: 0, scale: 0.96 }}
+          exit={{ y: 18, opacity: 0, scale: 0.96 }}
           transition={NOTION_SPRINGS.dock}
-          className="notion-bottom-fade notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-6 px-4 sm:px-5 flex items-center gap-2.5"
-          style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
+          className="notion-bottom-fade notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-5 px-4 sm:px-5 flex items-center gap-2.5"
+          style={{ paddingBottom: 'var(--dock-bottom)' }}
         >
-          <button
-            type="button"
+          <NotionGlassButton
+            variant="dock"
             onClick={onSearch}
             aria-label="全局搜索"
-            className="pointer-events-auto notion-glass notion-press shrink-0 w-[46px] h-[46px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+            className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
           >
-            <Search className="w-[19px] h-[19px]" strokeWidth={1.85} />
-          </button>
+            <Search className="relative z-10 w-[19px] h-[19px]" strokeWidth={1.9} />
+          </NotionGlassButton>
 
-          <button
-            type="button"
+          <NotionGlassButton
+            variant="dock"
             onClick={(e) => onAskAi(rectOf(e.currentTarget))}
             aria-label="万事问 AI"
-            className="pointer-events-auto notion-glass notion-press flex-1 h-[46px] rounded-full px-3 flex items-center gap-2 text-left min-w-0"
+            className="pointer-events-auto flex-1 h-[48px] rounded-full px-3.5 flex items-center gap-2.5 text-left min-w-0"
           >
-            <NotionAiAvatar size={26} className="shrink-0" />
-            <span className="notion-ui-text text-[#8E8D89] dark:text-[#9B9A97] truncate select-none">万事问 AI</span>
-          </button>
+            <NotionAiAvatar size={26} className="relative z-10 shrink-0" />
+            <span className="relative z-10 text-[16px] font-normal text-[#787774] dark:text-[#9B9A97] truncate select-none">
+              万事问 AI
+            </span>
+          </NotionGlassButton>
 
-          <button
-            type="button"
+          <NotionGlassButton
+            variant="dock"
             onClick={onCompose}
             aria-label={composeLabel}
             title={composeLabel}
-            className="pointer-events-auto notion-glass notion-press shrink-0 w-[46px] h-[46px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+            className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
           >
-            <NotionComposeIcon className="w-[19px] h-[19px]" />
-          </button>
+            <NotionComposeIcon className="relative z-10 w-[19px] h-[19px]" />
+          </NotionGlassButton>
         </motion.div>
       )}
     </AnimatePresence>
