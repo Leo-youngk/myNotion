@@ -28,6 +28,16 @@ export class ApiConflictError extends Error {
   }
 }
 
+/** Non-2xx HTTP response. `status` lets callers tell permanent failures (404) from transient ones. */
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 async function requestJson<T>(
   url: string,
   init?: RequestInit & { timeoutMs?: number }
@@ -57,13 +67,13 @@ async function requestJson<T>(
     const data = await res.json().catch(() => ({}));
     if (res.status === 401 && data.authRequired) {
       window.dispatchEvent(new CustomEvent('mynotion:auth-required'));
-      throw new Error('需要访问码');
+      throw new ApiError('需要访问码', 401);
     }
     if (res.status === 409 && data.currentPage) {
       throw new ApiConflictError(data.error || '版本冲突', data.currentPage as PageWithBlocks);
     }
     if (!res.ok) {
-      throw new Error(data.error || `请求失败 (${res.status})`);
+      throw new ApiError(data.error || `请求失败 (${res.status})`, res.status);
     }
     return data as T;
   } catch (err) {

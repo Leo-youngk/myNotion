@@ -10,7 +10,7 @@
                     "preview":  "vite preview",
                     "clean":  "rm -rf dist server.js",
                     "lint":  "tsc --noEmit \u0026\u0026 tsc --noEmit -p worker",
-                    "test":  "node --import tsx --test src/editor/convert.test.ts src/lib/workspaceLogic.test.ts",
+                    "test":  "node --import tsx --test src/editor/convert.test.ts src/lib/workspaceLogic.test.ts src/lib/markdownBlocks.test.ts",
                     "deploy":  "vite build \u0026\u0026 wrangler deploy"
                 },
     "dependencies":  {

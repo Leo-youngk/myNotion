@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig, useMotionValue, useTransform } from 'motion/react';
 import type {
   BootstrapPayload,
@@ -9,32 +9,65 @@ import type {
   ThemePreference,
 } from './types/workspace';
 import { api } from './lib/api';
-import { offlineStore } from './lib/offlineStore';
-import { useVisualViewport } from './lib/viewport';
+import { offlineStore, QUEUE_CHANGED_EVENT } from './lib/offlineStore';
+import { replayOfflineQueue } from './lib/offlineSync';
 import { NOTION_SPRINGS } from './lib/motion';
+import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { TopCapsuleNav, type MainTab } from './components/TopCapsuleNav';
 import { HomeView } from './components/HomeView';
 import { ChatsView } from './components/ChatsView';
 import { FloatingDock } from './components/FloatingDock';
 import { PageEditorView } from './components/PageEditorView';
-import { AiChatPanel } from './components/AiChatPanel';
-import { SearchView } from './components/SearchView';
-import { SettingsView } from './components/SettingsView';
 import { NotionAiAvatar } from './components/NotionIcons';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
-import { MobileOverlayShell, type ModalPullHandlers } from './components/MobileOverlayShell';
+import {
+  COVER_PARALLAX_PERCENT,
+  coveredScrimOpacity,
+  createLayerMotion,
+  dismissLayer,
+  MobileOverlayShell,
+  type LayerMotion,
+  type ModalPullHandlers,
+  type Presentation,
+  type RectLike,
+} from './components/MobileOverlayShell';
 import { setRegisteredPages } from './editor/pagesRegistry';
 
+// Secondary screens load on demand (and are warmed on idle) to keep cold start light.
+const loadAiChatPanel = () => import('./components/AiChatPanel');
+const loadSearchView = () => import('./components/SearchView');
+const loadSettingsView = () => import('./components/SettingsView');
+const AiChatPanel = lazyWithReload(() => loadAiChatPanel().then((m) => ({ default: m.AiChatPanel })));
+const SearchView = lazyWithReload(() => loadSearchView().then((m) => ({ default: m.SearchView })));
+const SettingsView = lazyWithReload(() => loadSettingsView().then((m) => ({ default: m.SettingsView })));
+
+const screenFallback = <div className="flex-1 bg-[#FFFFFF] dark:bg-[#191919]" />;
+
 type OverlayRoute =
-  | { kind: 'none' }
   | { kind: 'page'; pageId: string }
   | { kind: 'chat'; threadId: string | null; scope: ContextScope; agentId: string }
   | { kind: 'search' }
   | { kind: 'settings' };
 
-function parseLocationToRoute(pathname: string): { tab?: MainTab; overlay: OverlayRoute } {
+type LocationRoute = OverlayRoute | { kind: 'none' };
+
+/** One screen in the mobile navigation stack. Layers below the top stay mounted (page under the AI card). */
+interface NavEntry {
+  key: number;
+  route: OverlayRoute;
+  presentation: Presentation;
+  origin: RectLike | null;
+  layer: LayerMotion;
+  /** We pushed a browser history entry for it, so closing it should `history.back()`. */
+  tracked: boolean;
+  animateIn: boolean;
+}
+
+const WORKSPACE_SCOPE: ContextScope = { mode: 'workspace', pageIds: [] };
+
+function parseLocationToRoute(pathname: string): { tab?: MainTab; overlay: LocationRoute } {
   if (pathname === '/chats') return { tab: 'chats', overlay: { kind: 'none' } };
   if (pathname === '/search') return { overlay: { kind: 'search' } };
   if (pathname === '/settings') return { overlay: { kind: 'settings' } };
@@ -48,12 +81,39 @@ function parseLocationToRoute(pathname: string): { tab?: MainTab; overlay: Overl
       overlay: {
         kind: 'chat',
         threadId: rawId === 'new' ? null : rawId,
-        scope: { mode: 'workspace', pageIds: [] },
+        scope: WORKSPACE_SCOPE,
         agentId: 'agent-personal',
       },
     };
   }
   return { tab: 'home', overlay: { kind: 'none' } };
+}
+
+function pathForRoute(route: OverlayRoute): string {
+  switch (route.kind) {
+    case 'page':
+      return `/page/${encodeURIComponent(route.pageId)}`;
+    case 'chat':
+      return route.threadId ? `/chat/${encodeURIComponent(route.threadId)}` : '/chat/new';
+    case 'search':
+      return '/search';
+    case 'settings':
+      return '/settings';
+  }
+}
+
+const tabPath = (tab: MainTab) => (tab === 'home' ? '/' : '/chats');
+
+function sameRoute(a: OverlayRoute, b: OverlayRoute): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'page' && b.kind === 'page') return a.pageId === b.pageId;
+  if (a.kind === 'chat' && b.kind === 'chat') return a.threadId === b.threadId;
+  return true;
+}
+
+function historyDepth(): number | null {
+  const d = (window.history.state as { mynotionDepth?: unknown } | null)?.mynotionDepth;
+  return typeof d === 'number' ? d : null;
 }
 
 function applyThemeToDocument(theme: ThemePreference) {
@@ -68,28 +128,25 @@ function applyThemeToDocument(theme: ThemePreference) {
   }
 }
 
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    setMatches(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [query]);
+  return matches;
+}
+
 export default function App() {
-  const viewport = useVisualViewport();
   const isOnline = useOnlineStatus();
-  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : false
-  );
+  const isDesktop = useMediaQuery('(min-width: 768px)');
+  const isWide = useMediaQuery('(min-width: 1180px)');
+  const isDesktopRef = useRef(isDesktop);
+  isDesktopRef.current = isDesktop;
 
-  useEffect(() => {
-    const mq = window.matchMedia('(min-width: 768px)');
-    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
-    setIsDesktop(mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-
-  const [isWide, setIsWide] = useState<boolean>(() => window.matchMedia('(min-width: 1180px)').matches);
-  useEffect(() => {
-    const mq = window.matchMedia('(min-width: 1180px)');
-    const onChange = (e: MediaQueryListEvent) => setIsWide(e.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
   const [sideAi, setSideAi] = useState<{
     scope: ContextScope;
     agentId: string;
@@ -98,52 +155,207 @@ export default function App() {
   } | null>(null);
 
   const [data, setData] = useState<BootstrapPayload | null>(null);
+  const dataRef = useRef(data);
+  dataRef.current = data;
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     const parsed = parseLocationToRoute(window.location.pathname);
     if (parsed.tab) return parsed.tab;
     try {
-      const saved = localStorage.getItem('notion_last_tab');
-      if (saved === 'chats') return 'chats';
+      if (localStorage.getItem('notion_last_tab') === 'chats') return 'chats';
     } catch {
       // ignore
     }
     return 'home';
   });
-  const [overlay, setOverlay] = useState<OverlayRoute>(() => parseLocationToRoute(window.location.pathname).overlay);
-  const [overlayPresentation, setOverlayPresentation] = useState<'push' | 'modal'>('push');
-  const [previousOverlay, setPreviousOverlay] = useState<OverlayRoute>({ kind: 'none' });
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const [searchQuery, setSearchQuery] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
-  const [tabSwipeProgress, setTabSwipeProgress] = useState<number>(() => (activeTab === 'chats' ? 1 : 0));
   const toastTimer = useRef<number | null>(null);
   const pagerRef = useRef<HTMLDivElement | null>(null);
-  const pagerRafRef = useRef<number | null>(null);
-  const pagerSettleTimerRef = useRef<number | null>(null);
 
-  // Drives real-time underlying shell parallax (-24% -> 0%) and dimming scrim on mobile overlays
-  const overlayProgress = useMotionValue(0);
-  const baseParallaxX = useTransform(overlayProgress, [0, 1], ['0%', '-24%']);
-  const baseScrimOpacity = useTransform(overlayProgress, [0, 1], [0, 0.14]);
+  // Pager position drives the top capsules directly — no React render per scroll frame.
+  const tabProgress = useMotionValue(activeTab === 'chats' ? 1 : 0);
 
+  // ---------------------------------------------------------------------------------------------
+  // Navigation stack
+  // ---------------------------------------------------------------------------------------------
+  const navSeq = useRef(0);
+  const baseLayerRef = useRef<LayerMotion | null>(null);
+  if (!baseLayerRef.current) baseLayerRef.current = createLayerMotion(1);
+  const baseLayer = baseLayerRef.current;
+
+  const makeEntry = (
+    route: OverlayRoute,
+    presentation: Presentation,
+    opts: { origin?: RectLike | null; tracked: boolean; open: boolean }
+  ): NavEntry => ({
+    key: ++navSeq.current,
+    route,
+    presentation,
+    origin: opts.origin ?? null,
+    layer: createLayerMotion(opts.open ? 1 : 0),
+    tracked: opts.tracked,
+    animateIn: !opts.open,
+  });
+
+  const [stack, setStack] = useState<NavEntry[]>(() => {
+    const parsed = parseLocationToRoute(window.location.pathname).overlay;
+    if (parsed.kind === 'none') return [];
+    const presentation: Presentation = parsed.kind === 'chat' && parsed.threadId === null ? 'modal' : 'push';
+    return [makeEntry(parsed, presentation, { tracked: false, open: true })];
+  });
+  const [exiting, setExiting] = useState<NavEntry[]>([]);
+  const stackRef = useRef(stack);
+  const skipPopRef = useRef(0);
+  const pendingReplaceRef = useRef<string | null>(null);
+  const lastPressRef = useRef<{ rect: RectLike; at: number } | null>(null);
+
+  const commitStack = (next: NavEntry[]) => {
+    stackRef.current = next;
+    setStack(next);
+  };
+
+  const topPathOf = (entries: NavEntry[]) =>
+    entries.length > 0 ? pathForRoute(entries[entries.length - 1].route) : tabPath(activeTabRef.current);
+
+  const startExit = (entry: NavEntry) => {
+    setExiting((prev) => [...prev, entry]);
+    void dismissLayer(entry.layer, entry.presentation).then(() => {
+      setExiting((prev) => prev.filter((e) => e.key !== entry.key));
+    });
+  };
+
+  const pushRoute = (route: OverlayRoute, presentation: Presentation, origin?: RectLike | null) => {
+    const cur = stackRef.current;
+    const top = cur[cur.length - 1];
+    if (top && sameRoute(top.route, route)) return;
+    const desktop = isDesktopRef.current;
+    const entry = makeEntry(route, presentation, { origin, tracked: true, open: desktop });
+    // Desktop shows a single detail pane, so it replaces instead of stacking.
+    const next = desktop ? [entry] : [...cur, entry];
+    commitStack(next);
+    window.history.pushState({ mynotionDepth: next.length }, '', pathForRoute(route));
+  };
+
+  const popTop = (opts: { animate?: boolean; syncHistory?: boolean } = {}) => {
+    const { animate = true, syncHistory = true } = opts;
+    const cur = stackRef.current;
+    const top = cur[cur.length - 1];
+    if (!top) return;
+    const next = cur.slice(0, -1);
+    commitStack(next);
+    if (animate && !isDesktopRef.current) startExit(top);
+    if (!syncHistory) return;
+    if (top.tracked && historyDepth() === cur.length) {
+      skipPopRef.current += 1;
+      window.history.back();
+    } else {
+      window.history.replaceState({ mynotionDepth: next.length }, '', topPathOf(next));
+    }
+  };
+
+  /** Close the top card and push a new screen in the same history slot (AI card → "查看" page). */
+  const replaceTop = (route: OverlayRoute, presentation: Presentation) => {
+    const cur = stackRef.current;
+    const top = cur[cur.length - 1];
+    if (!top || isDesktopRef.current) {
+      pushRoute(route, presentation);
+      return;
+    }
+    const below = cur[cur.length - 2];
+    if (below && sameRoute(below.route, route)) {
+      popTop();
+      return;
+    }
+    const entry = makeEntry(route, presentation, { tracked: top.tracked, open: false });
+    commitStack([...cur.slice(0, -1), entry]);
+    startExit(top);
+    window.history.replaceState(window.history.state, '', pathForRoute(route));
+  };
+
+  const popAll = (targetTab: MainTab) => {
+    const cur = stackRef.current;
+    if (cur.length === 0) {
+      window.history.replaceState({ mynotionDepth: 0 }, '', tabPath(targetTab));
+      return;
+    }
+    commitStack([]);
+    if (!isDesktopRef.current) startExit(cur[cur.length - 1]);
+    let tracked = 0;
+    for (let i = cur.length - 1; i >= 0 && cur[i].tracked; i--) tracked += 1;
+    if (tracked > 0 && historyDepth() === cur.length) {
+      skipPopRef.current += 1;
+      pendingReplaceRef.current = tabPath(targetTab);
+      window.history.go(-tracked);
+    } else {
+      window.history.replaceState({ mynotionDepth: 0 }, '', tabPath(targetTab));
+    }
+  };
+
+  const updateEntryRoute = (key: number, update: (route: OverlayRoute) => OverlayRoute) => {
+    const cur = stackRef.current;
+    const idx = cur.findIndex((e) => e.key === key);
+    if (idx < 0) return;
+    const route = update(cur[idx].route);
+    if (route === cur[idx].route) return;
+    const next = cur.slice();
+    next[idx] = { ...cur[idx], route };
+    commitStack(next);
+    if (idx === next.length - 1) window.history.replaceState(window.history.state, '', pathForRoute(route));
+  };
+
+  const handleGestureDismissed = (key: number) => {
+    const cur = stackRef.current;
+    if (cur[cur.length - 1]?.key === key) popTop({ animate: false });
+    else commitStack(cur.filter((e) => e.key !== key));
+  };
+
+  // Remember what was pressed last so AI cards can zoom out of whichever control opened them.
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      const el = (e.target as Element | null)?.closest?.('button, [role="button"], a');
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      lastPressRef.current = { rect: { x: r.left, y: r.top, width: r.width, height: r.height }, at: performance.now() };
+    };
+    document.addEventListener('pointerdown', onDown, { capture: true, passive: true });
+    return () => document.removeEventListener('pointerdown', onDown, { capture: true });
+  }, []);
+
+  const recentPressRect = (): RectLike | null => {
+    const lp = lastPressRef.current;
+    return lp && performance.now() - lp.at < 1200 ? lp.rect : null;
+  };
+
+  // ---------------------------------------------------------------------------------------------
+  // Data
+  // ---------------------------------------------------------------------------------------------
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
 
-  const refreshBootstrap = useCallback(async () => {
+  // Many actions refresh concurrently; never let an older response overwrite a newer one.
+  const bootstrapSeqRef = useRef(0);
+  const bootstrapAppliedRef = useRef(0);
+  const refreshBootstrap = useCallback(async (): Promise<boolean> => {
+    const seq = ++bootstrapSeqRef.current;
     try {
       const fresh = await api.getBootstrap();
+      if (seq < bootstrapAppliedRef.current) return true;
+      bootstrapAppliedRef.current = seq;
       setData(fresh);
       applyThemeToDocument(fresh.theme);
-      await offlineStore.setBootstrap(fresh);
+      void offlineStore.setBootstrap(fresh);
+      return true;
     } catch {
-      // keep cached bootstrap when offline
+      return false;
     }
   }, []);
 
-  // Load cached bootstrap immediately (≤200ms target), then sync fresh server state
   useEffect(() => {
     const onAuth = () => setNeedsLogin(true);
     window.addEventListener('mynotion:auth-required', onAuth);
@@ -159,70 +371,122 @@ export default function App() {
   useEffect(() => {
     // Warm the editor chunk while the user is still on the home screen.
     const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
-    const warm = () => void import('./editor/NotionEditor');
+    const warm = () => {
+      void loadAiChatPanel().catch(() => {});
+      void import('./editor/NotionEditor').catch(() => {});
+      void loadSearchView().catch(() => {});
+      void loadSettingsView().catch(() => {});
+    };
     if (idle) idle(warm);
     else window.setTimeout(warm, 1200);
   }, []);
 
+  // Cached bootstrap first (instant), then fresh server state; keep retrying with backoff on failure.
   useEffect(() => {
     let cancelled = false;
-    const init = async () => {
+    let timer: number | null = null;
+    let attempt = 0;
+    const run = async () => {
+      const ok = await refreshBootstrap();
+      if (cancelled || ok) return;
+      attempt += 1;
+      timer = window.setTimeout(run, Math.min(30_000, 1500 * 2 ** (attempt - 1)));
+    };
+    void (async () => {
       const cached = await offlineStore.getBootstrap();
       if (!cancelled && cached) {
-        setData(cached);
-        applyThemeToDocument(cached.theme);
+        setData((prev) => prev ?? cached);
+        if (bootstrapAppliedRef.current === 0) applyThemeToDocument(cached.theme);
       }
-      await refreshBootstrap();
-    };
-    void init();
+      await run();
+    })();
     return () => {
       cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [refreshBootstrap]);
 
-  // Replay queued offline page operations when connectivity returns
+  // Offline edits: replay on reconnect, when the app comes back to the foreground, and shortly
+  // after something new is queued (a save that failed on a flaky connection).
+  const replayQueue = useStableCallback(async () => {
+    const res = await replayOfflineQueue();
+    if (res.synced > 0) notify(`已同步 ${res.synced} 条离线草稿`);
+    if (res.conflictCopies > 0) notify(`${res.conflictCopies} 篇离线草稿与线上版本冲突，已另存为「离线副本」`);
+    if (res.synced > 0 || res.conflictCopies > 0) await refreshBootstrap();
+    return res.pending;
+  });
+
   useEffect(() => {
     if (!isOnline) return;
-    const replayQueue = async () => {
-      const queued = await offlineStore.listQueuedOps();
-      if (queued.length === 0) return;
-      let synced = 0;
-      for (const item of queued) {
-        try {
-          await api.applyPageOps(item.pageId, {
-            baseRevision: item.baseRevision,
-            title: item.title,
-            operations: item.operations,
-            opId: item.opId,
-            summary: '离线草稿自动同步',
-          });
-          await offlineStore.removeQueuedOp(item.id);
-          synced += 1;
-        } catch {
-          // Stop on conflict/error so user can inspect cleanly
-          break;
-        }
-      }
-      if (synced > 0) {
-        notify(`已同步 ${synced} 条离线草稿`);
-        await refreshBootstrap();
-      }
-    };
+    void refreshBootstrap();
     void replayQueue();
-  }, [isOnline, notify, refreshBootstrap]);
+  }, [isOnline, refreshBootstrap, replayQueue]);
 
-  // Listen to browser back / forward
+  useEffect(() => {
+    let timer: number | null = null;
+    let delay = 2500;
+    const schedule = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(async () => {
+        timer = null;
+        const pending = await replayQueue();
+        if (pending > 0) {
+          delay = Math.min(60_000, delay * 2);
+          schedule();
+        } else {
+          delay = 2500;
+        }
+      }, delay);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void replayQueue();
+    };
+    window.addEventListener(QUEUE_CHANGED_EVENT, schedule);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      window.removeEventListener(QUEUE_CHANGED_EVENT, schedule);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [replayQueue]);
+
+  // Browser back / forward (and our own history.back() calls, which are skipped).
   useEffect(() => {
     const onPopState = () => {
+      if (skipPopRef.current > 0) {
+        skipPopRef.current -= 1;
+        if (pendingReplaceRef.current) {
+          window.history.replaceState({ mynotionDepth: 0 }, '', pendingReplaceRef.current);
+          pendingReplaceRef.current = null;
+        }
+        return;
+      }
       const parsed = parseLocationToRoute(window.location.pathname);
       if (parsed.tab) setActiveTab(parsed.tab);
-      setOverlay(parsed.overlay);
+      const cur = stackRef.current;
+      const route = parsed.overlay;
+      if (route.kind === 'none') {
+        if (cur.length > 0) {
+          commitStack([]);
+          if (!isDesktopRef.current) startExit(cur[cur.length - 1]);
+        }
+        return;
+      }
+      if (cur.length > 0 && sameRoute(cur[cur.length - 1].route, route)) return;
+      if (cur.length >= 2 && sameRoute(cur[cur.length - 2].route, route)) {
+        popTop({ syncHistory: false });
+        return;
+      }
+      const presentation: Presentation = route.kind === 'chat' && route.threadId === null ? 'modal' : 'push';
+      const entry = makeEntry(route, presentation, { tracked: true, open: isDesktopRef.current });
+      commitStack(isDesktopRef.current ? [entry] : [...cur, entry]);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
+    // Handlers only read refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Listen to OS color scheme changes when theme === 'system'
   useEffect(() => {
     if (data?.theme !== 'system') return;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -231,171 +495,132 @@ export default function App() {
     return () => mq.removeEventListener('change', handler);
   }, [data?.theme]);
 
-  const pushPath = (path: string) => {
-    if (window.location.pathname !== path) {
-      window.history.pushState({}, '', path);
-    }
-  };
-
-  // Sync horizontal pager position on initial mount when starting on 'chats'
+  // ---------------------------------------------------------------------------------------------
+  // Home ⇄ Chats pager (native scroll-snap)
+  // ---------------------------------------------------------------------------------------------
   useEffect(() => {
     const pager = pagerRef.current;
-    if (!pager) return;
-    if (activeTab === 'chats' && pager.clientWidth > 0) {
+    if (pager && activeTabRef.current === 'chats' && pager.clientWidth > 0) {
       pager.scrollTo({ left: pager.clientWidth, behavior: 'instant' });
-      setTabSwipeProgress(1);
+      tabProgress.set(1);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [tabProgress]);
 
-  // Listen to native scrollsnapchange (with scroll-settle fallback for Safari) to sync Home <-> Chats swipe
   useEffect(() => {
     const pager = pagerRef.current;
     if (!pager) return;
+    let settleTimer: number | null = null;
 
     const commitTab = (idx: number) => {
       const nextTab: MainTab = idx >= 1 ? 'chats' : 'home';
-      setActiveTab((prev) => {
-        if (prev === nextTab) return prev;
-        try {
-          localStorage.setItem('notion_last_tab', nextTab);
-        } catch {
-          // ignore
-        }
-        if (overlay.kind === 'none') {
-          window.history.replaceState({}, '', nextTab === 'home' ? '/' : '/chats');
-        }
-        return nextTab;
-      });
-      setTabSwipeProgress(idx >= 1 ? 1 : 0);
-    };
-
-    const onScroll = () => {
-      if (pagerRafRef.current === null) {
-        pagerRafRef.current = window.requestAnimationFrame(() => {
-          pagerRafRef.current = null;
-          const w = pager.clientWidth;
-          if (w > 0) {
-            setTabSwipeProgress(Math.max(0, Math.min(1, pager.scrollLeft / w)));
-          }
-        });
+      if (activeTabRef.current === nextTab) return;
+      activeTabRef.current = nextTab;
+      setActiveTab(nextTab);
+      try {
+        localStorage.setItem('notion_last_tab', nextTab);
+      } catch {
+        // ignore
       }
-      if (!('onscrollsnapchange' in HTMLElement.prototype)) {
-        if (pagerSettleTimerRef.current !== null) window.clearTimeout(pagerSettleTimerRef.current);
-        pagerSettleTimerRef.current = window.setTimeout(() => {
-          const w = pager.clientWidth;
-          if (w > 0) commitTab(Math.round(pager.scrollLeft / w));
-        }, 120);
+      if (stackRef.current.length === 0) {
+        window.history.replaceState(window.history.state, '', tabPath(nextTab));
       }
     };
 
-    const onSnapChange = () => {
+    const commitFromPosition = () => {
       const w = pager.clientWidth;
       if (w > 0) commitTab(Math.round(pager.scrollLeft / w));
     };
 
+    // `scrollsnapchange` / `scrollend` aren't fired reliably by every engine (or for every input type),
+    // so a settle timer backs them up. Committing is idempotent.
+    const onScroll = () => {
+      const w = pager.clientWidth;
+      if (w > 0) tabProgress.set(Math.max(0, Math.min(1, pager.scrollLeft / w)));
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(commitFromPosition, 140);
+    };
+
     pager.addEventListener('scroll', onScroll, { passive: true });
-    pager.addEventListener('scrollsnapchange', onSnapChange as EventListener);
+    pager.addEventListener('scrollsnapchange', commitFromPosition);
+    pager.addEventListener('scrollend', commitFromPosition);
     return () => {
       pager.removeEventListener('scroll', onScroll);
-      pager.removeEventListener('scrollsnapchange', onSnapChange as EventListener);
-      if (pagerRafRef.current !== null) window.cancelAnimationFrame(pagerRafRef.current);
-      if (pagerSettleTimerRef.current !== null) window.clearTimeout(pagerSettleTimerRef.current);
+      pager.removeEventListener('scrollsnapchange', commitFromPosition);
+      pager.removeEventListener('scrollend', commitFromPosition);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
     };
-  }, [overlay.kind]);
+  }, [tabProgress]);
 
-  const handleSelectTab = (tab: MainTab) => {
+  // ---------------------------------------------------------------------------------------------
+  // Actions (stable identities so memoized Home / Chats / Dock skip unrelated renders)
+  // ---------------------------------------------------------------------------------------------
+  const scrollPagerTo = (tab: MainTab) => {
+    const pager = pagerRef.current;
+    if (pager && pager.clientWidth > 0) {
+      pager.scrollTo({ left: tab === 'chats' ? pager.clientWidth : 0, behavior: 'auto' });
+    } else {
+      tabProgress.set(tab === 'chats' ? 1 : 0);
+    }
+  };
+
+  const handleSelectTab = useStableCallback((tab: MainTab) => {
+    activeTabRef.current = tab;
     setActiveTab(tab);
     try {
       localStorage.setItem('notion_last_tab', tab);
     } catch {
       // ignore
     }
-    const pager = pagerRef.current;
-    if (pager && pager.clientWidth > 0) {
-      // behavior: 'auto' defers to CSS @media (prefers-reduced-motion: no-preference) smooth scroll
-      pager.scrollTo({ left: tab === 'chats' ? pager.clientWidth : 0, behavior: 'auto' });
-    } else {
-      setTabSwipeProgress(tab === 'chats' ? 1 : 0);
+    scrollPagerTo(tab);
+    if (!isDesktopRef.current && stackRef.current.length > 0) popAll(tab);
+    else if (stackRef.current.length === 0) window.history.replaceState(window.history.state, '', tabPath(tab));
+  });
+
+  const handleOpenPage = useStableCallback((pageId: string) => {
+    const route: OverlayRoute = { kind: 'page', pageId };
+    const cur = stackRef.current;
+    const top = cur[cur.length - 1];
+    if (!isDesktopRef.current && top?.presentation === 'modal') replaceTop(route, 'push');
+    else pushRoute(route, 'push');
+  });
+
+  const handleOpenThread = useStableCallback((threadId: string) => {
+    pushRoute(
+      { kind: 'chat', threadId, scope: WORKSPACE_SCOPE, agentId: dataRef.current?.agents[0]?.id || 'agent-personal' },
+      'push'
+    );
+  });
+
+  const handleOpenBlankAi = useStableCallback(
+    (options?: { scope?: ContextScope; agentId?: string; presentation?: Presentation; origin?: RectLike | null }) => {
+      pushRoute(
+        {
+          kind: 'chat',
+          threadId: null,
+          scope: options?.scope || WORKSPACE_SCOPE,
+          agentId: options?.agentId || dataRef.current?.agents[0]?.id || 'agent-personal',
+        },
+        options?.presentation ?? 'modal',
+        options?.origin ?? recentPressRect()
+      );
     }
-    if (window.innerWidth < 768) {
-      setOverlay({ kind: 'none' });
-    }
-    pushPath(tab === 'home' ? '/' : '/chats');
-  };
+  );
 
-  const handleOpenPage = (pageId: string) => {
-    setPreviousOverlay(overlay);
-    setOverlayPresentation('push');
-    setOverlay({ kind: 'page', pageId });
-    pushPath(`/page/${encodeURIComponent(pageId)}`);
-  };
+  const handleOpenSearch = useStableCallback(() => pushRoute({ kind: 'search' }, 'push'));
+  const handleOpenSettings = useStableCallback(() => pushRoute({ kind: 'settings' }, 'push'));
+  const handleCloseOverlay = useStableCallback(() => popTop());
 
-  const handleOpenThread = (threadId: string) => {
-    setPreviousOverlay(overlay);
-    setOverlayPresentation('push');
-    const defaultAgentId = data?.agents[0]?.id || 'agent-personal';
-    setOverlay({
-      kind: 'chat',
-      threadId,
-      scope: { mode: 'workspace', pageIds: [] },
-      agentId: defaultAgentId,
-    });
-    pushPath(`/chat/${encodeURIComponent(threadId)}`);
-  };
-
-  const handleOpenBlankAi = (options?: {
-    scope?: ContextScope;
-    agentId?: string;
-    presentation?: 'push' | 'modal';
-  }) => {
-    setPreviousOverlay(overlay);
-    setOverlayPresentation(options?.presentation ?? 'modal');
-    const defaultAgentId = options?.agentId || data?.agents[0]?.id || 'agent-personal';
-    setOverlay({
-      kind: 'chat',
-      threadId: null,
-      scope: options?.scope || { mode: 'workspace', pageIds: [] },
-      agentId: defaultAgentId,
-    });
-    pushPath('/chat/new');
-  };
-
-  const handleOpenSearch = () => {
-    setPreviousOverlay(overlay);
-    setOverlayPresentation('push');
-    setOverlay({ kind: 'search' });
-    pushPath('/search');
-  };
-
-  const handleOpenSettings = () => {
-    setPreviousOverlay(overlay);
-    setOverlayPresentation('push');
-    setOverlay({ kind: 'settings' });
-    pushPath('/settings');
-  };
-
-  const handleCloseOverlay = () => {
-    if (overlay.kind === 'chat' && previousOverlay.kind === 'page') {
-      setOverlay(previousOverlay);
-      pushPath(`/page/${encodeURIComponent(previousOverlay.pageId)}`);
-      return;
-    }
-    setOverlay({ kind: 'none' });
-    pushPath(activeTab === 'home' ? '/' : '/chats');
-  };
-
-  const handleCreatePage = async (parentId: string | null) => {
+  const handleCreatePage = useStableCallback(async (parentId: string | null) => {
     try {
       const created = await api.createPage({ parentId, title: '' });
-      await refreshBootstrap();
+      void refreshBootstrap();
       handleOpenPage(created.id);
     } catch (err) {
       notify(err instanceof Error ? err.message : '新建页面失败');
     }
-  };
+  });
 
-  const handleToggleFavorite = async (page: Page) => {
+  const handleToggleFavorite = useStableCallback(async (page: Page) => {
     try {
       await api.updatePageMeta(page.id, { favorite: !page.favorite });
       await refreshBootstrap();
@@ -403,9 +628,9 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : '操作失败');
     }
-  };
+  });
 
-  const handleMovePage = async (pageId: string, newParentId: string | null) => {
+  const handleMovePage = useStableCallback(async (pageId: string, newParentId: string | null) => {
     try {
       await api.updatePageMeta(pageId, { parentId: newParentId });
       await refreshBootstrap();
@@ -413,23 +638,27 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : '移动失败');
     }
+  });
+
+  const removeEntriesWhere = (match: (route: OverlayRoute) => boolean) => {
+    const cur = stackRef.current;
+    if (cur.length > 0 && match(cur[cur.length - 1].route)) popTop();
+    const rest = stackRef.current.filter((e) => !match(e.route));
+    if (rest.length !== stackRef.current.length) commitStack(rest);
   };
 
-  const handleTrashPage = async (pageId: string) => {
+  const handleTrashPage = useStableCallback(async (pageId: string) => {
     try {
       await api.trashPage(pageId);
-      if (overlay.kind === 'page' && overlay.pageId === pageId) {
-        setOverlay({ kind: 'none' });
-        pushPath('/');
-      }
+      removeEntriesWhere((r) => r.kind === 'page' && r.pageId === pageId);
       await refreshBootstrap();
       notify('已移入回收站，可在设置中恢复');
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
     }
-  };
+  });
 
-  const handleRestorePage = async (pageId: string) => {
+  const handleRestorePage = useStableCallback(async (pageId: string) => {
     try {
       await api.restorePage(pageId);
       await refreshBootstrap();
@@ -437,9 +666,9 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : '恢复失败');
     }
-  };
+  });
 
-  const handlePermanentDeletePage = async (pageId: string) => {
+  const handlePermanentDeletePage = useStableCallback(async (pageId: string) => {
     try {
       await api.permanentlyDeletePage(pageId);
       await refreshBootstrap();
@@ -447,11 +676,23 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
     }
-  };
+  });
 
-  const handlePageMutated = (updated: PageWithBlocks) => {
+  // Autosaves call this constantly; only touch app state when something the lists show changed.
+  const handlePageMutated = useStableCallback((updated: PageWithBlocks) => {
     setData((prev) => {
       if (!prev) return prev;
+      const existing = prev.pages.find((p) => p.id === updated.id);
+      if (
+        existing &&
+        existing.title === updated.title &&
+        existing.icon === updated.icon &&
+        existing.coverKey === updated.coverKey &&
+        existing.favorite === updated.favorite &&
+        existing.parentId === updated.parentId
+      ) {
+        return prev;
+      }
       const pages = prev.pages.map((p) =>
         p.id === updated.id
           ? {
@@ -467,24 +708,22 @@ export default function App() {
           : p
       );
       const recent = prev.recent.map((r) =>
-        r.kind === 'page' && r.targetId === updated.id
-          ? { ...r, title: updated.title || '无标题', icon: updated.icon }
-          : r
+        r.kind === 'page' && r.targetId === updated.id ? { ...r, title: updated.title || '无标题', icon: updated.icon } : r
       );
       return { ...prev, pages, recent };
     });
-  };
+  });
 
-  const handleRenameThread = async (threadId: string, title: string) => {
+  const handleRenameThread = useStableCallback(async (threadId: string, title: string) => {
     try {
       await api.updateThread(threadId, { title });
       await refreshBootstrap();
     } catch (err) {
       notify(err instanceof Error ? err.message : '重命名失败');
     }
-  };
+  });
 
-  const handleTogglePinThread = async (thread: ChatThread) => {
+  const handleTogglePinThread = useStableCallback(async (thread: ChatThread) => {
     try {
       await api.updateThread(thread.id, { pinned: !thread.pinned });
       await refreshBootstrap();
@@ -492,23 +731,32 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : '操作失败');
     }
-  };
+  });
 
-  const handleDeleteThread = async (threadId: string) => {
+  const handleDeleteThread = useStableCallback(async (threadId: string) => {
     try {
       await api.deleteThread(threadId);
-      if (overlay.kind === 'chat' && overlay.threadId === threadId) {
-        setOverlay({ kind: 'none' });
-        pushPath('/chats');
-      }
+      removeEntriesWhere((r) => r.kind === 'chat' && r.threadId === threadId);
       await refreshBootstrap();
       notify('已删除对话');
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
     }
-  };
+  });
 
-  const handleChangeTheme = async (theme: ThemePreference) => {
+  const handleSaveAgent = useStableCallback(async (agent: Parameters<typeof api.saveAgent>[0]) => {
+    await api.saveAgent(agent);
+    await refreshBootstrap();
+    notify('已保存个人代理');
+  });
+
+  const handleDeleteAgent = useStableCallback(async (agentId: string) => {
+    await api.deleteAgent(agentId);
+    await refreshBootstrap();
+    notify('已删除代理');
+  });
+
+  const handleChangeTheme = useStableCallback(async (theme: ThemePreference) => {
     applyThemeToDocument(theme);
     setData((prev) => (prev ? { ...prev, theme } : prev));
     try {
@@ -516,9 +764,9 @@ export default function App() {
     } catch {
       // local preference already applied
     }
-  };
+  });
 
-  const handleChangeDefaultModel = async (defaultModelRef: string) => {
+  const handleChangeDefaultModel = useStableCallback(async (defaultModelRef: string) => {
     setData((prev) => (prev ? { ...prev, defaultModelRef } : prev));
     try {
       await api.updateSettings({ defaultModelRef });
@@ -526,10 +774,37 @@ export default function App() {
     } catch {
       notify('更新默认模型失败');
     }
-  };
+  });
+
+  const handleChangeFastModel = useStableCallback((m: string) => {
+    setData((prev) => (prev ? { ...prev, fastModelRef: m } : prev));
+    api
+      .updateSettings({ fastModelRef: m })
+      .then(() => notify('已更新编辑器 AI 模型'))
+      .catch(() => notify('更新失败'));
+  });
+
+  const handleOpenHistory = useStableCallback(() => {
+    handleSelectTab('chats');
+    if (stackRef.current.length > 0) popAll('chats');
+  });
+
+  const handleWorkspaceMutated = useStableCallback(() => void refreshBootstrap());
+  const handleStartNewChat = useStableCallback((agentId?: string) => handleOpenBlankAi({ agentId, presentation: 'modal' }));
+  const handleDockAskAi = useStableCallback((origin: RectLike) => handleOpenBlankAi({ presentation: 'modal', origin }));
+  const handleDockCompose = useStableCallback(() => {
+    if (activeTabRef.current === 'home') void handleCreatePage(null);
+    else handleOpenBlankAi({ presentation: 'modal' });
+  });
+  const handleHomeCreatePage = useStableCallback((pid: string | null) => void handleCreatePage(pid));
+  const handleHomeToggleFavorite = useStableCallback((p: Page) => void handleToggleFavorite(p));
+  const handleHomeMovePage = useStableCallback((pid: string, parent: string | null) => void handleMovePage(pid, parent));
+  const handleHomeTrashPage = useStableCallback((pid: string) => void handleTrashPage(pid));
+  const handleChatsRename = useStableCallback((tid: string, title: string) => void handleRenameThread(tid, title));
+  const handleChatsTogglePin = useStableCallback((t: ChatThread) => void handleTogglePinThread(t));
+  const handleChatsDelete = useStableCallback((tid: string) => void handleDeleteThread(tid));
 
   const pages = data?.pages || [];
-
   useEffect(() => {
     setRegisteredPages(data?.pages || []);
   }, [data?.pages]);
@@ -540,27 +815,68 @@ export default function App() {
   const providers = data?.providers || [];
   const defaultModelRef = data?.defaultModelRef || 'gemini:gemini-4-hydrogen';
 
-  const activePageId = overlay.kind === 'page' ? overlay.pageId : null;
-  const activeThreadId = overlay.kind === 'chat' ? overlay.threadId : null;
+  const topEntry = stack[stack.length - 1] || null;
+  const activePageId = topEntry?.route.kind === 'page' ? topEntry.route.pageId : null;
+  const activeThreadId = topEntry?.route.kind === 'chat' ? topEntry.route.threadId : null;
 
   // Wide desktop: page AI opens as a side panel next to the page (like Notion), so edits are visible live.
-  const openPageAi = (pageObj: PageWithBlocks, selection?: { blockId: string; text: string }) => {
+  const openPageAi = useStableCallback((pageObj: PageWithBlocks, selection?: { blockId: string; text: string }) => {
     const scope: ContextScope = {
       mode: 'page',
       pageIds: [pageObj.id],
       selection: selection ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text } : undefined,
     };
-    if (isDesktop && isWide) {
-      setSideAi({ scope, agentId: data?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
+    if (isDesktopRef.current && isWide) {
+      setSideAi({ scope, agentId: dataRef.current?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
       return;
     }
     handleOpenBlankAi({ scope });
-  };
+  });
 
+  // ---------------------------------------------------------------------------------------------
+  // Layer wiring: each layer's coverage drives parallax / dimming of the layer right below it.
+  // ---------------------------------------------------------------------------------------------
+  const renderEntries = useMemo(() => {
+    const visible = stack.slice(-2);
+    const extra = exiting.filter((e) => !visible.some((v) => v.key === e.key));
+    return [...visible, ...extra].sort((a, b) => a.key - b.key);
+  }, [stack, exiting]);
+
+  useLayoutEffect(() => {
+    if (isDesktop) {
+      baseLayer.coveredByPush.set(0);
+      baseLayer.coveredByModal.set(0);
+      return;
+    }
+    const chain = [baseLayer, ...renderEntries.map((e) => e.layer)];
+    const unsubs: (() => void)[] = [];
+    chain.forEach((below, i) => {
+      const above = renderEntries[i];
+      if (!above) {
+        below.coveredByPush.set(0);
+        below.coveredByModal.set(0);
+        return;
+      }
+      const target = above.presentation === 'push' ? below.coveredByPush : below.coveredByModal;
+      const other = above.presentation === 'push' ? below.coveredByModal : below.coveredByPush;
+      other.set(0);
+      target.set(above.layer.coverage.get());
+      unsubs.push(above.layer.coverage.on('change', (v) => target.set(v)));
+    });
+    return () => unsubs.forEach((u) => u());
+  }, [renderEntries, baseLayer, isDesktop]);
+
+  const baseX = useTransform(baseLayer.coveredByPush, (v) => `${-COVER_PARALLAX_PERCENT * v}%`);
+  const baseScrimOpacity = useTransform([baseLayer.coveredByPush, baseLayer.coveredByModal], coveredScrimOpacity);
+
+  // ---------------------------------------------------------------------------------------------
+  // Rendering
+  // ---------------------------------------------------------------------------------------------
   const renderSideAi = () => {
     if (!sideAi) return null;
     return (
       <aside className="w-[420px] shrink-0 h-full flex flex-col border-l border-black/[0.07] dark:border-white/[0.07]">
+        <Suspense fallback={screenFallback}>
         <AiChatPanel
           key={`side-${sideAi.key}`}
           threadId={sideAi.threadId}
@@ -572,75 +888,67 @@ export default function App() {
           providers={providers}
           compact
           onClose={() => setSideAi(null)}
-          onOpenHistory={() => {
-            setActiveTab('chats');
-            pushPath('/chats');
-          }}
+          onOpenHistory={() => handleSelectTab('chats')}
           onOpenPage={handleOpenPage}
           onNewChat={() => setSideAi((prev) => (prev ? { ...prev, threadId: null, key: Date.now() } : prev))}
           onThreadChanged={(newTid) => setSideAi((prev) => (prev ? { ...prev, threadId: newTid } : prev))}
-          onWorkspaceMutated={() => void refreshBootstrap()}
+          onWorkspaceMutated={handleWorkspaceMutated}
           onNotify={notify}
         />
+        </Suspense>
       </aside>
     );
   };
 
-  const renderDetailPane = (modalPullHandlers?: ModalPullHandlers) => {
-    if (overlay.kind === 'page') {
+  const renderRoute = (entry: NavEntry | null, modalPullHandlers?: ModalPullHandlers) => {
+    const route = entry?.route;
+    if (route?.kind === 'page') {
       return (
         <PageEditorView
-          key={overlay.pageId}
-          pageId={overlay.pageId}
+          key={route.pageId}
+          pageId={route.pageId}
           allPages={pages}
           defaultModelRef={defaultModelRef}
           isOnline={isOnline}
           onBack={handleCloseOverlay}
           onOpenPage={handleOpenPage}
           onOpenPageAi={openPageAi}
-
-          onCreateSubpage={(pid) => void handleCreatePage(pid)}
+          onCreateSubpage={handleHomeCreatePage}
           onPageMutated={handlePageMutated}
-          onTrashPage={(pid) => void handleTrashPage(pid)}
+          onTrashPage={handleHomeTrashPage}
           onNotify={notify}
         />
       );
     }
 
-    if (overlay.kind === 'chat') {
+    if (route?.kind === 'chat' && entry) {
+      const isModal = !isDesktop && entry.presentation === 'modal';
       return (
         <AiChatPanel
-          key="ai-chat-panel"
-          threadId={overlay.threadId}
-          initialScope={overlay.scope}
-          initialAgentId={overlay.agentId}
+          key={isDesktop ? 'ai-chat-panel' : `ai-chat-${entry.key}`}
+          threadId={route.threadId}
+          initialScope={route.scope}
+          initialAgentId={route.agentId}
           defaultModelRef={defaultModelRef}
           pages={pages}
           agents={agents}
           providers={providers}
-          isModal={!isDesktop && overlayPresentation === 'modal'}
-          modalPullHandlers={!isDesktop && overlayPresentation === 'modal' ? modalPullHandlers : undefined}
+          isModal={isModal}
+          modalPullHandlers={isModal ? modalPullHandlers : undefined}
           onClose={handleCloseOverlay}
-          onOpenHistory={() => {
-            setActiveTab('chats');
-            setOverlay({ kind: 'none' });
-            pushPath('/chats');
-          }}
+          onOpenHistory={handleOpenHistory}
           onOpenPage={handleOpenPage}
-          onNewChat={() => handleOpenBlankAi({ agentId: overlay.agentId, presentation: overlayPresentation })}
-          onThreadChanged={(newTid) => {
-            setOverlay((prev) =>
-              prev.kind === 'chat' ? { ...prev, threadId: newTid } : prev
-            );
-            pushPath(`/chat/${encodeURIComponent(newTid)}`);
-          }}
-          onWorkspaceMutated={() => void refreshBootstrap()}
+          onNewChat={() => updateEntryRoute(entry.key, (r) => (r.kind === 'chat' ? { ...r, threadId: null } : r))}
+          onThreadChanged={(newTid) =>
+            updateEntryRoute(entry.key, (r) => (r.kind === 'chat' && r.threadId !== newTid ? { ...r, threadId: newTid } : r))
+          }
+          onWorkspaceMutated={handleWorkspaceMutated}
           onNotify={notify}
         />
       );
     }
 
-    if (overlay.kind === 'search') {
+    if (route?.kind === 'search') {
       return (
         <SearchView
           initialQuery={searchQuery}
@@ -653,19 +961,13 @@ export default function App() {
       );
     }
 
-    if (overlay.kind === 'settings') {
+    if (route?.kind === 'settings') {
       return (
         <SettingsView
           theme={data?.theme || 'dark'}
           defaultModelRef={defaultModelRef}
           fastModelRef={data?.fastModelRef || ''}
-          onChangeFastModel={(m) => {
-            setData((prev) => (prev ? { ...prev, fastModelRef: m } : prev));
-            api
-              .updateSettings({ fastModelRef: m })
-              .then(() => notify('已更新编辑器 AI 模型'))
-              .catch(() => notify('更新失败'));
-          }}
+          onChangeFastModel={handleChangeFastModel}
           providers={providers}
           trashedPages={trashedPages}
           onClose={handleCloseOverlay}
@@ -673,16 +975,14 @@ export default function App() {
           onChangeDefaultModel={(m) => void handleChangeDefaultModel(m)}
           onRestorePage={(pid) => void handleRestorePage(pid)}
           onPermanentDeletePage={(pid) => void handlePermanentDeletePage(pid)}
-          onImportCommitted={() => void refreshBootstrap()}
+          onImportCommitted={handleWorkspaceMutated}
           onNotify={notify}
         />
       );
     }
 
-    // Desktop default right workspace pane when no page/chat is selected:
-    // Directly show the most recently opened page so desktop 1440px is immediately productive!
-    const fallbackPage =
-      pages.find((p) => p.id === 'page-4000-weeks') || pages[0] || null;
+    // Desktop default right pane: show a page right away so wide screens are immediately productive.
+    const fallbackPage = pages.find((p) => p.id === 'page-4000-weeks') || pages[0] || null;
     if (fallbackPage) {
       return (
         <PageEditorView
@@ -694,10 +994,9 @@ export default function App() {
           onBack={() => {}}
           onOpenPage={handleOpenPage}
           onOpenPageAi={openPageAi}
-
-          onCreateSubpage={(pid) => void handleCreatePage(pid)}
+          onCreateSubpage={handleHomeCreatePage}
           onPageMutated={handlePageMutated}
-          onTrashPage={(pid) => void handleTrashPage(pid)}
+          onTrashPage={handleHomeTrashPage}
           onNotify={notify}
           trackRecent={false}
           hideBack
@@ -724,33 +1023,32 @@ export default function App() {
     );
   }
 
+  const baseCovered = !isDesktop && stack.length > 0;
+
   return (
     <MotionConfig reducedMotion="user">
       <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
         <div
-          className="relative w-full flex overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]"
+          className="relative w-full flex overflow-hidden bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
           style={{ height: 'var(--app-height, 100dvh)' }}
         >
-          {/* Left Column (Full-screen primary shell on iPhone/mobile with live parallax under pushed views; 390px rail on desktop >= md) */}
+          {/* Home shell: full screen on iPhone (parallaxes under pushed screens), 390px rail on desktop */}
           <motion.div
-            style={!isDesktop && overlayPresentation === 'push' ? { x: baseParallaxX } : undefined}
-            className="relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col bg-[#FFFFFF] dark:bg-[#191919] md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] will-change-transform"
+            inert={baseCovered}
+            style={!isDesktop ? { x: baseX } : undefined}
+            className="notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] will-change-transform"
           >
             <TopCapsuleNav
               activeTab={activeTab}
-              swipeProgress={tabSwipeProgress}
+              progress={tabProgress}
               userInitial={data?.user.initial || 'L'}
               onSelectTab={handleSelectTab}
               onOpenSettings={handleOpenSettings}
             />
 
-            {/* Native horizontal scroll-snap pager: swipe left/right between Home & Chats (Video 00:03-00:05, 01:53-01:54) */}
+            {/* Swipe left/right between Home & Chats (Video 00:03-00:05, 01:53-01:54) */}
             <div ref={pagerRef} className="notion-tab-pager relative flex-1 min-h-0">
-              <div
-                className="notion-tab-pane"
-                aria-hidden={activeTab !== 'home'}
-                inert={activeTab !== 'home'}
-              >
+              <div className="notion-tab-pane" aria-hidden={activeTab !== 'home'} inert={activeTab !== 'home'}>
                 <HomeView
                   pages={pages}
                   recent={recent}
@@ -758,60 +1056,39 @@ export default function App() {
                   isBootstrapping={!data}
                   onOpenPage={handleOpenPage}
                   onOpenThread={handleOpenThread}
-                  onCreatePage={(pid) => void handleCreatePage(pid)}
-                  onToggleFavorite={(p) => void handleToggleFavorite(p)}
-                  onMovePage={(pid, newParent) => void handleMovePage(pid, newParent)}
-                  onTrashPage={(pid) => void handleTrashPage(pid)}
+                  onCreatePage={handleHomeCreatePage}
+                  onToggleFavorite={handleHomeToggleFavorite}
+                  onMovePage={handleHomeMovePage}
+                  onTrashPage={handleHomeTrashPage}
                   onNotify={notify}
                 />
               </div>
 
-              <div
-                className="notion-tab-pane"
-                aria-hidden={activeTab !== 'chats'}
-                inert={activeTab !== 'chats'}
-              >
+              <div className="notion-tab-pane" aria-hidden={activeTab !== 'chats'} inert={activeTab !== 'chats'}>
                 <ChatsView
                   threads={threads}
                   agents={agents}
                   activeThreadId={activeThreadId}
                   onOpenThread={handleOpenThread}
-                  onStartNewChat={(agentId) => handleOpenBlankAi({ agentId, presentation: 'modal' })}
+                  onStartNewChat={handleStartNewChat}
                   onOpenLinkedPage={handleOpenPage}
-                  onRenameThread={(tid, title) => void handleRenameThread(tid, title)}
-                  onTogglePinThread={(t) => void handleTogglePinThread(t)}
-                  onDeleteThread={(tid) => void handleDeleteThread(tid)}
-                  onSaveAgent={async (agent) => {
-                    await api.saveAgent(agent);
-                    await refreshBootstrap();
-                    notify('已保存个人代理');
-                  }}
-                  onDeleteAgent={async (agentId) => {
-                    await api.deleteAgent(agentId);
-                    await refreshBootstrap();
-                    notify('已删除代理');
-                  }}
+                  onRenameThread={handleChatsRename}
+                  onTogglePinThread={handleChatsTogglePin}
+                  onDeleteThread={handleChatsDelete}
+                  onSaveAgent={handleSaveAgent}
+                  onDeleteAgent={handleDeleteAgent}
                 />
               </div>
             </div>
 
-            {/* Floating 3-piece Liquid Glass Dock */}
             <FloatingDock
-              visible={!viewport.isKeyboardOpen}
               composeLabel={activeTab === 'home' ? '新建页面' : '新建对话'}
               onSearch={handleOpenSearch}
-              onAskAi={() => handleOpenBlankAi({ presentation: 'modal' })}
-              onCompose={() => {
-                if (activeTab === 'home') {
-                  void handleCreatePage(null);
-                } else {
-                  handleOpenBlankAi({ presentation: 'modal' });
-                }
-              }}
+              onAskAi={handleDockAskAi}
+              onCompose={handleDockCompose}
             />
 
-            {/* Real-time dimming scrim behind pushed/modal mobile overlays */}
-            {!isDesktop && overlay.kind !== 'none' && (
+            {!isDesktop && (
               <motion.div
                 aria-hidden="true"
                 style={{ opacity: baseScrimOpacity }}
@@ -820,37 +1097,42 @@ export default function App() {
             )}
           </motion.div>
 
-          {/* Desktop Right Workspace Pane (>= md) */}
           {isDesktop && (
             <div className="flex flex-1 min-w-0 h-full bg-[#FFFFFF] dark:bg-[#191919]">
               <div className="flex flex-1 min-w-0 h-full flex-col">
                 <ErrorBoundary fallbackTitle="详情视图出现异常" onReset={handleCloseOverlay}>
-                  {renderDetailPane()}
+                  <Suspense fallback={screenFallback}>{renderRoute(topEntry)}</Suspense>
                 </ErrorBoundary>
               </div>
-              {isWide && overlay.kind !== 'chat' && renderSideAi()}
+              {isWide && topEntry?.route.kind !== 'chat' && renderSideAi()}
             </div>
           )}
 
-          {/* Mobile Full-Screen Overlays (< md): Interactive edge swipe-back push OR pull-down card shrink modal */}
-          <AnimatePresence>
-            {!isDesktop && overlay.kind !== 'none' && (
-              <MobileOverlayShell
-                key={`mobile-overlay-${overlay.kind}-${overlay.kind === 'page' ? overlay.pageId : overlay.kind === 'chat' ? (overlay.threadId || 'new') : 'view'}`}
-                presentation={overlayPresentation}
-                overlayProgress={overlayProgress}
-                onDismiss={handleCloseOverlay}
-              >
-                {(modalPullHandlers) => (
-                  <ErrorBoundary fallbackTitle="页面视图出现异常" onReset={handleCloseOverlay}>
-                    {renderDetailPane(modalPullHandlers)}
-                  </ErrorBoundary>
-                )}
-              </MobileOverlayShell>
-            )}
-          </AnimatePresence>
+          {/* iPhone navigation stack: push screens with edge swipe-back, AI as a zoom card */}
+          {!isDesktop &&
+            renderEntries.map((entry, index) => {
+              const isTop = topEntry?.key === entry.key;
+              return (
+                <MobileOverlayShell
+                  key={entry.key}
+                  presentation={entry.presentation}
+                  layer={entry.layer}
+                  origin={entry.origin}
+                  isTop={isTop}
+                  animateIn={entry.animateIn}
+                  deferContent={exiting.length > 0 && entry.layer.progress.get() >= 1}
+                  zIndex={40 + index}
+                  onGestureDismissed={() => handleGestureDismissed(entry.key)}
+                >
+                  {(modalPullHandlers) => (
+                    <ErrorBoundary fallbackTitle="页面视图出现异常" onReset={handleCloseOverlay}>
+                      <Suspense fallback={screenFallback}>{renderRoute(entry, modalPullHandlers)}</Suspense>
+                    </ErrorBoundary>
+                  )}
+                </MobileOverlayShell>
+              );
+            })}
 
-          {/* Subtle Offline Banner (Only when actually offline) */}
           <AnimatePresence>
             {!isOnline && (
               <motion.div
@@ -859,14 +1141,14 @@ export default function App() {
                 exit={{ opacity: 0, y: -12 }}
                 transition={NOTION_SPRINGS.dock}
                 role="status"
-                className="fixed top-3 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full bg-amber-600 text-white text-[12.5px] font-medium shadow-lg"
+                className="fixed left-1/2 -translate-x-1/2 z-[1100] px-3.5 py-1.5 rounded-full bg-amber-600 text-white text-[12.5px] font-medium shadow-lg"
+                style={{ top: 'calc(var(--safe-top) + 8px)' }}
               >
                 离线模式 · 已启用本地缓存，联网后自动同步
               </motion.div>
             )}
           </AnimatePresence>
 
-          {/* Subtle Toast Feedback */}
           <AnimatePresence>
             {toast && (
               <motion.div
@@ -876,7 +1158,7 @@ export default function App() {
                 transition={NOTION_SPRINGS.dock}
                 role="status"
                 aria-live="polite"
-                className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
+                className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
               >
                 {toast}
               </motion.div>

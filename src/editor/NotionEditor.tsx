@@ -1,4 +1,4 @@
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from '@blocknote/core/extensions';
 import { zh } from '@blocknote/core/locales';
 import {
@@ -46,7 +46,8 @@ export interface NotionEditorHandle {
 
 interface NotionEditorProps {
   pageId: string;
-  pageTitle: string;
+  /** Read lazily so typing the page title doesn't re-render the editor. */
+  getPageTitle: () => string;
   initialBlocks: Block[];
   onBlocksChange: (blocks: EditorBlocks) => void;
   onCreateSubpage: () => void;
@@ -115,8 +116,8 @@ const AiToolbarButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
   );
 };
 
-export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
-  ({ pageId, pageTitle, initialBlocks, onBlocksChange, onCreateSubpage, onNotify, onFocusChange }, ref) => {
+const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
+  ({ pageId, getPageTitle, initialBlocks, onBlocksChange, onCreateSubpage, onNotify, onFocusChange }, ref) => {
     const isDark = useIsDark();
     const isMobile = useIsMobile();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -541,6 +542,9 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
           onChange={handleChange}
           formattingToolbar={false}
           slashMenu={false}
+          // Notion iOS shows no drag handle beside blocks; on touch, blocks move with the toolbar's up/down buttons.
+          sideMenu={!isMobile}
+          tableHandles={!isMobile}
           data-mynotion-editor=""
         >
           <FormattingToolbarController formattingToolbar={aiSession || isMobile ? HiddenToolbar : formattingToolbar} />
@@ -566,7 +570,7 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
             key={aiSession.id}
             session={aiSession}
             editor={editor}
-            pageTitle={pageTitle}
+            pageTitle={getPageTitle()}
             sessionKey={pageId}
             isMobile={isMobile}
             onClose={closeAi}
@@ -577,4 +581,7 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
     );
   }
 );
-NotionEditor.displayName = 'NotionEditor';
+NotionEditorInner.displayName = 'NotionEditor';
+
+/** Memoized: the page re-renders on every title keystroke and autosave; BlockNote doesn't need to. */
+export const NotionEditor = memo(NotionEditorInner);

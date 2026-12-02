@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ChevronRight,
@@ -13,6 +13,7 @@ import {
 import type { Page, RecentItem } from '../types/workspace';
 import { wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
+import { usePersistedScroll } from '../lib/hooks';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 
@@ -41,7 +42,7 @@ function readBoolPref(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
-export const HomeView: React.FC<HomeViewProps> = ({
+export const HomeView = memo(function HomeView({
   pages,
   recent,
   activePageId,
@@ -53,7 +54,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onMovePage,
   onTrashPage,
   onNotify,
-}) => {
+}: HomeViewProps) {
   const [recentOpen, setRecentOpen] = useState(() => readBoolPref('notion_sec_recent', true));
   const [favOpen, setFavOpen] = useState(() => readBoolPref('notion_sec_fav', true));
   const [privateOpen, setPrivateOpen] = useState(() => readBoolPref('notion_sec_private', true));
@@ -62,18 +63,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [actionPage, setActionPage] = useState<Page | null>(null);
   const [moveTargetPage, setMoveTargetPage] = useState<Page | null>(null);
   const longPressTimer = useRef<number | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    try {
-      const saved = Number(sessionStorage.getItem('notion_scroll_home') || '0');
-      if (saved > 0) el.scrollTop = saved;
-    } catch {
-      // ignore
-    }
-  }, []);
+  // iOS still fires `click` when a long press ends; swallow it so the action sheet isn't followed by navigation.
+  const longPressFiredRef = useRef(false);
+  const { ref: scrollRef, onScroll } = usePersistedScroll<HTMLDivElement>('notion_scroll_home');
 
   const favorites = useMemo(() => pages.filter((p) => p.favorite), [pages]);
 
@@ -111,7 +103,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const startLongPress = (page: Page) => {
     cancelLongPress();
+    longPressFiredRef.current = false;
     longPressTimer.current = window.setTimeout(() => {
+      longPressTimer.current = null;
+      longPressFiredRef.current = true;
       setActionPage(page);
     }, 480);
   };
@@ -121,6 +116,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
       window.clearTimeout(longPressTimer.current);
       longPressTimer.current = null;
     }
+  };
+
+  /** Wraps a row tap so it is ignored right after a long press opened the action sheet. */
+  const tap = (fn: () => void) => () => {
+    if (longPressFiredRef.current) {
+      longPressFiredRef.current = false;
+      return;
+    }
+    fn();
   };
 
   const copyPageLink = (page: Page) => {
@@ -140,17 +144,36 @@ export const HomeView: React.FC<HomeViewProps> = ({
       return (
         <div key={page.id}>
           <div
-            className={`group flex items-center min-h-[42px] rounded-[10px] transition-colors ${
+            className={`group flex items-center min-h-[42px] md:min-h-[36px] rounded-[10px] transition-colors ${
               isSelected
                 ? 'bg-black/[0.055] dark:bg-white/[0.08]'
                 : 'hover:bg-black/[0.038] dark:hover:bg-white/[0.045]'
             }`}
-            style={{ paddingLeft: `${depth * 18 + 6}px` }}
+            style={{ paddingLeft: `${depth * 18}px` }}
             onTouchStart={() => startLongPress(page)}
             onTouchEnd={cancelLongPress}
             onTouchMove={cancelLongPress}
+            onTouchCancel={cancelLongPress}
           >
-            {hasChildren ? (
+            {/* Same icon column as the Recent rows: Notion iOS lists private pages flush (Video 00:00, 01:04). */}
+            <button
+              type="button"
+              onClick={tap(() => onOpenPage(page.id))}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setActionPage(page);
+              }}
+              className="notion-row flex-1 min-w-0 min-h-[42px] md:min-h-[36px] pl-2.5 py-1.5 pr-2 flex items-center gap-2.5 text-left rounded-lg"
+            >
+              <span className="shrink-0 w-[21px] h-[21px] flex items-center justify-center text-[17px] text-[#8F8E8A] dark:text-[#8E8C87]">
+                {page.icon ? page.icon : <NotionPageIcon className="w-[18px] h-[18px]" />}
+              </span>
+              <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
+                {page.title || '无标题'}
+              </span>
+            </button>
+
+            {hasChildren && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -159,34 +182,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 }}
                 aria-label={`${isExpanded ? '折叠' : '展开'}「${page.title}」`}
                 aria-expanded={isExpanded}
-                className="shrink-0 w-6 h-8 flex items-center justify-center rounded-md text-[#8F8E8A] dark:text-[#8E8C87] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                className="shrink-0 w-9 h-9 mr-0.5 flex items-center justify-center rounded-lg text-[#B4B3AF] dark:text-[#6F6E6A] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
               >
                 <ChevronRight
-                  className={`w-[14px] h-[14px] transition-transform duration-200 ease-out ${
+                  className={`w-[15px] h-[15px] transition-transform duration-200 ease-out ${
                     isExpanded ? 'rotate-90' : 'rotate-0'
                   }`}
                 />
               </button>
-            ) : (
-              <span className="w-6 shrink-0" aria-hidden="true" />
             )}
-
-            <button
-              type="button"
-              onClick={() => onOpenPage(page.id)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setActionPage(page);
-              }}
-              className="notion-row flex-1 min-w-0 min-h-[42px] py-1.5 pr-2 flex items-center gap-2.5 text-left rounded-lg"
-            >
-              <span className="shrink-0 w-[21px] h-[21px] flex items-center justify-center text-[17px] text-[#8F8E8A] dark:text-[#8E8C87]">
-                {page.icon ? page.icon : <NotionPageIcon className="w-[18px] h-[18px]" />}
-              </span>
-              <span className="text-[16px] leading-[1.35] font-normal text-[#191919] dark:text-[#EBEBEB] truncate">
-                {page.title || '无标题'}
-              </span>
-            </button>
 
             <button
               type="button"
@@ -209,7 +213,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 animate={{ height: 'auto', opacity: 1 }}
                 exit={{ height: 0, opacity: 0 }}
                 transition={NOTION_SPRINGS.disclosure}
-                className="overflow-hidden mt-0.5"
+                className="overflow-hidden"
               >
                 {renderPageTree(children, depth + 1)}
               </motion.div>
@@ -223,13 +227,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   return (
     <div
       ref={scrollRef}
-      onScroll={(e) => {
-        try {
-          sessionStorage.setItem('notion_scroll_home', String(e.currentTarget.scrollTop));
-        } catch {
-          // ignore
-        }
-      }}
+      onScroll={onScroll}
       className="notion-scroll flex-1 px-3 sm:px-4 pb-28"
       style={{ paddingTop: 'calc(var(--safe-top) + 64px)' }}
     >
@@ -260,7 +258,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   type="button"
                   onClick={() => toggleSection('notion_sec_recent', setRecentOpen)}
                   aria-expanded={recentOpen}
-                  className="flex items-center gap-1 py-1 text-[13px] font-medium text-[#8F8E8A] dark:text-[#8F8D88] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+                  className="flex items-center gap-1 py-1 notion-ui-small font-medium text-[#8F8E8A] dark:text-[#8F8D88] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
                 >
                   <span>最近</span>
                   <ChevronRight
@@ -279,7 +277,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     animate={{ height: 'auto', opacity: 1 }}
                     exit={{ height: 0, opacity: 0 }}
                     transition={NOTION_SPRINGS.disclosure}
-                    className="overflow-hidden space-y-0.5"
+                    className="overflow-hidden"
                   >
                     {recent.slice(0, 8).map((item) => {
                       const isSelected = item.kind === 'page' && activePageId === item.targetId;
@@ -292,7 +290,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               ? onOpenPage(item.targetId)
                               : onOpenThread(item.targetId)
                           }
-                          className={`notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left ${
+                          className={`notion-row w-full min-h-[42px] md:min-h-[36px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left ${
                             isSelected
                               ? 'bg-black/[0.055] dark:bg-white/[0.08]'
                               : 'hover:bg-black/[0.038] dark:hover:bg-white/[0.045]'
@@ -307,7 +305,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               <NotionPageIcon className="w-[18px] h-[18px]" />
                             )}
                           </span>
-                          <span className="text-[16px] leading-[1.35] font-normal text-[#191919] dark:text-[#EBEBEB] truncate">
+                          <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
                             {item.title}
                           </span>
                         </button>
@@ -327,7 +325,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   type="button"
                   onClick={() => toggleSection('notion_sec_fav', setFavOpen)}
                   aria-expanded={favOpen}
-                  className="flex items-center gap-1 py-1 text-[13px] font-medium text-[#8F8E8A] dark:text-[#8F8D88] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+                  className="flex items-center gap-1 py-1 notion-ui-small font-medium text-[#8F8E8A] dark:text-[#8F8D88] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
                 >
                   <span>收藏</span>
                   <ChevronRight
@@ -345,19 +343,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     animate={{ height: 'auto', opacity: 1 }}
                     exit={{ height: 0, opacity: 0 }}
                     transition={NOTION_SPRINGS.disclosure}
-                    className="overflow-hidden space-y-0.5"
+                    className="overflow-hidden"
                   >
                     {favorites.map((page) => (
                       <button
                         key={`fav-${page.id}`}
                         type="button"
                         onClick={() => onOpenPage(page.id)}
-                        className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
+                        className="notion-row w-full min-h-[42px] md:min-h-[36px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
                       >
                         <span className="shrink-0 w-[21px] h-[21px] flex items-center justify-center text-[17px] text-[#8F8E8A] dark:text-[#8E8C87]">
                           {page.icon ? page.icon : <NotionPageIcon className="w-[18px] h-[18px]" />}
                         </span>
-                        <span className="text-[16px] leading-[1.35] font-normal text-[#191919] dark:text-[#EBEBEB] truncate">
+                        <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
                           {page.title || '无标题'}
                         </span>
                       </button>
@@ -375,7 +373,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 type="button"
                 onClick={() => toggleSection('notion_sec_private', setPrivateOpen)}
                 aria-expanded={privateOpen}
-                className="flex items-center gap-1 py-1 text-[13px] font-medium text-[#8F8E8A] dark:text-[#8F8D88] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+                className="flex items-center gap-1 py-1 notion-ui-small font-medium text-[#8F8E8A] dark:text-[#8F8D88] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
               >
                 <span>私人</span>
                 <ChevronRight
@@ -403,7 +401,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   animate={{ height: 'auto', opacity: 1 }}
                   exit={{ height: 0, opacity: 0 }}
                   transition={NOTION_SPRINGS.disclosure}
-                  className="overflow-hidden space-y-0.5"
+                  className="overflow-hidden"
                 >
                   {rootPages.length === 0 ? (
                     <p className="px-3 py-6 text-[14px] text-[#8F8E8A] dark:text-[#8F8D88]">
@@ -558,4 +556,4 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </ActionSheet>
     </div>
   );
-};
+});

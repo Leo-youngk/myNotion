@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useMemo, useRef, useState } from 'react';
 import {
   Edit3,
   ExternalLink,
@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { ChatThread, PersonalAgent } from '../types/workspace';
 import { groupThreadsByDate } from '../lib/workspaceLogic';
+import { usePersistedScroll } from '../lib/hooks';
 import { NotionAiAvatar, NotionAllAgentsIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 
@@ -33,7 +34,7 @@ interface ChatsViewProps {
   onDeleteAgent: (agentId: string) => Promise<void>;
 }
 
-export const ChatsView: React.FC<ChatsViewProps> = ({
+export const ChatsView = memo(function ChatsView({
   threads,
   agents,
   activeThreadId,
@@ -45,32 +46,25 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
   onDeleteThread,
   onSaveAgent,
   onDeleteAgent,
-}) => {
+}: ChatsViewProps) {
   const [actionThread, setActionThread] = useState<ChatThread | null>(null);
   const [renamingThread, setRenamingThread] = useState<ChatThread | null>(null);
   const [renameText, setRenameText] = useState('');
   const [showAllAgents, setShowAllAgents] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Partial<PersonalAgent> | null>(null);
   const longPressTimer = useRef<number | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    try {
-      const saved = Number(sessionStorage.getItem('notion_scroll_chats') || '0');
-      if (saved > 0) el.scrollTop = saved;
-    } catch {
-      // ignore
-    }
-  }, []);
+  const longPressFiredRef = useRef(false);
+  const { ref: scrollRef, onScroll } = usePersistedScroll<HTMLDivElement>('notion_scroll_chats');
 
   const grouped = useMemo(() => groupThreadsByDate(threads), [threads]);
   const defaultAgent = agents.find((a) => a.isDefault) || agents[0];
 
   const startLongPress = (thread: ChatThread) => {
     cancelLongPress();
+    longPressFiredRef.current = false;
     longPressTimer.current = window.setTimeout(() => {
+      longPressTimer.current = null;
+      longPressFiredRef.current = true;
       setActionThread(thread);
     }, 480);
   };
@@ -106,29 +100,23 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
   return (
     <div
       ref={scrollRef}
-      onScroll={(e) => {
-        try {
-          sessionStorage.setItem('notion_scroll_chats', String(e.currentTarget.scrollTop));
-        } catch {
-          // ignore
-        }
-      }}
+      onScroll={onScroll}
       className="notion-scroll flex-1 px-3 sm:px-4 pb-28"
       style={{ paddingTop: 'calc(var(--safe-top) + 64px)' }}
     >
       {/* Agents section — strictly Personal AI + All Personal Agents (Video 00:01) */}
       <section aria-label="代理" className="mb-4">
-        <div className="px-2.5 py-1 text-[13px] font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
+        <div className="px-2.5 py-1 notion-ui-small font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
           代理
         </div>
-        <div className="space-y-0.5">
+        <div>
           <button
             type="button"
             onClick={() => onStartNewChat(defaultAgent?.id)}
-            className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[40px] md:min-h-[36px] px-2.5 py-1 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
           >
             <NotionAiAvatar size={23} className="shrink-0" />
-            <span className="text-[16px] font-normal text-[#191919] dark:text-[#EBEBEB] truncate">
+            <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
               {defaultAgent?.name || 'Notion AI'}
             </span>
           </button>
@@ -136,12 +124,12 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
           <button
             type="button"
             onClick={() => setShowAllAgents(true)}
-            className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[40px] md:min-h-[36px] px-2.5 py-1 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
           >
             <span className="w-[23px] h-[23px] flex items-center justify-center text-[#8F8E8A] dark:text-[#ABA9A4]">
               <NotionAllAgentsIcon className="w-[18px] h-[18px]" />
             </span>
-            <span className="text-[16px] font-normal text-[#191919] dark:text-[#EBEBEB]">所有代理</span>
+            <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB]">所有代理</span>
           </button>
         </div>
       </section>
@@ -154,16 +142,16 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
       ) : (
         grouped.map((group) => (
           <section key={group.key} aria-label={group.label} className="mb-4">
-            <div className="px-2.5 py-1 text-[13px] font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
+            <div className="px-2.5 py-1 notion-ui-small font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
               {group.label}
             </div>
-            <div className="space-y-0.5">
+            <div>
               {group.threads.map((thread) => {
                 const isSelected = activeThreadId === thread.id;
                 return (
                   <div
                     key={thread.id}
-                    className={`group flex items-center min-h-[42px] rounded-[10px] transition-colors ${
+                    className={`group flex items-center min-h-[40px] md:min-h-[36px] rounded-[10px] transition-colors ${
                       isSelected
                         ? 'bg-black/[0.055] dark:bg-white/[0.08]'
                         : 'hover:bg-black/[0.038] dark:hover:bg-white/[0.045]'
@@ -171,20 +159,27 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
                     onTouchStart={() => startLongPress(thread)}
                     onTouchEnd={cancelLongPress}
                     onTouchMove={cancelLongPress}
+                    onTouchCancel={cancelLongPress}
                   >
                     <button
                       type="button"
-                      onClick={() => onOpenThread(thread.id)}
+                      onClick={() => {
+                        if (longPressFiredRef.current) {
+                          longPressFiredRef.current = false;
+                          return;
+                        }
+                        onOpenThread(thread.id);
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         setActionThread(thread);
                       }}
-                      className="notion-row flex-1 min-w-0 min-h-[42px] px-2.5 py-1.5 flex items-center gap-2 text-left rounded-lg"
+                      className="notion-row flex-1 min-w-0 min-h-[40px] md:min-h-[36px] px-2.5 py-1 flex items-center gap-2 text-left rounded-lg"
                     >
                       {thread.pinned && (
                         <Pin className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A] dark:text-[#ABA9A4]" />
                       )}
-                      <span className="text-[16px] leading-[1.35] font-normal text-[#191919] dark:text-[#EBEBEB] truncate">
+                      <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
                         {thread.title}
                       </span>
                     </button>
@@ -458,4 +453,4 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
       </ActionSheet>
     </div>
   );
-};
+});

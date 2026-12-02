@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronLeft, Search, X } from 'lucide-react';
 import type { RecentItem, SearchResultItem } from '../types/workspace';
 import { api } from '../lib/api';
 import { splitHighlightSegments } from '../lib/workspaceLogic';
+import { usePersistedScroll } from '../lib/hooks';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
 
 interface SearchViewProps {
@@ -47,7 +48,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [titleMatches, setTitleMatches] = useState<SearchResultItem[]>([]);
   const [contentMatches, setContentMatches] = useState<SearchResultItem[]>([]);
   const [searching, setSearching] = useState(false);
-  const scrollRef = useRef<HTMLElement | null>(null);
+  const { ref: scrollRef, onScroll: persistScroll } = usePersistedScroll<HTMLElement>('notion_scroll_search');
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -125,8 +126,8 @@ export const SearchView: React.FC<SearchViewProps> = ({
         </div>
 
         {/* Search Input */}
-        <div className="relative flex items-center">
-          <Search className="w-[18px] h-[18px] absolute left-3.5 text-[#777773] dark:text-[#8E8C87] pointer-events-none" />
+        <div className="notion-glass-field relative flex items-center h-11 rounded-full">
+          <Search className="w-[18px] h-[18px] absolute z-[2] left-3.5 text-[#777773] dark:text-[#8E8C87] pointer-events-none" />
           <input
             type="text"
             role="searchbox"
@@ -135,14 +136,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
             autoFocus
             placeholder="搜索页面标题、正文或对话…"
             aria-label="搜索工作区"
-            className="w-full h-11 pl-10 pr-10 rounded-full bg-[#F4F4F3] dark:bg-[#2B2B29] text-[#272725] dark:text-[#EBEBEB] placeholder:text-[#777773] dark:placeholder:text-[#8E8C87] border border-black/[0.06] dark:border-white/[0.07] focus:outline-none focus:border-black/20 dark:focus:border-white/25"
+            className="w-full h-11 pl-10 pr-10 rounded-full bg-transparent text-[#272725] dark:text-[#EBEBEB] placeholder:text-[#777773] dark:placeholder:text-[#8E8C87] focus:outline-none"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery('')}
               aria-label="清除搜索词"
-              className="absolute right-2 w-8 h-8 rounded-full flex items-center justify-center text-[#777773] dark:text-[#ABA9A4]"
+              className="absolute z-[2] right-2 w-8 h-8 rounded-full flex items-center justify-center text-[#777773] dark:text-[#ABA9A4]"
             >
               <X className="w-4 h-4" />
             </button>
@@ -177,13 +178,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       {/* Results List */}
       <main
         ref={scrollRef}
-        onScroll={(e) => {
-          try {
-            sessionStorage.setItem('notion_scroll_search', String(e.currentTarget.scrollTop));
-          } catch {
-            // ignore
-          }
-        }}
+        onScroll={persistScroll}
         className="notion-scroll flex-1 px-3 sm:px-5 py-3"
       >
         {!query.trim() ? (

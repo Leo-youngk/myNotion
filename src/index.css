@@ -1,25 +1,65 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/*
+ * Notion's own zh-CN font stacks, copied verbatim from notion.so's production bundle
+ * (module `vc(locale)`): SF Pro + PingFang SC on Apple devices, Segoe UI Variable + Microsoft YaHei
+ * on Windows. Code uses Notion's "githubMono" stack.
+ */
+@theme {
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", Helvetica, "PingFang SC", "Microsoft YaHei", Helvetica, "Apple Color Emoji", Arial, sans-serif, "Segoe UI Emoji", "Segoe UI Symbol";
+  --font-serif: Lyon-Text, Georgia, "Songti SC", "SimSun", "Noto Serif SC", serif;
+  --font-mono: "SFMono-Regular", Menlo, Consolas, "PT Mono", "Liberation Mono", Courier, monospace;
+}
+
 @layer base {
   :root {
     color-scheme: light;
     --surface-canvas: #FFFFFF;
+    /* Home / Chats root screens sit on Notion's warm sidebar gray (Video 00:00 vs 01:04) */
+    --surface-home: #F7F6F5;
     --surface-ai: #FFFFFF;
-    --surface-capsule-active: rgba(235, 235, 233, 0.92);
-    --surface-capsule-idle: rgba(246, 246, 245, 0.88);
+    --surface-capsule-active: rgba(55, 53, 47, 0.085);
+    --surface-capsule-idle: rgba(55, 53, 47, 0.052);
     --surface-composer: #FFFFFF;
     --surface-elevated: #FFFFFF;
     --surface-hover: rgba(15, 15, 15, 0.042);
+    --surface-pressed: rgba(55, 53, 47, 0.075);
     --text-primary: #191919;
     --text-body: #262624;
     --text-secondary: #787774;
     --text-tertiary: #9B9A97;
     --border-hairline: rgba(15, 15, 15, 0.08);
-    --glass-bg: rgba(255, 255, 255, 0.78);
-    --glass-bg-strong: rgba(255, 255, 255, 0.88);
+    --glass-bg: rgba(250, 250, 250, 0.8);
+    --glass-bg-pressed: rgba(240, 240, 240, 0.86);
+    --glass-bg-strong: rgba(255, 255, 255, 0.94);
     --glass-border: rgba(15, 15, 15, 0.08);
-    --glass-shadow: 0 4px 20px rgba(0, 0, 0, 0.075), 0 1px 3px rgba(0, 0, 0, 0.04), inset 0 0.5px 0 rgba(255, 255, 255, 0.96);
+    --glass-field-bg: rgba(246, 246, 245, 0.78);
+    --glass-field-bg-focus: rgba(255, 255, 255, 0.92);
+    --glass-glow: rgba(255, 255, 255, 0.9);
+    --glass-rim: linear-gradient(
+      135deg,
+      rgba(255, 255, 255, 1) 0%,
+      rgba(255, 255, 255, 0.55) 32%,
+      rgba(255, 255, 255, 0.3) 50%,
+      rgba(255, 255, 255, 0.55) 68%,
+      rgba(255, 255, 255, 0.95) 100%
+    );
+    --glass-shadow:
+      inset 0 0 10px rgba(0, 0, 0, 0.032),
+      0 0 0 0.5px rgba(0, 0, 0, 0.085),
+      0 1px 2px rgba(0, 0, 0, 0.045),
+      0 5px 18px rgba(0, 0, 0, 0.065);
+    --glass-shadow-subtle:
+      inset 0 0 8px rgba(0, 0, 0, 0.025),
+      0 0 0 0.5px rgba(0, 0, 0, 0.075),
+      0 1px 2px rgba(0, 0, 0, 0.035),
+      0 3px 12px rgba(0, 0, 0, 0.045);
+    --glass-shadow-focus:
+      inset 0 0 8px rgba(0, 0, 0, 0.02),
+      0 0 0 0.5px rgba(0, 0, 0, 0.1),
+      0 2px 4px rgba(0, 0, 0, 0.04),
+      0 8px 24px rgba(0, 0, 0, 0.08);
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
     --app-height: 100dvh;
@@ -29,21 +69,49 @@
   .dark {
     color-scheme: dark;
     --surface-canvas: #191919;
+    --surface-home: #202020;
     --surface-ai: #191919;
-    --surface-capsule-active: rgba(58, 58, 56, 0.92);
-    --surface-capsule-idle: rgba(42, 42, 40, 0.88);
+    --surface-capsule-active: rgba(255, 255, 255, 0.11);
+    --surface-capsule-idle: rgba(255, 255, 255, 0.06);
     --surface-composer: #252524;
     --surface-elevated: #252524;
     --surface-hover: rgba(255, 255, 255, 0.055);
+    --surface-pressed: rgba(255, 255, 255, 0.075);
     --text-primary: #EBEBEB;
     --text-body: #E3E3E0;
     --text-secondary: #9B9A97;
     --text-tertiary: #757470;
     --border-hairline: rgba(255, 255, 255, 0.085);
-    --glass-bg: rgba(42, 42, 40, 0.78);
-    --glass-bg-strong: rgba(32, 32, 30, 0.88);
+    --glass-bg: rgba(44, 44, 42, 0.74);
+    --glass-bg-pressed: rgba(58, 58, 56, 0.8);
+    --glass-bg-strong: rgba(37, 37, 36, 0.94);
     --glass-border: rgba(255, 255, 255, 0.11);
-    --glass-shadow: 0 6px 24px rgba(0, 0, 0, 0.44), 0 1px 3px rgba(0, 0, 0, 0.25), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+    --glass-field-bg: rgba(46, 46, 44, 0.72);
+    --glass-field-bg-focus: rgba(40, 40, 38, 0.92);
+    --glass-glow: rgba(255, 255, 255, 0.14);
+    --glass-rim: linear-gradient(
+      135deg,
+      rgba(255, 255, 255, 0.3) 0%,
+      rgba(255, 255, 255, 0.08) 32%,
+      rgba(255, 255, 255, 0.03) 50%,
+      rgba(255, 255, 255, 0.08) 68%,
+      rgba(255, 255, 255, 0.2) 100%
+    );
+    --glass-shadow:
+      inset 0 0 10px rgba(255, 255, 255, 0.025),
+      0 0 0 0.5px rgba(0, 0, 0, 0.45),
+      0 1px 2px rgba(0, 0, 0, 0.25),
+      0 6px 22px rgba(0, 0, 0, 0.4);
+    --glass-shadow-subtle:
+      inset 0 0 8px rgba(255, 255, 255, 0.02),
+      0 0 0 0.5px rgba(0, 0, 0, 0.4),
+      0 1px 2px rgba(0, 0, 0, 0.2),
+      0 3px 14px rgba(0, 0, 0, 0.3);
+    --glass-shadow-focus:
+      inset 0 0 8px rgba(255, 255, 255, 0.02),
+      0 0 0 0.5px rgba(0, 0, 0, 0.5),
+      0 2px 4px rgba(0, 0, 0, 0.25),
+      0 8px 26px rgba(0, 0, 0, 0.45);
   }
 
   html,
@@ -56,10 +124,11 @@
     overflow: hidden;
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Helvetica Neue", sans-serif;
+    /* Notion leaves smoothing on `auto`; `optimizeLegibility` was also slowing long-page layout. */
+    -webkit-font-smoothing: auto;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    font-family: var(--font-sans);
     background-color: var(--surface-canvas);
     color: var(--text-primary);
   }
@@ -86,28 +155,186 @@
   }
 }
 
-/* Native Notion iOS Liquid Glass pill & circular button */
-.notion-glass {
-  background-color: var(--glass-bg);
-  border: 0.5px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  backdrop-filter: blur(24px) saturate(180%);
-  transform: translateZ(0);
-  backface-visibility: hidden;
-  will-change: transform, opacity;
+/* Notion UI text scale: iPhone "redesign" 17/24 & 14/20, desktop sidebar 15/22 & 12.5/18 */
+.notion-ui-text {
+  font-size: 17px;
+  line-height: 24px;
+}
+.notion-ui-small {
+  font-size: 14px;
+  line-height: 20px;
+}
+.notion-chat-text {
+  font-size: 17px;
+  line-height: 1.47;
+}
+@media (min-width: 768px) {
+  .notion-ui-text {
+    font-size: 15px;
+    line-height: 22px;
+  }
+  .notion-ui-small {
+    font-size: 12.5px;
+    line-height: 18px;
+  }
+  .notion-chat-text {
+    font-size: 15px;
+    line-height: 1.6;
+  }
 }
 
-.notion-glass-subtle {
-  background-color: var(--surface-capsule-idle);
-  border: 0.5px solid var(--glass-border);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.045), inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
-  backdrop-filter: blur(20px) saturate(170%);
+.notion-home-surface {
+  background-color: var(--surface-home);
 }
 
-.dark .notion-glass-subtle {
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.32), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+/*
+ * Liquid Glass material, modelled on iOS 26 as Notion draws it (Video 00:00, 01:04, 01:57) and on
+ * glisse (github.com/0kzh/glisse, MIT). Measured across the dock pill in the video: a faint dark
+ * hairline outside, a ~1.5px bright rim just inside it, a soft shade a few px further in, then a
+ * near-white face; the drop shadow falls mostly below. Safari can't bend the backdrop, so the
+ * material is frost + rim light + shade, all in CSS. Pressing is handled by src/lib/glassPress.ts
+ * (grows, stretches after the finger, springs back past rest) and lights `::after` under the finger.
+ *
+ * In @layer components so Tailwind utilities (`absolute`, `rounded-*`, `bg-*`) still win.
+ */
+@layer components {
+  .notion-glass,
+  .notion-glass-subtle,
+  .notion-glass-field,
+  .notion-glass-ring {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--glass-bg);
+    -webkit-backdrop-filter: blur(var(--glass-blur, 14px)) saturate(185%) brightness(1.02);
+    backdrop-filter: blur(var(--glass-blur, 14px)) saturate(185%) brightness(1.02);
+    box-shadow: var(--glass-shadow);
+    transition: background-color 220ms ease, box-shadow 260ms ease;
+  }
+
+  /* Rim light: a ring drawn with a masked gradient, bright top-left, reflected bottom-right. */
+  .notion-glass::before,
+  .notion-glass-subtle::before,
+  .notion-glass-field::before,
+  .notion-glass-ring::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: inherit;
+    padding: var(--glass-rim-width, 1.25px);
+    background: var(--glass-rim);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  /* Light under the finger (positioned by glassPress.ts through --glass-x / --glass-y). */
+  .notion-glass::after,
+  .notion-glass-subtle::after,
+  .notion-glass-ring::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: inherit;
+    background: radial-gradient(
+      circle 110px at var(--glass-x, 50%) var(--glass-y, 50%),
+      var(--glass-glow) 0%,
+      color-mix(in srgb, var(--glass-glow) 40%, transparent) 55%,
+      transparent 100%
+    );
+    opacity: 0;
+    transition: opacity 320ms ease-out;
+    pointer-events: none;
+  }
+
+  .notion-glass[data-pressed]::after,
+  .notion-glass-subtle[data-pressed]::after,
+  .notion-glass-ring[data-pressed]::after {
+    opacity: 1;
+    transition-duration: 60ms;
+  }
+
+  .notion-glass[data-pressed],
+  .notion-glass-subtle[data-pressed],
+  .notion-glass-ring[data-pressed] {
+    background-color: var(--glass-bg-pressed);
+    transition-duration: 0ms;
+  }
+
+  /* Header buttons over content (AI header, Video 01:57) carry a slightly lighter shadow. */
+  .notion-glass-subtle {
+    box-shadow: var(--glass-shadow-subtle);
+  }
+
+  /* The avatar circle on the home surface: tinted like the capsules, with the same rim (Video 00:00). */
+  .notion-glass-ring {
+    --glass-bg: var(--surface-capsule-idle);
+    box-shadow: var(--glass-shadow-subtle);
+  }
+
+  /* Text fields: the same glass, a touch more opaque, lifting when focused. */
+  .notion-glass-field {
+    --glass-bg: var(--glass-field-bg);
+    box-shadow: var(--glass-shadow-subtle);
+  }
+  .notion-glass-field:focus-within {
+    --glass-bg: var(--glass-field-bg-focus);
+    box-shadow: var(--glass-shadow-focus);
+  }
+  .notion-glass-field input,
+  .notion-glass-field textarea {
+    position: relative;
+    z-index: 2;
+  }
+
+  /* The AI composer: a pill that grows into a nearly opaque card while typing (Video 00:17-00:31). */
+  .notion-composer[data-expanded] {
+    --glass-bg: var(--glass-bg-strong);
+    box-shadow: var(--glass-shadow-focus);
+  }
+  .notion-composer > * {
+    position: relative;
+    z-index: 2;
+  }
+
+  /* Pressed glass grows (glassPress.ts) instead of shrinking like other controls. */
+  .notion-glass.notion-press:active,
+  .notion-glass-subtle.notion-press:active,
+  .notion-glass-ring.notion-press:active {
+    transform: none;
+  }
+
+  /* Top tab capsules: flat tint on the home surface, the active one darker (Video 00:00). */
+  .notion-capsule {
+    background-color: var(--surface-capsule-idle);
+    box-shadow: inset 0 0 0 0.5px rgba(55, 53, 47, 0.045);
+    color: #8F8E8A;
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    backdrop-filter: blur(18px) saturate(160%);
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+  .notion-capsule[data-active="true"] {
+    background-color: var(--surface-capsule-active);
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+  .dark .notion-capsule {
+    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+    color: #9B9A97;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .notion-glass,
+  .notion-glass-subtle,
+  .notion-glass-field,
+  .notion-glass-ring {
+    --glass-bg: var(--surface-elevated);
+    --glass-field-bg: var(--surface-elevated);
+    --glass-field-bg-focus: var(--surface-elevated);
+  }
 }
 
 /* Top soft fade behind floating headers so scrolling text dissolves cleanly */
@@ -129,10 +356,30 @@
   );
 }
 
+.notion-top-fade-home {
+  background: linear-gradient(
+    to bottom,
+    var(--surface-home) 0%,
+    color-mix(in srgb, var(--surface-home) 88%, transparent) 68%,
+    transparent 100%
+  );
+}
+
+.notion-bottom-fade-home {
+  background: linear-gradient(
+    to top,
+    var(--surface-home) 0%,
+    color-mix(in srgb, var(--surface-home) 75%, transparent) 55%,
+    transparent 100%
+  );
+}
+
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .notion-glass,
-  .notion-glass-subtle {
-    background-color: var(--surface-elevated);
+  .notion-glass-subtle,
+  .notion-glass-field,
+  .notion-glass-ring {
+    --glass-bg: var(--surface-elevated);
   }
 }
 
@@ -223,19 +470,18 @@
   }
 }
 
+/*
+ * List rows highlight like UITableView: the pressed tint only appears after ~70 ms of holding still,
+ * so starting a scroll never flashes rows (the old scale-on-:active made lists shimmy while flicking).
+ */
 .notion-row {
   contain: layout style;
-  transition: background-color 130ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .notion-row {
-    transition: background-color 130ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .notion-row:active {
-    transform: scale(0.988);
-  }
+.notion-row:active {
+  background-color: var(--surface-pressed);
+  transition: background-color 0ms linear 70ms;
 }
 
 /* Native Notion AI sweeping shimmer text (minimalist, no heavy card box) */
@@ -353,14 +599,31 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* Native Notion-faithful editor (BlockNote) typography & blocks       */
+/* Notion editor metrics (BlockNote)                                   */
+/* Desktop = notion.so: 16px / 1.5, 3px block padding, headings        */
+/* 1.875 / 1.5 / 1.25em semibold at 1.3. iPhone = Notion iOS as         */
+/* measured in the reference video: 15px / 1.4, wider paragraph gaps,  */
+/* headings 1.6 / 1.34 / 1.17em, 24px page gutters.                     */
 /* ------------------------------------------------------------------ */
 .notion-editor .bn-container,
 .notion-editor .bn-container[data-color-scheme] {
   --bn-colors-editor-background: transparent;
   --bn-colors-editor-text: #262624;
-  --bn-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Helvetica Neue", sans-serif;
   --bn-border-radius: 6px;
+}
+
+/* BlockNote defaults to Inter; menus render in portals, so override everywhere (beats its specificity). */
+html .bn-root,
+html .bn-container,
+html .bn-container[data-color-scheme] {
+  --bn-font-family: var(--font-sans);
+}
+
+/* `.bn-default-styles` also hardcodes Inter + antialiased smoothing on the editable itself. */
+html .bn-default-styles {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
 }
 
 .notion-editor .bn-container[data-color-scheme='dark'] {
@@ -372,66 +635,78 @@
 .notion-editor .bn-editor {
   padding-inline: 54px;
   font-size: 16px;
-  line-height: 1.68;
-  letter-spacing: -0.004em;
+  line-height: 1.5;
   color: var(--text-body);
+}
+
+.notion-editor .bn-block-outer {
+  line-height: 1.5;
+}
+
+.notion-editor .bn-block-content {
+  padding: 3px 0;
+}
+
+.notion-editor .bn-editor .bn-block-group .bn-block-outer .bn-block-content[data-content-type='heading'] {
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+  padding-bottom: 2px;
+}
+
+.notion-editor .bn-editor .bn-block-group .bn-block-outer .bn-block-content[data-content-type='heading'][data-level='1'] {
+  --level: 1.875em;
+  padding-top: 1.05em;
+}
+
+.notion-editor .bn-editor .bn-block-group .bn-block-outer .bn-block-content[data-content-type='heading'][data-level='2'] {
+  --level: 1.5em;
+  padding-top: 0.9em;
+}
+
+.notion-editor .bn-editor .bn-block-group .bn-block-outer .bn-block-content[data-content-type='heading'][data-level='3'] {
+  --level: 1.25em;
+  padding-top: 0.7em;
 }
 
 @media (max-width: 640px) {
   .notion-editor .bn-editor {
-    padding-inline: 20px;
-    font-size: 16px;
-    line-height: 1.68;
+    padding-inline: 24px;
+    font-size: 15px;
+  }
+
+  /* Video 01:44-01:52: 24 px line pitch on a 17.1 px em at the recording's scale = 1.4. */
+  .notion-editor .bn-block-outer {
+    line-height: 1.4;
+  }
+
+  /* Notion iOS spaces paragraphs further apart than list items (Video 01:44-01:48) */
+  .notion-editor .bn-block-content[data-content-type='paragraph'] {
+    padding: 7px 0;
+  }
+
+  /* Headings in the video run 1.34x the body (Video 01:38 "总纲", 01:50 "二、方向"). */
+  .notion-editor .bn-editor .bn-block-group .bn-block-outer .bn-block-content[data-content-type='heading'][data-level='1'] {
+    --level: 1.6em;
+  }
+
+  .notion-editor .bn-editor .bn-block-group .bn-block-outer .bn-block-content[data-content-type='heading'][data-level='2'] {
+    --level: 1.34em;
+  }
+
+  .notion-editor .bn-editor .bn-block-group .bn-block-outer .bn-block-content[data-content-type='heading'][data-level='3'] {
+    --level: 1.17em;
   }
 }
 
-.notion-editor .bn-block-outer {
-  line-height: 1.68;
-}
-
-.notion-editor .bn-block-content {
-  padding: 4px 0;
-}
-
-.notion-editor .bn-block-content[data-content-type='heading'][data-level='1'] {
-  --level: 1.52em;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.32;
-  padding-top: 1.15em;
-  padding-bottom: 4px;
-  color: var(--text-primary);
-}
-
-.notion-editor .bn-block-content[data-content-type='heading'][data-level='2'] {
-  --level: 1.26em;
-  font-weight: 600;
-  letter-spacing: -0.015em;
-  line-height: 1.36;
-  padding-top: 1em;
-  padding-bottom: 3px;
-  color: var(--text-primary);
-}
-
-.notion-editor .bn-block-content[data-content-type='heading'][data-level='3'] {
-  --level: 1.1em;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  line-height: 1.4;
-  padding-top: 0.75em;
-  padding-bottom: 2px;
-  color: var(--text-primary);
-}
-
-/* Native Notion quote: crisp 2.5px ink border */
+/* Native Notion quote: crisp 3px ink border */
 .notion-editor [data-content-type='quote'] blockquote {
   color: var(--text-primary);
-  border-left: 2.5px solid #191919;
+  border-left: 3px solid currentColor;
   padding-left: 14px;
   padding-top: 2px;
   padding-bottom: 2px;
-  margin-block: 6px;
-  line-height: 1.65;
+  margin-block: 2px;
 }
 
 .dark .notion-editor [data-content-type='quote'] blockquote {
@@ -539,18 +814,43 @@
   border-top-color: rgba(255, 255, 255, 0.1);
 }
 
-/* Inline code */
+/* Inline code (Notion: 85%, red ink on warm gray) */
 .notion-editor .bn-inline-content code,
 .notion-editor .bn-inline-content [data-style-type='code'] {
-  background: rgba(135, 131, 120, 0.14);
+  font-family: var(--font-mono);
+  background: rgba(135, 131, 120, 0.15);
   color: #EB5757;
   border-radius: 4px;
-  padding: 0.18em 0.38em;
-  font-size: 86%;
+  padding: 0.2em 0.4em;
+  font-size: 85%;
 }
 
-.notion-editor [data-content-type='codeBlock'] {
-  border-radius: 8px;
+/* Code block: Notion's light warm-gray card instead of BlockNote's black slab */
+.notion-editor .bn-block-content[data-content-type='codeBlock'] {
+  border-radius: 6px;
+  background-color: #F7F6F3;
+  color: #37352F;
+}
+
+.notion-editor .bn-block-content[data-content-type='codeBlock'] > pre {
+  --bn-suggestion-surface: #F7F6F3;
+  font-family: var(--font-mono);
+  font-size: 85%;
+  line-height: 1.5;
+  padding: 28px 18px 18px;
+}
+
+.notion-editor .bn-block-content[data-content-type='codeBlock'] > div > select {
+  color: inherit;
+}
+
+.dark .notion-editor .bn-block-content[data-content-type='codeBlock'] {
+  background-color: rgba(255, 255, 255, 0.045);
+  color: #E3E3E0;
+}
+
+.dark .notion-editor .bn-block-content[data-content-type='codeBlock'] > pre {
+  --bn-suggestion-surface: #232322;
 }
 
 .notion-editor a {
@@ -571,11 +871,11 @@
   gap: 11px;
   width: 100%;
   padding: 14px 16px 14px 14px;
-  margin-block: 6px;
-  border-radius: 8px;
-  background: #F5F5F4;
-  font-size: 15.5px;
-  line-height: 1.62;
+  margin-block: 4px;
+  border-radius: 6px;
+  background: #F7F6F3;
+  font-size: inherit;
+  line-height: inherit;
 }
 
 .dark .notion-callout {
@@ -730,7 +1030,7 @@
 /* Markdown rendering for AI chat output (Video 00:08, 00:11-00:15, 01:57) */
 .notion-md > :first-child { margin-top: 0; }
 .notion-md > :last-child { margin-bottom: 0; }
-.notion-md p { margin: 0.45em 0; }
+.notion-md p { margin: 0.6em 0; }
 .notion-md h1, .notion-md h2, .notion-md h3, .notion-md h4 {
   font-weight: 600;
   line-height: 1.35;
@@ -754,15 +1054,16 @@
 }
 .dark .notion-md blockquote { border-left-color: #EBEBEB; }
 .notion-md code {
-  background: rgba(135, 131, 120, 0.14);
+  font-family: var(--font-mono);
+  background: rgba(135, 131, 120, 0.15);
   color: #EB5757;
   border-radius: 4px;
-  padding: 0.15em 0.36em;
-  font-size: 87%;
+  padding: 0.2em 0.4em;
+  font-size: 85%;
 }
 .notion-md pre {
-  background: #F7F7F5;
-  border-radius: 8px;
+  background: #F7F6F3;
+  border-radius: 6px;
   padding: 12px 14px;
   overflow-x: auto;
   margin: 0.65em 0;

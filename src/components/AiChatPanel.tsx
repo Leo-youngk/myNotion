@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   AtSign,
@@ -32,11 +32,183 @@ import { api, subscribeRunEvents } from '../lib/api';
 import { offlineStore } from '../lib/offlineStore';
 import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
 import { AiThinkingActivity } from './AiThinkingActivity';
-import { Markdown } from './Markdown';
+import { Markdown, StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT, PAGE_UPDATED_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
+import { useStableCallback } from '../lib/hooks';
 import { ActionSheet } from './ActionSheet';
 import type { ModalPullHandlers } from './MobileOverlayShell';
+import { motion } from 'motion/react';
+import { NOTION_EASE, NOTION_SPRINGS } from '../lib/motion';
+
+const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMessage }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className="p-3.5 rounded-2xl bg-[#F4F4F3] dark:bg-[#242422] border border-black/[0.06] dark:border-white/[0.07] text-[13.5px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[#787774] dark:text-[#ABA9A4]">{msg.content}</span>
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="shrink-0 text-[12.5px] text-[#2383E2] hover:underline"
+        >
+          {expanded ? '收起原始记录' : '展开原始记录'}
+        </button>
+      </div>
+      {expanded && (
+        <div className="mt-3 pt-3 border-t border-black/[0.06] dark:border-white/[0.07] space-y-2 text-[13px] text-[#787774] dark:text-[#ABA9A4]">
+          {(msg.compactedMessages || []).map((old) => (
+            <div key={old.id}>
+              <span className="font-medium">{old.role === 'user' ? '我：' : 'AI：'}</span>
+              <span className="whitespace-pre-wrap">{old.content}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const UserMessage = memo(function UserMessage({ msg }: { msg: ChatMessage }) {
+  return (
+    <div className="flex justify-end">
+      <div className="notion-chat-text max-w-[82%] rounded-[18px] px-3.5 py-2 bg-[#F2F1EE] dark:bg-[#2B2B29] text-[#191919] dark:text-[#EBEBEB] whitespace-pre-wrap break-words">
+        {msg.attachments && msg.attachments.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mb-1.5">
+            {msg.attachments.map((att) => (
+              <span key={att.id} className="inline-flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]">
+                <Paperclip className="w-3 h-3" />
+                {att.name}
+              </span>
+            ))}
+          </div>
+        )}
+        {msg.content}
+      </div>
+    </div>
+  );
+});
+
+interface AssistantMessageProps {
+  msg: ChatMessage;
+  activeToolName: string | null;
+  elapsedMs?: number;
+  hasBoundPages: boolean;
+  canInsert: boolean;
+  onOpenPage: (pageId: string) => void;
+  onUndoReceipt: (receipt: ToolReceipt) => void;
+  onConfirmTool: (messageId: string, receipt: ToolReceipt, approve: boolean) => void;
+  onCopy: (text: string) => void;
+  onRegenerate: () => void;
+  onInsert: (markdown: string) => void;
+}
+
+/** Memoized: while one reply streams, earlier replies (and their markdown) don't re-render. */
+const AssistantMessage = memo(function AssistantMessage({
+  msg,
+  activeToolName,
+  elapsedMs,
+  hasBoundPages,
+  canInsert,
+  onOpenPage,
+  onUndoReceipt,
+  onConfirmTool,
+  onCopy,
+  onRegenerate,
+  onInsert,
+}: AssistantMessageProps) {
+  const isMsgStreaming = msg.status === 'streaming';
+  const confirm = (rec: ToolReceipt, approve: boolean) => onConfirmTool(msg.id, rec, approve);
+  return (
+    <div className="space-y-2.5">
+      <AiThinkingActivity
+        section="trace"
+        isStreaming={isMsgStreaming}
+        hasContent={Boolean(msg.content)}
+        activeToolName={isMsgStreaming ? activeToolName : null}
+        receipts={msg.toolReceipts || []}
+        elapsedMs={elapsedMs}
+        hasBoundPages={hasBoundPages}
+        onOpenPage={onOpenPage}
+        onUndoReceipt={onUndoReceipt}
+        onConfirmTool={confirm}
+      />
+
+      {msg.content && (
+        <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
+          {isMsgStreaming ? (
+            <StreamingMarkdown text={msg.content} onOpenPage={onOpenPage} />
+          ) : (
+            <Markdown text={msg.content} onOpenPage={onOpenPage} />
+          )}
+          {isMsgStreaming && <span className="notion-stream-caret" aria-hidden="true" />}
+        </div>
+      )}
+
+      <AiThinkingActivity
+        section="cards"
+        isStreaming={isMsgStreaming}
+        hasContent={Boolean(msg.content)}
+        activeToolName={null}
+        receipts={msg.toolReceipts || []}
+        elapsedMs={elapsedMs}
+        hasBoundPages={hasBoundPages}
+        onOpenPage={onOpenPage}
+        onUndoReceipt={onUndoReceipt}
+        onConfirmTool={confirm}
+      />
+
+      {msg.status === 'complete' && msg.content && (
+        <div className="flex items-center gap-1 -ml-1.5 text-[#9B9A97]">
+          <button
+            type="button"
+            onClick={() => onCopy(msg.content)}
+            aria-label="复制回复"
+            title="复制"
+            className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+          >
+            <Copy className="w-[15px] h-[15px]" />
+          </button>
+          <button
+            type="button"
+            onClick={onRegenerate}
+            aria-label="重新生成"
+            title="重新生成"
+            className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+          >
+            <RefreshCw className="w-[15px] h-[15px]" />
+          </button>
+          {canInsert && (
+            <button
+              type="button"
+              onClick={() => onInsert(msg.content)}
+              className="h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[12.5px] hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+            >
+              <FileInput className="w-3.5 h-3.5" />
+              <span>插入到页面</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {(msg.status === 'error' || msg.status === 'interrupted') && (
+        <div className="flex items-center gap-3 pt-1">
+          <span className="text-[13px] text-amber-600 dark:text-amber-400">
+            {msg.error || (msg.status === 'interrupted' ? '已中断生成，已保留收到内容' : '生成失败')}
+          </span>
+          <button
+            type="button"
+            onClick={onRegenerate}
+            className="inline-flex items-center gap-1 text-[13px] font-medium text-[#2383E2] hover:underline"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>重试</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
 
 interface AiChatPanelProps {
   threadId: string | null; // null = fresh blank composer (not persisted until first send)
@@ -90,10 +262,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
-  const [activeElapsedMs, setActiveElapsedMs] = useState(0);
   const [msgDurations, setMsgDurations] = useState<Record<string, number>>({});
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [expandedCompacted, setExpandedCompacted] = useState<Record<string, boolean>>({});
 
   // Sheets & adaptive dual-state composer
   const [showAgentSheet, setShowAgentSheet] = useState(false);
@@ -106,6 +276,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const sendingRef = useRef(false);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const activeThreadIdRef = useRef<string | null>(threadId);
+  /** Thread the sync effect last loaded (or handleSend minted); null so the first run always loads. */
+  const syncedThreadIdRef = useRef<string | null>(null);
   const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef });
   initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef };
   const runStartRef = useRef<number | null>(null);
@@ -118,6 +290,48 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const draftTimerRef = useRef<number | null>(null);
   const headerTouchStartY = useRef<number | null>(null);
+  // Streaming tokens are buffered and committed at most ~30×/s instead of one render per token.
+  const deltaBufferRef = useRef<{ id: string; text: string } | null>(null);
+  const deltaRafRef = useRef<number | null>(null);
+  const deltaTimerRef = useRef<number | null>(null);
+  const lastDeltaFlushRef = useRef(0);
+  const messagesRef = useRef<ChatMessage[]>([]);
+
+  const flushDeltas = () => {
+    if (deltaRafRef.current !== null) {
+      window.cancelAnimationFrame(deltaRafRef.current);
+      deltaRafRef.current = null;
+    }
+    if (deltaTimerRef.current !== null) {
+      window.clearTimeout(deltaTimerRef.current);
+      deltaTimerRef.current = null;
+    }
+    const buf = deltaBufferRef.current;
+    deltaBufferRef.current = null;
+    if (!buf || !buf.text) return;
+    lastDeltaFlushRef.current = performance.now();
+    setMessages((prev) =>
+      prev.map((m) => (m.id === buf.id ? { ...m, content: m.content + buf.text, status: 'streaming' } : m))
+    );
+  };
+
+  const queueDelta = (messageId: string, delta: string) => {
+    const buf = deltaBufferRef.current;
+    if (buf && buf.id === messageId) buf.text += delta;
+    else {
+      flushDeltas();
+      deltaBufferRef.current = { id: messageId, text: delta };
+    }
+    if (deltaRafRef.current !== null || deltaTimerRef.current !== null) return;
+    const wait = Math.max(0, 32 - (performance.now() - lastDeltaFlushRef.current));
+    deltaTimerRef.current = window.setTimeout(() => {
+      deltaTimerRef.current = null;
+      deltaRafRef.current = window.requestAnimationFrame(() => {
+        deltaRafRef.current = null;
+        flushDeltas();
+      });
+    }, wait);
+  };
 
   const allModels = useMemo<ModelOption[]>(
     () => providers.flatMap((p) => p.models),
@@ -126,29 +340,24 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const selectedModel = allModels.find((m) => m.id === modelRef) || null;
   const activeAgent = agents.find((a) => a.id === agentId) || agents[0];
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
+  messagesRef.current = messages;
 
-  // Live elapsed timer during streaming
+  // Sync when switching threadId from outside (ignore the echo when handleSend just minted this
+  // threadId). Tracked separately from activeThreadIdRef, which starts at the prop: a panel mounted
+  // straight onto an existing thread (every pushed chat screen) must still load its messages.
   useEffect(() => {
-    if (!isStreaming) return;
-    if (runStartRef.current === null) {
-      runStartRef.current = Date.now();
-    }
-    const timer = window.setInterval(() => {
-      if (runStartRef.current !== null) {
-        setActiveElapsedMs(Date.now() - runStartRef.current);
-      }
-    }, 100);
-    return () => window.clearInterval(timer);
-  }, [isStreaming]);
-
-  // Sync when switching threadId from outside (ignore echo when handleSend just minted this threadId)
-  useEffect(() => {
-    if (threadId !== null && threadId === activeThreadIdRef.current) {
+    if (threadId !== null && threadId === syncedThreadIdRef.current) {
       return;
     }
+    syncedThreadIdRef.current = threadId;
 
     unsubscribeRef.current?.();
     unsubscribeRef.current = null;
+    if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
+    deltaRafRef.current = null;
+    if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
+    deltaTimerRef.current = null;
+    deltaBufferRef.current = null;
     runStartRef.current = null;
     activeAsstIdRef.current = null;
     activeThreadIdRef.current = threadId;
@@ -156,7 +365,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setIsStreaming(false);
     setActiveRunId(null);
     setActiveToolName(null);
-    setActiveElapsedMs(0);
     setErrorBanner(null);
     setComposerFocused(!threadId);
 
@@ -220,6 +428,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       unsubscribeRef.current?.();
       if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
       if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
+      if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
+      if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
     };
   }, []);
 
@@ -315,7 +525,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     ]);
     runStartRef.current = Date.now();
     activeAsstIdRef.current = tempAsstId;
-    setActiveElapsedMs(0);
     setIsStreaming(true);
 
     try {
@@ -329,6 +538,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       });
 
       activeThreadIdRef.current = started.threadId;
+      syncedThreadIdRef.current = started.threadId;
       setActiveThreadId(started.threadId);
       setActiveRunId(started.runId);
       activeAsstIdRef.current = started.assistantMessageId;
@@ -353,14 +563,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         (ev) => {
           lastSeq = Math.max(lastSeq, ev.seq);
           if (ev.type === 'delta' && ev.delta) {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === started.assistantMessageId
-                  ? { ...m, content: m.content + ev.delta, status: 'streaming' }
-                  : m
-              )
-            );
-          } else if (ev.type === 'tool_start' && ev.toolName) {
+            queueDelta(started.assistantMessageId, ev.delta);
+            return;
+          }
+          // Keep ordering: commit buffered text before any non-text event.
+          flushDeltas();
+          if (ev.type === 'tool_start' && ev.toolName) {
             setActiveToolName(ev.toolName);
           } else if ((ev.type === 'tool_result' || ev.type === 'confirmation_required') && ev.receipt) {
             setActiveToolName(null);
@@ -417,6 +625,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         },
         (streamErr) => {
+          flushDeltas();
           if (runStartRef.current !== null) {
             const elapsed = Date.now() - runStartRef.current;
             setMsgDurations((prev) => ({ ...prev, [started.assistantMessageId]: elapsed }));
@@ -451,6 +660,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       // ignore
     }
     unsubscribeRef.current?.();
+    flushDeltas();
     if (runStartRef.current !== null && activeAsstIdRef.current) {
       const elapsed = Date.now() - runStartRef.current;
       const stoppedId = activeAsstIdRef.current;
@@ -560,6 +770,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   };
 
   const isBlank = messages.length === 0;
+  const hasBoundPages = scope.pageIds.length > 0 || Boolean(scope.selection);
+  const canInsert = scope.pageIds.length > 0;
+
+  // Stable callbacks for the memoized message rows.
+  const onCopyMessage = useStableCallback((text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    onNotify('已复制');
+  });
+  const onRegenerate = useStableCallback(() => {
+    const lastUser = [...messagesRef.current].reverse().find((m) => m.role === 'user');
+    if (lastUser) void handleSend(lastUser.content);
+  });
+  const onUndoReceipt = useStableCallback((receipt: ToolReceipt) => void handleUndoToolReceipt(receipt));
+  const onConfirmTool = useStableCallback((messageId: string, receipt: ToolReceipt, approve: boolean) =>
+    void handleConfirmTool(messageId, receipt, approve)
+  );
+  const onInsertMessage = useStableCallback((markdown: string) => void handleInsertIntoPage(markdown));
+  const onOpenPageStable = useStableCallback((pageId: string) => onOpenPage(pageId));
+
   const streamingMsg = isStreaming ? messages.find((m) => m.status === 'streaming') : undefined;
   const headerMood: NotionAiMood = !isStreaming
     ? 'idle'
@@ -612,6 +841,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }}
         onTouchMove={(e) => {
           modalPullHandlers?.onTouchMove(e);
+        }}
+        onTouchCancel={(e) => {
+          modalPullHandlers?.onTouchCancel(e);
+          headerTouchStartY.current = null;
         }}
         onTouchEnd={(e) => {
           if (modalPullHandlers) {
@@ -713,170 +946,33 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onTouchEnd={(e) => {
           modalPullHandlers?.onTouchEnd(e);
         }}
+        onTouchCancel={(e) => {
+          modalPullHandlers?.onTouchCancel(e);
+        }}
         className="notion-scroll flex-1 px-4 sm:px-6 pb-36"
         style={{ paddingTop: compact ? '60px' : 'calc(var(--safe-top) + 66px)' }}
       >
         {!isBlank && (
           <div className="max-w-[720px] mx-auto space-y-5 pb-4">
             {messages.map((msg) => {
-              if (msg.role === 'system' && msg.compactedMessages) {
-                const isExpanded = Boolean(expandedCompacted[msg.id]);
-                return (
-                  <div
-                    key={msg.id}
-                    className="p-3.5 rounded-2xl bg-[#F4F4F3] dark:bg-[#242422] border border-black/[0.06] dark:border-white/[0.07] text-[13.5px]"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#787774] dark:text-[#ABA9A4]">{msg.content}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedCompacted((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
-                        }
-                        className="shrink-0 text-[12.5px] text-[#2383E2] hover:underline"
-                      >
-                        {isExpanded ? '收起原始记录' : '展开原始记录'}
-                      </button>
-                    </div>
-                    {isExpanded && (
-                      <div className="mt-3 pt-3 border-t border-black/[0.06] dark:border-white/[0.07] space-y-2 text-[13px] text-[#787774] dark:text-[#ABA9A4]">
-                        {msg.compactedMessages.map((old) => (
-                          <div key={old.id}>
-                            <span className="font-medium">
-                              {old.role === 'user' ? '我：' : 'AI：'}
-                            </span>
-                            <span className="whitespace-pre-wrap">{old.content}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              }
-
-              if (msg.role === 'user') {
-                return (
-                  <div key={msg.id} className="flex justify-end">
-                    <div className="max-w-[82%] rounded-[18px] px-3.5 py-2.5 bg-[#F2F2F0] dark:bg-[#2B2B29] text-[15.5px] leading-[1.5] text-[#191919] dark:text-[#EBEBEB] whitespace-pre-wrap break-words">
-                      {msg.attachments && msg.attachments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 mb-1.5">
-                          {msg.attachments.map((att) => (
-                            <span
-                              key={att.id}
-                              className="inline-flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]"
-                            >
-                              <Paperclip className="w-3 h-3" />
-                              {att.name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      {msg.content}
-                    </div>
-                  </div>
-                );
-              }
-
+              if (msg.role === 'system' && msg.compactedMessages) return <CompactedMessage key={msg.id} msg={msg} />;
+              if (msg.role === 'user') return <UserMessage key={msg.id} msg={msg} />;
               const isMsgStreaming = msg.status === 'streaming';
-              const elapsedForMsg = isMsgStreaming ? activeElapsedMs : msgDurations[msg.id];
-
               return (
-                <div key={msg.id} className="space-y-2.5">
-                  {/* 1. Minimalist Thinking & Step Trace (above reply text) */}
-                  <AiThinkingActivity
-                    section="trace"
-                    isStreaming={isMsgStreaming}
-                    hasContent={Boolean(msg.content)}
-                    activeToolName={isMsgStreaming ? activeToolName : null}
-                    receipts={msg.toolReceipts || []}
-                    elapsedMs={elapsedForMsg}
-                    hasBoundPages={scope.pageIds.length > 0 || Boolean(scope.selection)}
-                    onOpenPage={onOpenPage}
-                    onUndoReceipt={handleUndoToolReceipt}
-                    onConfirmTool={(rec, approve) => handleConfirmTool(msg.id, rec, approve)}
-                  />
-
-                  {/* 2. Assistant Text Body */}
-                  {msg.content && (
-                    <div className="text-[15.5px] leading-[1.68] text-[#262624] dark:text-[#E3E3E0] break-words">
-                      <Markdown text={msg.content} onOpenPage={onOpenPage} />
-                      {isMsgStreaming && <span className="notion-stream-caret" aria-hidden="true" />}
-                    </div>
-                  )}
-
-                  {/* 3. Created/Edited Page Action Cards (below reply text, matching Video 01:01-01:02) */}
-                  <AiThinkingActivity
-                    section="cards"
-                    isStreaming={isMsgStreaming}
-                    hasContent={Boolean(msg.content)}
-                    activeToolName={null}
-                    receipts={msg.toolReceipts || []}
-                    elapsedMs={elapsedForMsg}
-                    hasBoundPages={scope.pageIds.length > 0 || Boolean(scope.selection)}
-                    onOpenPage={onOpenPage}
-                    onUndoReceipt={handleUndoToolReceipt}
-                    onConfirmTool={(rec, approve) => handleConfirmTool(msg.id, rec, approve)}
-                  />
-
-                  {/* 4. Minimalist Icon Action Row (Video 00:11, 01:01) */}
-                  {msg.status === 'complete' && msg.content && (
-                    <div className="flex items-center gap-1 -ml-1.5 text-[#9B9A97]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(msg.content).catch(() => {});
-                          onNotify('已复制');
-                        }}
-                        aria-label="复制回复"
-                        title="复制"
-                        className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
-                      >
-                        <Copy className="w-[15px] h-[15px]" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-                          if (lastUser) void handleSend(lastUser.content);
-                        }}
-                        aria-label="重新生成"
-                        title="重新生成"
-                        className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
-                      >
-                        <RefreshCw className="w-[15px] h-[15px]" />
-                      </button>
-                      {scope.pageIds.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void handleInsertIntoPage(msg.content)}
-                          className="h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[12.5px] hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
-                        >
-                          <FileInput className="w-3.5 h-3.5" />
-                          <span>插入到页面</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {(msg.status === 'error' || msg.status === 'interrupted') && (
-                    <div className="flex items-center gap-3 pt-1">
-                      <span className="text-[13px] text-amber-600 dark:text-amber-400">
-                        {msg.error || (msg.status === 'interrupted' ? '已中断生成，已保留收到内容' : '生成失败')}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-                          if (lastUser) void handleSend(lastUser.content);
-                        }}
-                        className="inline-flex items-center gap-1 text-[13px] font-medium text-[#2383E2] hover:underline"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>重试</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <AssistantMessage
+                  key={msg.id}
+                  msg={msg}
+                  activeToolName={isMsgStreaming ? activeToolName : null}
+                  elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
+                  hasBoundPages={hasBoundPages}
+                  canInsert={canInsert}
+                  onOpenPage={onOpenPageStable}
+                  onUndoReceipt={onUndoReceipt}
+                  onConfirmTool={onConfirmTool}
+                  onCopy={onCopyMessage}
+                  onRegenerate={onRegenerate}
+                  onInsert={onInsertMessage}
+                />
               );
             })}
             <div ref={scrollEndRef} />
@@ -904,9 +1000,23 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         className="notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-6 px-3.5 sm:px-5"
         style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
       >
+        <motion.div
+          initial={false}
+          animate={{ height: composerExpanded ? 'auto' : 46, borderRadius: composerExpanded ? 22 : 23 }}
+          transition={NOTION_SPRINGS.composer}
+          data-expanded={composerExpanded ? '' : undefined}
+          data-glass-static={composerExpanded ? '' : undefined}
+          className="notion-glass notion-composer pointer-events-auto max-w-[720px] mx-auto overflow-hidden"
+        >
         {!composerExpanded ? (
           /* Compact single-row Liquid Glass Pill while reading conversation (Video 00:07, 00:11, 00:32-01:02) */
-          <div className="pointer-events-auto max-w-[720px] mx-auto notion-glass h-[46px] rounded-full px-2.5 flex items-center gap-2">
+          <motion.div
+            key="pill"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 0.16, ease: NOTION_EASE }}
+            className="h-[46px] px-2.5 flex items-center gap-2"
+          >
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -918,7 +1028,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             <button
               type="button"
               onClick={expandAndFocusComposer}
-              className="flex-1 h-full text-left text-[15.5px] text-[#8E8D89] dark:text-[#9B9A97] truncate"
+              className="flex-1 h-full text-left notion-ui-text text-[#8E8D89] dark:text-[#9B9A97] truncate"
             >
               万事问 AI
             </button>
@@ -927,9 +1037,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 type="button"
                 onClick={handleStop}
                 aria-label="停止生成"
-                className="notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2] text-white flex items-center justify-center"
+                className="notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2]/[0.14] text-[#2383E2] flex items-center justify-center"
               >
-                <Square className="w-3 h-3 fill-current" />
+                <Square className="w-[11px] h-[11px] fill-current rounded-[2px]" strokeWidth={0} />
               </button>
             ) : (
               <button
@@ -941,10 +1051,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 {selectedModel ? selectedModel.label : '自动'}
               </button>
             )}
-          </div>
+          </motion.div>
         ) : (
-          /* Expanded Native Notion 2-Row White Card Composer (Video 00:17-00:31) */
-          <div className="pointer-events-auto max-w-[720px] mx-auto rounded-[20px] bg-[#FFFFFF] dark:bg-[#252524] border border-black/[0.09] dark:border-white/[0.11] shadow-[0_6px_28px_rgba(0,0,0,0.085)] dark:shadow-[0_8px_30px_rgba(0,0,0,0.42)] px-3.5 pt-3 pb-2.5 min-h-[86px] flex flex-col justify-between gap-1.5">
+          /* Expanded 2-row card: the pill grows into it (Video 00:17-00:31) */
+          <motion.div
+            key="card"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 0.2, ease: NOTION_EASE, delay: 0.04 }}
+            className="px-3.5 pt-3 pb-2.5 min-h-[86px] flex flex-col justify-between gap-1.5"
+          >
             {/* Removable Context Scope & Attachments Row */}
             {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0) && (
               <div className="flex flex-wrap items-center gap-1.5 pb-1">
@@ -1038,7 +1154,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   void handleSend();
                 }
               }}
-              className="w-full bg-transparent resize-none text-[16px] leading-[1.45] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none max-h-[128px]"
+              className="w-full bg-transparent resize-none text-[17px] leading-[1.42] md:text-[15px] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none max-h-[128px]"
             />
 
             {/* Row 2: Left (+, @) & Right (Model Selector, Notion Blue Send/Stop) */}
@@ -1083,9 +1199,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     type="button"
                     onClick={handleStop}
                     aria-label="停止生成"
-                    className="notion-press w-8 h-8 rounded-full bg-[#2383E2] text-white flex items-center justify-center"
+                    className="notion-press w-8 h-8 rounded-full bg-[#2383E2]/[0.14] text-[#2383E2] flex items-center justify-center"
                   >
-                    <Square className="w-3 h-3 fill-current" />
+                    <Square className="w-[11px] h-[11px] fill-current rounded-[2px]" strokeWidth={0} />
                   </button>
                 ) : (
                   <button
@@ -1101,8 +1217,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 )}
               </div>
             </div>
-          </div>
+          </motion.div>
         )}
+        </motion.div>
       </div>
 
       {/* Chat Overflow Menu (···) */}

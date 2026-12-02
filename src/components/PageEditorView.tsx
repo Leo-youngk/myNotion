@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
@@ -22,16 +22,21 @@ import {
 } from 'lucide-react';
 import type { Block, Page, PageRevision, PageWithBlocks } from '../types/workspace';
 import { api, ApiConflictError } from '../lib/api';
-import { offlineStore } from '../lib/offlineStore';
-import { blocksToMarkdown, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
+import { liveEditors, offlineStore, queueIdForPage } from '../lib/offlineStore';
+import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
+import { lazyWithReload } from '../lib/hooks';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 import type { EditorBlocks, NotionEditorHandle, OutlineHeading } from '../editor/NotionEditor';
 
 // The block editor is the heaviest chunk; load it on demand (and preload when idle, see App).
-const NotionEditor = lazy(() => import('../editor/NotionEditor').then((m) => ({ default: m.NotionEditor })));
+const NotionEditor = lazyWithReload(() => import('../editor/NotionEditor').then((m) => ({ default: m.NotionEditor })));
 import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT } from '../editor/pagesRegistry';
+
+const SAVE_DEBOUNCE_MS = 450;
+const RETRY_MIN_MS = 2000;
+const RETRY_MAX_MS = 30_000;
 
 const COVER_PRESETS: { key: string; label: string; style: string }[] = [
   { key: 'cover-graphite', label: '石墨暗影', style: 'from-[#2A2A28] via-[#3B3B38] to-[#242422]' },
@@ -119,11 +124,23 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const inFlightSaveRef = useRef(false);
   const localEditsRef = useRef(false);
   const pendingSaveRef = useRef<{ pageId: string; title: string; blocks: EditorBlocks; summary: string } | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryDelayRef = useRef(RETRY_MIN_MS);
+  const conflictRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+    };
+  }, []);
   const onPageMutatedRef = useRef(onPageMutated);
   onPageMutatedRef.current = onPageMutated;
 
   pageRef.current = page;
   titleValueRef.current = title;
+  const getPageTitle = useCallback(() => titleValueRef.current, []);
 
   const ancestors = useMemo(() => getPageAncestors(allPages, pageId), [allPages, pageId]);
   const parentLabel = ancestors.length > 0 ? ancestors[ancestors.length - 1].title || '无标题' : '私人';
@@ -152,12 +169,17 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     requestAnimationFrame(() => autoResizeTextarea(titleRef.current));
   }, []);
 
-  const flushSaveQueue = useCallback(async () => {
+  const flushSaveQueue = useCallback(async (): Promise<void> => {
     if (inFlightSaveRef.current) return;
     const job = pendingSaveRef.current;
     if (!job) return;
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     pendingSaveRef.current = null;
     inFlightSaveRef.current = true;
+    let failed = false;
 
     const opId = `uop-${job.pageId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const operations = [
@@ -168,7 +190,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     ];
     const enqueueOffline = () =>
       offlineStore.enqueueOp({
-        id: opId,
+        id: queueIdForPage(job.pageId),
         pageId: job.pageId,
         baseRevision: latestRevisionRef.current,
         title: job.title,
@@ -178,11 +200,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       });
 
     try {
-      if (!navigator.onLine) {
-        setSaveState('offline');
-        await enqueueOffline();
-        return;
-      }
+      if (!navigator.onLine) throw new Error('offline');
       setSaveState('saving');
       const res = await api.applyPageOps(job.pageId, {
         baseRevision: latestRevisionRef.current,
@@ -192,23 +210,56 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         summary: job.summary,
       });
       latestRevisionRef.current = res.page.revision;
+      conflictRef.current = false;
+      retryDelayRef.current = RETRY_MIN_MS;
       setPage(res.page);
       onPageMutatedRef.current(res.page);
       void offlineStore.setPage(res.page);
-      setSaveState('idle');
+      // This save supersedes anything queued for the page while it was offline.
+      void offlineStore.removeQueuedOp(queueIdForPage(job.pageId));
+      setSaveState((s) => (s === 'conflict' ? s : 'idle'));
     } catch (err) {
+      failed = true;
       if (err instanceof ApiConflictError) {
+        conflictRef.current = true;
         setConflictPage(err.currentPage);
         setSaveState('conflict');
       } else {
+        // Offline or a transient server/network failure: keep the snapshot locally and retry with backoff.
         setSaveState('offline');
         await enqueueOffline();
+        if (!pendingSaveRef.current) pendingSaveRef.current = job;
+        // After unmount the queued copy is replayed by the app-level sync instead.
+        if (mountedRef.current) {
+          const delay = retryDelayRef.current;
+          retryDelayRef.current = Math.min(RETRY_MAX_MS, delay * 2);
+          if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            void flushSaveQueueRef.current();
+          }, delay);
+        }
       }
     } finally {
       inFlightSaveRef.current = false;
-      if (pendingSaveRef.current) void flushSaveQueue();
+      // A newer snapshot arrived while this one was in flight.
+      if (!failed && pendingSaveRef.current) void flushSaveQueueRef.current();
     }
   }, []);
+  const flushSaveQueueRef = useRef(flushSaveQueue);
+  flushSaveQueueRef.current = flushSaveQueue;
+
+  // Back online: push our latest snapshot right away instead of waiting for the backoff timer.
+  useEffect(() => {
+    const onOnline = () => {
+      if (pendingSaveRef.current && !conflictRef.current) void flushSaveQueueRef.current();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
+
+  // While this editor is open it owns the page's offline queue entry (see offlineSync).
+  useEffect(() => liveEditors.register(pageId), [pageId]);
 
   const schedulePersist = useCallback(
     (nextTitle: string, nextBlocks: EditorBlocks, summary = '编辑页面内容') => {
@@ -216,7 +267,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       const current = pageRef.current;
       if (current) {
-        void offlineStore.setPage({
+        offlineStore.cachePageDraft({
           ...current,
           title: nextTitle,
           blocks: toPageBlocks(pageId, nextBlocks),
@@ -227,7 +278,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
         void flushSaveQueue();
-      }, 450);
+      }, SAVE_DEBOUNCE_MS);
     },
     [pageId, flushSaveQueue]
   );
@@ -400,6 +451,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     if (!conflictPage) return;
     pendingSaveRef.current = null;
     localEditsRef.current = false;
+    conflictRef.current = false;
     applyServerPage(conflictPage, true);
     setConflictPage(null);
     setSaveState('idle');
@@ -410,14 +462,14 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     try {
       const copyTitle = `${title || '无标题'} (冲突副本)`;
       const copy = await api.createPage({ parentId: conflictPage.parentId, title: copyTitle, icon: conflictPage.icon });
+      // Fresh ids keep nested blocks attached to their parents inside the copy.
+      const copiedBlocks = cloneBlocksWithFreshIds(
+        blocksRef.current.map((b) => ({ id: b.id, parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props })),
+        () => `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      );
       await api.applyPageOps(copy.id, {
         title: copyTitle,
-        operations: [
-          {
-            type: 'replace_all',
-            blocks: blocksRef.current.map((b) => ({ parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props })),
-          },
-        ],
+        operations: [{ type: 'replace_all', blocks: copiedBlocks }],
       });
       loadLatestFromConflict();
       onNotify('已保留你的内容为独立副本，并加载最新版本');
@@ -426,10 +478,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     }
   };
 
-  const createSubpage = () => {
+  const createSubpage = useCallback(() => {
     editorRef.current?.flush();
     void flushSaveQueue().then(() => onCreateSubpage(pageId));
-  };
+  }, [flushSaveQueue, onCreateSubpage, pageId]);
 
   const askPageAi = () => {
     if (!page) return;
@@ -457,7 +509,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           )}
         </div>
         {/* Minimalist Notion iOS 3-bar skeleton (Video 01:16) */}
-        <div className="max-w-[760px] w-full mx-auto px-5 sm:px-[54px] pt-4 space-y-3.5 animate-pulse">
+        <div className="max-w-[760px] w-full mx-auto px-6 sm:px-[54px] pt-4 space-y-3.5 animate-pulse">
           <div className="h-4 w-44 rounded-full bg-black/[0.06] dark:bg-white/[0.08]" />
           <div className="h-4 w-36 rounded-full bg-black/[0.055] dark:bg-white/[0.07]" />
           <div className="h-4 w-56 rounded-full bg-black/[0.05] dark:bg-white/[0.06]" />
@@ -638,7 +690,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           </div>
         )}
 
-        <div className="notion-page max-w-[760px] mx-auto px-5 sm:px-[54px] pb-[42vh]">
+        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[42vh]">
           <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[84px]'}`}>
             {page?.icon && (
               <button
@@ -694,18 +746,18 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               rows={1}
               placeholder="无标题"
               aria-label="页面标题"
-              className="notion-title w-full bg-transparent resize-none overflow-hidden text-[30px] sm:text-[38px] font-bold leading-[1.24] tracking-[-0.02em] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#191919]/20 dark:placeholder:text-white/15 focus:outline-none"
+              className="notion-title w-full bg-transparent resize-none overflow-hidden text-[30px] sm:text-[40px] font-bold leading-[1.2] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#191919]/20 dark:placeholder:text-white/15 focus:outline-none"
             />
           </div>
 
-          <div className="-mx-5 sm:-mx-[54px] mt-1.5">
+          <div className="-mx-6 sm:-mx-[54px] mt-1.5">
             {initialBlocks && (
               <Suspense fallback={<div className="h-32" />}>
               <NotionEditor
                 key={pageId}
                 ref={editorRef}
                 pageId={pageId}
-                pageTitle={title}
+                getPageTitle={getPageTitle}
                 initialBlocks={initialBlocks}
                 onBlocksChange={handleBlocksChange}
                 onCreateSubpage={createSubpage}
@@ -1015,7 +1067,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             <span>📁</span>
             <span>私人根目录</span>
           </button>
-          {allPages
+          {showMovePicker &&
+            allPages
             .filter((p) => p.id !== pageId && !wouldCreateCycle(allPages, pageId, p.id))
             .map((p) => (
               <button
