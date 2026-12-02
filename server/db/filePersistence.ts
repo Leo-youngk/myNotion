@@ -9,13 +9,8 @@ export class FilePersistence implements StorePersistence {
   constructor(private readonly filePath: string) {}
 
   load(): WorkspaceDatabase | null {
-    try {
-      if (!fs.existsSync(this.filePath)) return null;
-      return JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as WorkspaceDatabase;
-    } catch (err) {
-      console.error('Failed to read workspace store, recreating seed:', err);
-      return null;
-    }
+    if (!fs.existsSync(this.filePath)) return null;
+    return JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as WorkspaceDatabase;
   }
 
   save(db: WorkspaceDatabase): void {
@@ -23,7 +18,7 @@ export class FilePersistence implements StorePersistence {
     this.seq += 1;
     const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${this.seq}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(db), 'utf-8');
+      fs.writeFileSync(tmp, JSON.stringify(db), { encoding: 'utf-8', flush: true });
       fs.renameSync(tmp, this.filePath);
     } finally {
       if (fs.existsSync(tmp)) {
@@ -52,6 +47,8 @@ export class FileAttachmentBlobs {
     if (!fs.existsSync(p)) return null;
     return new Uint8Array(fs.readFileSync(p));
   }
+
+  async delete(name: string): Promise<void> { fs.rmSync(this.resolve(name), { force: true }); }
 
   private resolve(name: string): string {
     const p = path.resolve(this.dir, name);

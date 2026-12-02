@@ -1,83 +1,62 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 
-export interface ViewportMetrics {
-  height: number;
-  offsetTop: number;
-  keyboardHeight: number;
-  isKeyboardOpen: boolean;
+const listeners = new Set<() => void>();
+let keyboardOpen = false;
+
+export function useKeyboardOpen(): boolean {
+  return useSyncExternalStore(subscribe, () => keyboardOpen, () => false);
 }
 
-/**
- * Shared VisualViewport hook following iPhone PWA layout contract:
- * coalesces resize/scroll via rAF, derives visible bottom once without double-insetting.
- */
-export function useVisualViewport(): ViewportMetrics {
-  const [metrics, setMetrics] = useState<ViewportMetrics>(() => ({
-    height: typeof window !== 'undefined' ? Math.round(window.visualViewport?.height || window.innerHeight) : 844,
-    offsetTop: 0,
-    keyboardHeight: 0,
-    isKeyboardOpen: false,
-  }));
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    let rafId: number | null = null;
-    let lastAppliedHeight = -1;
-    let lastAppliedKb = -1;
+export function installViewportController(): void {
+  const root = document.documentElement;
+  const viewport = window.visualViewport;
+  let frame = 0;
+  let fullHeight = window.innerHeight;
+  let width = window.innerWidth;
 
-    const update = () => {
-      rafId = null;
-      const vv = window.visualViewport;
-      const innerH = window.innerHeight;
-      const height = vv ? Math.round(vv.height) : innerH;
-      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
-      const keyboardHeight = Math.max(0, Math.round(innerH - height - offsetTop));
-      const isKeyboardOpen = keyboardHeight > 120;
-
-      // Ignore 1px iOS Safari rubber-band subpixel jitter to avoid full-tree relayout
-      if (lastAppliedHeight !== -1 && Math.abs(height - lastAppliedHeight) <= 1 && Math.abs(keyboardHeight - lastAppliedKb) <= 1) {
-        return;
-      }
-
-      if (height !== lastAppliedHeight) {
-        lastAppliedHeight = height;
-        document.documentElement.style.setProperty('--app-height', `${height}px`);
-      }
-      if (keyboardHeight !== lastAppliedKb) {
-        lastAppliedKb = keyboardHeight;
-        document.documentElement.style.setProperty('--keyboard-offset', `${keyboardHeight}px`);
-      }
-
-      setMetrics((prev) => {
-        if (
-          prev.height === height &&
-          prev.offsetTop === offsetTop &&
-          prev.keyboardHeight === keyboardHeight &&
-          prev.isKeyboardOpen === isKeyboardOpen
-        ) {
-          return prev;
-        }
-        return { height, offsetTop, keyboardHeight, isKeyboardOpen };
-      });
+  const update = () => {
+    frame = 0;
+    const editable = document.activeElement?.closest('textarea, input, [contenteditable="true"]');
+    const height = Math.round(viewport?.height ?? window.innerHeight);
+    const top = Math.max(0, Math.round(viewport?.offsetTop ?? 0));
+    const zoomed = Math.abs((viewport?.scale ?? 1) - 1) > 0.02;
+    if (window.innerWidth !== width) {
+      width = window.innerWidth;
+      fullHeight = window.innerHeight;
+    }
+    if (!editable && !keyboardOpen && !zoomed) fullHeight = window.innerHeight;
+    // During user zoom the browser owns panning and scaling. Keep the original layout.
+    if (zoomed) return;
+    const covered = Math.max(fullHeight, window.innerHeight) - height - top;
+    const open = covered > (keyboardOpen ? 70 : 115) && Boolean(editable || keyboardOpen);
+    const setPixelVariable = (key: string, value: number) => {
+      const px = value + 'px';
+      if (root.style.getPropertyValue(key) !== px) root.style.setProperty(key, px);
     };
+    setPixelVariable('--viewport-height', height);
+    setPixelVariable('--viewport-offset-top', top);
+    if (keyboardOpen !== open) {
+      keyboardOpen = open;
+      root.toggleAttribute('data-keyboard-open', open);
+      listeners.forEach((listener) => listener());
+    }
+  };
+  const schedule = () => {
+    if (!frame) frame = window.requestAnimationFrame(update);
+  };
 
-    const schedule = () => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(update);
-    };
-
-    update();
-    window.addEventListener('resize', schedule, { passive: true });
-    window.visualViewport?.addEventListener('resize', schedule, { passive: true });
-    window.visualViewport?.addEventListener('scroll', schedule, { passive: true });
-
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', schedule);
-      window.visualViewport?.removeEventListener('resize', schedule);
-      window.visualViewport?.removeEventListener('scroll', schedule);
-    };
-  }, []);
-
-  return metrics;
+  update();
+  window.addEventListener('resize', schedule, { passive: true });
+  window.addEventListener('orientationchange', schedule, { passive: true });
+  window.addEventListener('pageshow', schedule);
+  document.addEventListener('visibilitychange', schedule);
+  document.addEventListener('focusin', schedule);
+  document.addEventListener('focusout', schedule);
+  viewport?.addEventListener('resize', schedule, { passive: true });
+  viewport?.addEventListener('scroll', schedule, { passive: true });
 }

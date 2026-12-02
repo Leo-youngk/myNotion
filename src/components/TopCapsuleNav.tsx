@@ -67,6 +67,7 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
 
   return (
     <header
+      data-ui-header
       className="notion-top-fade notion-top-fade-home pointer-events-none absolute inset-x-0 top-0 z-20 px-4 sm:px-5 pb-4 flex items-center gap-2"
       style={{ paddingTop: 'calc(var(--safe-top) + 10px)' }}
     >

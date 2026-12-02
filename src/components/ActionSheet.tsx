@@ -1,5 +1,5 @@
-import React, { useEffect } from 'react';
-import { AnimatePresence, motion, type PanInfo } from 'motion/react';
+import React, { useEffect, useRef } from 'react';
+import { AnimatePresence, motion, useDragControls, type PanInfo } from 'motion/react';
 import { X } from 'lucide-react';
 import { NOTION_SPRINGS } from '../lib/motion';
 
@@ -20,14 +20,27 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
   children,
   maxWidthClass = 'sm:max-w-[460px]',
 }) => {
+  const controls = useDragControls();
+  const dialog = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
     if (!open) return;
+    const focusWas = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = requestAnimationFrame(() => {
+      dialog.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+    });
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      const top = Array.from(document.querySelectorAll('[aria-modal=true]')).at(-1);
+      if (e.key === 'Escape' && top === dialog.current) close.current();
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      cancelAnimationFrame(frame);
+      if (focusWas?.isConnected && !focusWas.closest('[inert]')) focusWas.focus({ preventScroll: true });
+    };
+  }, [open]);
 
   const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
     if (info.offset.y > 88 || info.velocity.y > 420) {
@@ -39,7 +52,8 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
     <AnimatePresence>
       {open && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center"
+          ref={dialog}
+          className="absolute inset-0 z-50 flex items-end sm:items-center justify-center"
           role="dialog"
           aria-modal="true"
           aria-label={title || '操作菜单'}
@@ -58,14 +72,16 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
             exit={{ y: '100%', opacity: 0.7 }}
             transition={NOTION_SPRINGS.actionSheet}
             drag="y"
+            dragListener={false}
+            dragControls={controls}
             dragConstraints={{ top: 0, bottom: 0 }}
             dragElastic={{ top: 0.04, bottom: 0.38 }}
             onDragEnd={handleDragEnd}
-            className={`relative z-10 w-full ${maxWidthClass} max-h-[84dvh] flex flex-col rounded-t-[24px] sm:rounded-[20px] bg-[#FFFFFF] dark:bg-[#262624] border-t sm:border border-black/[0.08] dark:border-white/[0.09] shadow-2xl overflow-hidden will-change-transform`}
+            className={`relative z-10 w-full ${maxWidthClass} max-h-[84%] flex flex-col rounded-t-[24px] sm:rounded-[20px] bg-[#FFFFFF] dark:bg-[#262624] border-t sm:border border-black/[0.08] dark:border-white/[0.09] shadow-2xl overflow-hidden`}
             style={{ paddingBottom: 'calc(var(--safe-bottom) + 8px)' }}
           >
             {/* Mobile iOS drag grabber */}
-            <div className="sm:hidden flex justify-center pt-2.5 pb-1 cursor-grab active:cursor-grabbing">
+            <div onPointerDown={(event) => controls.start(event)} className="sm:hidden flex justify-center pt-2.5 pb-1 touch-none cursor-grab active:cursor-grabbing">
               <div className="w-9 h-1 rounded-full bg-black/15 dark:bg-white/22" />
             </div>
 

@@ -100,7 +100,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
     (r) =>
       r.status === 'pending_confirmation' ||
       r.status === 'error' ||
-      ['create_page', 'patch_blocks', 'move_page', 'trash_page'].includes(r.toolName)
+      r.workspaceChanged || r.clientAction || ['create_page', 'patch_blocks', 'move_page', 'trash_page'].includes(r.toolName)
   );
   const traceSteps = receipts;
 
@@ -220,8 +220,9 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                 )}
               </div>
 
-              {rec.status === 'success' && rec.pageId && (
+              {rec.status === 'success' && (rec.pageId || rec.reversible) && (
                 <div className="flex items-center gap-2">
+                  {rec.pageId && !['trash_page', 'permanently_delete_page', 'batch_trash_pages'].includes(rec.toolName) && (
                   <button
                     type="button"
                     onClick={() => onOpenPage(rec.pageId!)}
@@ -229,7 +230,8 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                   >
                     查看
                   </button>
-                  {rec.previousRevision !== undefined && (
+                  )}
+                  {(rec.reversible || (rec.reversible === undefined && rec.previousRevision !== undefined)) && (
                     <button
                       type="button"
                       onClick={() => onUndoReceipt(rec)}

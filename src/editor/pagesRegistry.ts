@@ -9,7 +9,12 @@ let pagesById = new Map<string, Pick<Page, 'id' | 'title' | 'icon'>>();
 const listeners = new Set<() => void>();
 
 export function setRegisteredPages(pages: Pick<Page, 'id' | 'title' | 'icon'>[]): void {
-  pagesById = new Map(pages.map((p) => [p.id, { id: p.id, title: p.title, icon: p.icon }]));
+  const next = new Map(pages.map((page) => {
+    const previous = pagesById.get(page.id);
+    return [page.id, previous?.title === page.title && previous.icon === page.icon ? previous : { id: page.id, title: page.title, icon: page.icon }] as const;
+  }));
+  if (next.size === pagesById.size && [...next].every(([id, page]) => pagesById.get(id) === page)) return;
+  pagesById = next;
   for (const l of listeners) l();
 }
 
@@ -41,4 +46,16 @@ export const OPEN_PAGE_EVENT = 'mynotion:open-page';
 
 export function requestOpenPage(pageId: string): void {
   window.dispatchEvent(new CustomEvent<string>(OPEN_PAGE_EVENT, { detail: pageId }));
+}
+
+export const OPEN_BLOCK_EVENT = 'mynotion:open-block';
+const blockTargets = new Map<string, string>();
+export function requestBlockNavigation(pageId: string, blockId: string) {
+  blockTargets.set(pageId, blockId);
+  window.dispatchEvent(new Event(OPEN_BLOCK_EVENT));
+}
+export function consumeBlockNavigation(pageId: string): string | undefined {
+  const blockId = blockTargets.get(pageId);
+  blockTargets.delete(pageId);
+  return blockId;
 }

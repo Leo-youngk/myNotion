@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
@@ -21,8 +21,9 @@ import {
   Undo2,
 } from 'lucide-react';
 import type { Block, Page, PageRevision, PageWithBlocks } from '../types/workspace';
-import { api, ApiConflictError } from '../lib/api';
-import { liveEditors, offlineStore, queueIdForPage } from '../lib/offlineStore';
+import { api } from '../lib/api';
+import { getPageSync } from '../lib/offlineSync';
+import { editablePage } from '../lib/pageMerge';
 import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
@@ -32,11 +33,7 @@ import type { EditorBlocks, NotionEditorHandle, OutlineHeading } from '../editor
 
 // The block editor is the heaviest chunk; load it on demand (and preload when idle, see App).
 const NotionEditor = lazyWithReload(() => import('../editor/NotionEditor').then((m) => ({ default: m.NotionEditor })));
-import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT } from '../editor/pagesRegistry';
-
-const SAVE_DEBOUNCE_MS = 450;
-const RETRY_MIN_MS = 2000;
-const RETRY_MAX_MS = 30_000;
+import { PAGE_UPDATED_EVENT } from '../editor/pagesRegistry';
 
 const COVER_PRESETS: { key: string; label: string; style: string }[] = [
   { key: 'cover-graphite', label: '石墨暗影', style: 'from-[#2A2A28] via-[#3B3B38] to-[#242422]' },
@@ -101,7 +98,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [isEditing, setIsEditing] = useState(false);
-  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'offline' | 'conflict' | 'error'>('idle');
+  const sync = useMemo(() => getPageSync(pageId), [pageId]);
+  const [saveState, setSaveState] = useState(sync.status);
   const [conflictPage, setConflictPage] = useState<PageWithBlocks | null>(null);
 
   const [showPageActions, setShowPageActions] = useState(false);
@@ -119,27 +117,19 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const pageRef = useRef<PageWithBlocks | null>(null);
   const titleValueRef = useRef('');
   const blocksRef = useRef<EditorBlocks>([]);
-  const saveTimerRef = useRef<number | null>(null);
-  const latestRevisionRef = useRef<number>(1);
-  const inFlightSaveRef = useRef(false);
-  const localEditsRef = useRef(false);
-  const pendingSaveRef = useRef<{ pageId: string; title: string; blocks: EditorBlocks; summary: string } | null>(null);
-  const retryTimerRef = useRef<number | null>(null);
-  const retryDelayRef = useRef(RETRY_MIN_MS);
-  const conflictRef = useRef(false);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
-    };
+  const scrollRef = useRef<HTMLElement | null>(null);
+  const titleComposing = useRef(false);
+  const deferredUpdate = useRef<PageWithBlocks | null>(null);
+  const processDeferred = useCallback(() => {
+    if (titleComposing.current || editorRef.current?.isComposing() || !deferredUpdate.current) return;
+    const page = deferredUpdate.current;
+    deferredUpdate.current = null;
+    sync.absorb(page);
+  }, [sync]);
+  const stableTitleRef = useCallback((element: HTMLTextAreaElement | null) => {
+    titleRef.current = element;
+    autoResizeTextarea(element);
   }, []);
-  const onPageMutatedRef = useRef(onPageMutated);
-  onPageMutatedRef.current = onPageMutated;
-
-  pageRef.current = page;
-  titleValueRef.current = title;
   const getPageTitle = useCallback(() => titleValueRef.current, []);
 
   const ancestors = useMemo(() => getPageAncestors(allPages, pageId), [allPages, pageId]);
@@ -150,258 +140,115 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   }, [isEditing, onEditModeChange]);
   useEffect(() => () => onEditModeChange?.(false), [onEditModeChange]);
 
-  // Mentions / sub-page rows inside the editor navigate through a DOM event.
-  useEffect(() => {
-    const onOpen = (e: Event) => {
-      const id = (e as CustomEvent<string>).detail;
-      if (id) onOpenPage(id);
-    };
-    window.addEventListener(OPEN_PAGE_EVENT, onOpen);
-    return () => window.removeEventListener(OPEN_PAGE_EVENT, onOpen);
-  }, [onOpenPage]);
+  const scrollKey = 'mynotion-scroll-page:' + pageId;
+  const pageReady = Boolean(page);
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!pageReady || !element) return;
+    const stored = Number(sessionStorage.getItem(scrollKey) || 0);
+    if (stored > 0) element.scrollTop = stored;
+    return () => { sessionStorage.setItem(scrollKey, String(element.scrollTop)); };
+  }, [pageReady, scrollKey]);
 
-  const applyServerPage = useCallback((fresh: PageWithBlocks, replaceEditor: boolean) => {
-    setPage(fresh);
-    setTitle(fresh.title);
-    latestRevisionRef.current = fresh.revision;
-    blocksRef.current = fresh.blocks.map(({ id, parentBlockId, type, content, props }) => ({ id, parentBlockId, type, content, props }));
-    if (replaceEditor) editorRef.current?.replaceContent(fresh.blocks);
-    requestAnimationFrame(() => autoResizeTextarea(titleRef.current));
-  }, []);
-
-  const flushSaveQueue = useCallback(async (): Promise<void> => {
-    if (inFlightSaveRef.current) return;
-    const job = pendingSaveRef.current;
-    if (!job) return;
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
+  const syncView = useCallback(() => {
+    const { snapshot, draft } = sync.record;
+    setSaveState(sync.status);
+    setConflictPage(sync.status === 'conflict' ? snapshot ?? null : null);
+    const base = snapshot || draft?.base;
+    if (!base) return;
+    const content = draft || editablePage(base);
+    const display = draft ? { ...base, title: draft.title, blocks: toPageBlocks(pageId, draft.blocks) } : base;
+    if (!pageRef.current) {
+      setInitialBlocks(display.blocks);
+      setLoading(false);
+    } else if (content.blocks !== blocksRef.current && JSON.stringify(content.blocks) !== JSON.stringify(blocksRef.current)) {
+      editorRef.current?.replaceContent(display.blocks);
     }
-    pendingSaveRef.current = null;
-    inFlightSaveRef.current = true;
-    let failed = false;
-
-    const opId = `uop-${job.pageId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const operations = [
-      {
-        type: 'replace_all' as const,
-        blocks: job.blocks.map((b) => ({ id: b.id, parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props })),
-      },
-    ];
-    const enqueueOffline = () =>
-      offlineStore.enqueueOp({
-        id: queueIdForPage(job.pageId),
-        pageId: job.pageId,
-        baseRevision: latestRevisionRef.current,
-        title: job.title,
-        operations,
-        opId,
-        createdAt: new Date().toISOString(),
-      });
-
-    try {
-      if (!navigator.onLine) throw new Error('offline');
-      setSaveState('saving');
-      const res = await api.applyPageOps(job.pageId, {
-        baseRevision: latestRevisionRef.current,
-        title: job.title,
-        operations,
-        opId,
-        summary: job.summary,
-      });
-      latestRevisionRef.current = res.page.revision;
-      conflictRef.current = false;
-      retryDelayRef.current = RETRY_MIN_MS;
-      setPage(res.page);
-      onPageMutatedRef.current(res.page);
-      void offlineStore.setPage(res.page);
-      // This save supersedes anything queued for the page while it was offline.
-      void offlineStore.removeQueuedOp(queueIdForPage(job.pageId));
-      setSaveState((s) => (s === 'conflict' ? s : 'idle'));
-    } catch (err) {
-      failed = true;
-      if (err instanceof ApiConflictError) {
-        conflictRef.current = true;
-        setConflictPage(err.currentPage);
-        setSaveState('conflict');
-      } else {
-        // Offline or a transient server/network failure: keep the snapshot locally and retry with backoff.
-        setSaveState('offline');
-        await enqueueOffline();
-        if (!pendingSaveRef.current) pendingSaveRef.current = job;
-        // After unmount the queued copy is replayed by the app-level sync instead.
-        if (mountedRef.current) {
-          const delay = retryDelayRef.current;
-          retryDelayRef.current = Math.min(RETRY_MAX_MS, delay * 2);
-          if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
-          retryTimerRef.current = window.setTimeout(() => {
-            retryTimerRef.current = null;
-            void flushSaveQueueRef.current();
-          }, delay);
-        }
-      }
-    } finally {
-      inFlightSaveRef.current = false;
-      // A newer snapshot arrived while this one was in flight.
-      if (!failed && pendingSaveRef.current) void flushSaveQueueRef.current();
+    blocksRef.current = content.blocks;
+    if (!titleComposing.current && titleValueRef.current !== content.title) {
+      titleValueRef.current = content.title;
+      setTitle(content.title);
     }
-  }, []);
-  const flushSaveQueueRef = useRef(flushSaveQueue);
-  flushSaveQueueRef.current = flushSaveQueue;
+    if (pageRef.current !== display) setPage(display);
+    pageRef.current = display;
+  }, [pageId, sync]);
 
-  // Back online: push our latest snapshot right away instead of waiting for the backoff timer.
   useEffect(() => {
-    const onOnline = () => {
-      if (pendingSaveRef.current && !conflictRef.current) void flushSaveQueueRef.current();
-    };
-    window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
-  }, []);
+    const node = titleRef.current;
+    if (node) autoResizeTextarea(node);
+  }, [title]);
 
-  // While this editor is open it owns the page's offline queue entry (see offlineSync).
-  useEffect(() => liveEditors.register(pageId), [pageId]);
-
-  const schedulePersist = useCallback(
-    (nextTitle: string, nextBlocks: EditorBlocks, summary = '编辑页面内容') => {
-      localEditsRef.current = true;
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      const current = pageRef.current;
-      if (current) {
-        offlineStore.cachePageDraft({
-          ...current,
-          title: nextTitle,
-          blocks: toPageBlocks(pageId, nextBlocks),
-          updatedAt: new Date().toISOString(),
-        });
-      }
-      pendingSaveRef.current = { pageId, title: nextTitle, blocks: nextBlocks, summary };
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null;
-        void flushSaveQueue();
-      }, SAVE_DEBOUNCE_MS);
-    },
-    [pageId, flushSaveQueue]
-  );
-
-  // Load from IndexedDB cache first (instant), then refresh from server.
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
-    setConflictPage(null);
-    setSaveState('idle');
-    setIsEditing(false);
-    setPage(null);
-    setInitialBlocks(null);
-    localEditsRef.current = false;
-
-    const loadPage = async () => {
-      const cached = await offlineStore.getPage(pageId);
-      let shownRevision: number | null = null;
-      if (!cancelled && cached) {
-        applyServerPage(cached, false);
-        setInitialBlocks(cached.blocks);
-        shownRevision = cached.revision;
-        setLoading(false);
-      }
+    let mounted = true;
+    const unsubscribe = sync.subscribe(syncView);
+    const refresh = async () => {
       try {
-        const fresh = await api.getPage(pageId);
-        if (cancelled) return;
-        if (shownRevision === null) {
-          applyServerPage(fresh, false);
-          setInitialBlocks(fresh.blocks);
-        } else if (!localEditsRef.current && fresh.revision !== shownRevision) {
-          applyServerPage(fresh, true);
-        } else {
-          setPage(fresh);
-          latestRevisionRef.current = fresh.revision;
+        const latest = await api.getPage(pageId);
+        if (!mounted) return;
+        if (titleComposing.current || editorRef.current?.isComposing()) {
+          deferredUpdate.current = latest;
+          return;
         }
-        setLoading(false);
-        void offlineStore.setPage(fresh);
-        if (trackRecent) api.touchRecent('page', pageId).catch(() => {});
-      } catch (err) {
-        if (cancelled) return;
-        if (!cached) {
-          setLoadError(err instanceof Error ? err.message : '加载页面失败');
-          setLoading(false);
-        }
-      }
-    };
-
-    void loadPage();
-    return () => {
-      cancelled = true;
-      editorRef.current?.flush();
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      if (pendingSaveRef.current) void flushSaveQueue();
-    };
-  }, [pageId, trackRecent, applyServerPage, flushSaveQueue]);
-
-  // Reload when the AI agent changed this page on the server.
-  useEffect(() => {
-    const onUpdated = async (e: Event) => {
-      const id = (e as CustomEvent<string>).detail;
-      if (id !== pageId) return;
-      editorRef.current?.flush();
-      if (pendingSaveRef.current || inFlightSaveRef.current) {
-        // Our own save will hit a revision conflict and surface the banner.
-        void flushSaveQueue();
-        return;
-      }
-      try {
-        const fresh = await api.getPage(pageId);
-        if (fresh.revision !== latestRevisionRef.current) {
-          applyServerPage(fresh, true);
-          void offlineStore.setPage(fresh);
-          onNotify('页面已根据 AI 的修改更新');
-        }
-      } catch {
-        // ignore
-      }
-    };
-    window.addEventListener(PAGE_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(PAGE_UPDATED_EVENT, onUpdated);
-  }, [pageId, applyServerPage, flushSaveQueue, onNotify]);
-
-  // Flush pending saves when the tab is hidden / closed.
-  useEffect(() => {
-    const onHide = () => {
-      if (document.visibilityState === 'hidden') {
         editorRef.current?.flush();
-        if (saveTimerRef.current) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        void flushSaveQueue();
+        sync.absorb(latest);
+      } catch (error) {
+        if (!mounted) return;
+        if (!pageRef.current) {
+          setLoading(false);
+          setLoadError(error instanceof Error ? error.message : '加载页面失败');
+        } else if (error instanceof Error && 'status' in error && error.status === 404) sync.receiveMissing();
       }
     };
-    document.addEventListener('visibilitychange', onHide);
-    return () => document.removeEventListener('visibilitychange', onHide);
-  }, [flushSaveQueue]);
+    const updated = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === pageId) void refresh();
+    };
+    const saveOnHide = () => {
+      editorRef.current?.flush();
+      if (scrollRef.current) sessionStorage.setItem(scrollKey, String(scrollRef.current.scrollTop));
+      void sync.flush();
+    };
+    const visibility = () => {
+      if (document.visibilityState === 'hidden') saveOnHide();
+      else { void refresh(); void sync.flush(); }
+    };
+    window.addEventListener(PAGE_UPDATED_EVENT, updated);
+    window.addEventListener('pagehide', saveOnHide);
+    document.addEventListener('visibilitychange', visibility);
+    void sync.ready.then(async () => {
+      if (!mounted) return;
+      syncView();
+      await refresh();
+      if (mounted && trackRecent) void api.touchRecent('page', pageId).catch(() => {});
+      if (mounted) void sync.flush();
+    });
+    return () => {
+      mounted = false;
+      unsubscribe();
+      saveOnHide();
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', saveOnHide);
+      window.removeEventListener(PAGE_UPDATED_EVENT, updated);
+    };
+  }, [pageId, sync, syncView, trackRecent, scrollKey]);
 
-  const handleBlocksChange = useCallback(
-    (blocks: EditorBlocks) => {
-      blocksRef.current = blocks;
-      schedulePersist(titleValueRef.current, blocks);
-    },
-    [schedulePersist]
-  );
+  const handleBlocksChange = useCallback((blocks: EditorBlocks) => {
+    blocksRef.current = blocks;
+    sync.stage({ title: titleValueRef.current, blocks }, '编辑页面内容');
+  }, [sync]);
 
-  const handleTitleChange = (val: string) => {
-    setTitle(val);
-    schedulePersist(val, blocksRef.current, '修改标题');
+  const handleTitleChange = (value: string) => {
+    titleValueRef.current = value;
+    setTitle(value);
+    if (!titleComposing.current) sync.stage({ title: value, blocks: blocksRef.current }, '修改标题');
   };
 
   const handleMetaUpdate = async (patch: Parameters<typeof api.updatePageMeta>[1]) => {
     try {
-      const updated = await api.updatePageMeta(pageId, patch);
-      latestRevisionRef.current = updated.revision;
-      setPage(updated);
+      editorRef.current?.flush();
+      await sync.flush();
+      const updated = await api.updatePageMeta(pageId, { ...patch, baseRevision: sync.record.snapshot?.revision });
+      sync.absorb(updated);
       onPageMutated(updated);
-      void offlineStore.setPage(updated);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更新失败');
     }
@@ -421,12 +268,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const restoreRevision = async (revNum: number) => {
     try {
       editorRef.current?.flush();
-      const restored = await api.restorePageRevision(pageId, revNum);
-      pendingSaveRef.current = null;
-      localEditsRef.current = false;
-      applyServerPage(restored, true);
+      await sync.flush();
+      if (sync.record.draft) throw new Error('请先同步或保留当前草稿，再恢复历史版本');
+      const restored = await api.restorePageRevision(pageId, revNum, sync.record.snapshot?.revision);
+      sync.absorb(restored);
       onPageMutated(restored);
-      void offlineStore.setPage(restored);
       setShowRevisions(false);
       onNotify(`已恢复至版本 r${revNum}`);
     } catch (err) {
@@ -447,41 +293,37 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     onNotify('已导出 Markdown');
   };
 
-  const loadLatestFromConflict = () => {
+  const loadLatestFromConflict = async () => {
     if (!conflictPage) return;
-    pendingSaveRef.current = null;
-    localEditsRef.current = false;
-    conflictRef.current = false;
-    applyServerPage(conflictPage, true);
-    setConflictPage(null);
-    setSaveState('idle');
+    try {
+      await sync.discardDraft();
+    } catch {
+      onNotify('本地存储不可用，草稿仍保留在当前页面。');
+    }
   };
 
   const resolveConflictKeepBoth = async () => {
-    if (!conflictPage) return;
+    const draft = sync.record.draft;
+    if (!conflictPage || !draft) return;
     try {
-      const copyTitle = `${title || '无标题'} (冲突副本)`;
-      const copy = await api.createPage({ parentId: conflictPage.parentId, title: copyTitle, icon: conflictPage.icon });
-      // Fresh ids keep nested blocks attached to their parents inside the copy.
-      const copiedBlocks = cloneBlocksWithFreshIds(
-        blocksRef.current.map((b) => ({ id: b.id, parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props })),
-        () => `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-      );
-      await api.applyPageOps(copy.id, {
-        title: copyTitle,
-        operations: [{ type: 'replace_all', blocks: copiedBlocks }],
+      const copyTitle = (draft.title || '无标题') + '（冲突副本）';
+      const blocks = cloneBlocksWithFreshIds(draft.blocks, () => 'blk-' + crypto.randomUUID());
+      const copy = await api.createPage({
+        parentId: conflictPage.parentId, title: copyTitle, icon: conflictPage.icon, blocks,
+        opId: 'conflict-copy-' + draft.draftId,
       });
-      loadLatestFromConflict();
+      onPageMutated(copy);
+      await loadLatestFromConflict();
       onNotify('已保留你的内容为独立副本，并加载最新版本');
     } catch {
-      onNotify('创建副本失败');
+      onNotify('创建副本失败，草稿仍在本地');
     }
   };
 
   const createSubpage = useCallback(() => {
     editorRef.current?.flush();
-    void flushSaveQueue().then(() => onCreateSubpage(pageId));
-  }, [flushSaveQueue, onCreateSubpage, pageId]);
+    void sync.flush().then(() => onCreateSubpage(pageId));
+  }, [sync, onCreateSubpage, pageId]);
 
   const askPageAi = () => {
     if (!page) return;
@@ -537,6 +379,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     <div className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919]">
       {/* Top bar — Native Notion iOS sticky collapsed title + editing undo/redo/done (Video 01:04, 01:17-01:39, 01:44-01:51) */}
       <header
+        data-ui-header
         className={`shrink-0 z-20 px-2 sm:px-3 pb-1.5 flex items-center justify-between gap-2 bg-[#FFFFFF]/90 dark:bg-[#191919]/90 backdrop-blur-xl transition-[border-color] duration-150 border-b ${
           scrolledPastTitle ? 'border-black/[0.06] dark:border-white/[0.07]' : 'border-transparent'
         }`}
@@ -556,7 +399,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
           {/* Mobile sticky scrolled title stack (Video 01:18, 01:45-01:51) */}
           <div
-            className={`sm:hidden min-w-0 flex-1 transition-all duration-200 ${
+            className={`sm:hidden min-w-0 flex-1 transition-[opacity,transform] duration-150 ${
               scrolledPastTitle ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1 pointer-events-none'
             }`}
           >
@@ -579,11 +422,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
-          {saveState !== 'idle' && (
-            <span className="text-[11.5px] text-[#9B9A97] px-1.5 tabular-nums" aria-live="polite">
-              {saveState === 'saving' ? '保存中' : !isOnline || saveState === 'offline' ? '离线' : ''}
-            </span>
-          )}
+          <span className="w-12 text-right text-[11px] text-[#9B9A97] px-1 tabular-nums" aria-live="polite">
+            {saveState === 'saving' ? '同步中' : saveState === 'local' ? '已存本机' : !isOnline || saveState === 'offline' ? '离线' : ''}
+          </span>
 
           {/* Mobile editing controls: Undo / Redo / Done (Video 01:19-01:39) */}
           {isEditing ? (
@@ -654,9 +495,16 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       </header>
 
-      {/* Conflict banner — never silently overwrites */}
+      {(saveState === 'error' || saveState === 'missing') && (
+        <div role="status" className="absolute z-30 right-3 top-[calc(var(--safe-top)+52px)] px-3 py-2 rounded-xl bg-amber-100 dark:bg-amber-900 text-[13px] shadow-md">
+          {saveState === 'missing' ? '线上页面已删除，本地草稿可导出' : '本地保存或云端同步失败'}
+          <button className="ml-2 underline" type="button" onClick={exportPageMarkdown}>导出</button>
+          {saveState === 'error' && <button className="ml-2 underline" type="button" onClick={() => void sync.flush()}>重试</button>}
+        </div>
+      )}
+      {/* Conflict banner */}
       {saveState === 'conflict' && conflictPage && (
-        <div className="shrink-0 px-4 py-2.5 bg-amber-500/15 border-b border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[13.5px]">
+        <div className="absolute z-30 inset-x-2 top-[calc(var(--safe-top)+52px)] rounded-xl px-4 py-2.5 bg-amber-100 dark:bg-amber-900 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[13.5px]">
           <span className="text-amber-700 dark:text-amber-300">
             页面已在别处更新（r{conflictPage.revision}），你的修改暂存在本地。
           </span>
@@ -672,9 +520,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       )}
 
       <main
+        ref={scrollRef}
+        data-ui-page={pageId}
         className="notion-scroll flex-1"
         onScroll={(e) => {
-          const past = e.currentTarget.scrollTop > 56;
+          const past = e.currentTarget.scrollTop > (scrolledPastTitle ? 44 : 66);
           if (past !== scrolledPastTitle) setScrolledPastTitle(past);
         }}
       >
@@ -726,10 +576,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             </div>
 
             <textarea
-              ref={(el) => {
-                titleRef.current = el;
-                autoResizeTextarea(el);
-              }}
+              ref={stableTitleRef}
+              onCompositionStart={() => { titleComposing.current = true; }}
+              onCompositionEnd={(event) => { titleComposing.current = false; handleTitleChange(event.currentTarget.value); processDeferred(); }}
               value={title}
               onChange={(e) => {
                 handleTitleChange(e.target.value);
@@ -763,6 +612,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 onCreateSubpage={createSubpage}
                 onNotify={onNotify}
                 onFocusChange={setIsEditing}
+                onCompositionSettled={processDeferred}
               />
               </Suspense>
             )}
@@ -849,7 +699,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 type="button"
                 onClick={() => {
                   setShowOutlineSheet(false);
-                  setTimeout(() => editorRef.current?.scrollToBlock(h.id), 120);
+                  requestAnimationFrame(() => editorRef.current?.scrollToBlock(h.id));
                 }}
                 style={{ paddingLeft: `${12 + (Math.max(1, h.level) - 1) * 16}px` }}
                 className="w-full min-h-[40px] pr-3 py-2 rounded-xl text-left text-[15px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.045] dark:hover:bg-white/[0.06] truncate"
@@ -880,7 +730,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               label: '在此页用 AI 写作',
               run: () => {
                 setShowPageActions(false);
-                setTimeout(() => editorRef.current?.openAi(), 120);
+                requestAnimationFrame(() => editorRef.current?.openAi());
               },
             },
             {
@@ -918,6 +768,19 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               },
             },
             { key: 'export', icon: <Download className="w-[18px] h-[18px] text-[#787774]" />, label: '导出 Markdown', run: exportPageMarkdown },
+            {
+              key: 'duplicate', label: '复制页面', icon: <Copy className="w-4 h-4" />,
+              onClick: async () => {
+                setShowPageActions(false);
+                try {
+                  editorRef.current?.flush();
+                  await sync.flush();
+                  const copy = await api.duplicatePage(pageId);
+                  onPageMutated(copy);
+                  onNotify('已创建副本');
+                } catch (error) { onNotify(error instanceof Error ? error.message : '复制失败'); }
+              },
+            },
             {
               key: 'link',
               icon: <Copy className="w-[18px] h-[18px] text-[#787774]" />,

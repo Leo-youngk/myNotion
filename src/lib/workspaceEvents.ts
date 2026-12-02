@@ -1,0 +1,50 @@
+import type { BootstrapPayload, WorkspaceEvent } from '../types/workspace';
+
+const upsert = <T extends { id: string }>(items: T[], item: T) => {
+  const index = items.findIndex(({ id }) => id === item.id);
+  if (index < 0) return [...items, item];
+  const copy = items.slice();
+  copy[index] = item;
+  return copy;
+};
+
+export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEvent[], cursor: number): BootstrapPayload {
+  const next = { ...data, eventCursor: cursor };
+  for (const event of events) {
+    if ('page' in event) {
+      const page = event.page;
+      const current = [...next.pages, ...next.trashedPages].find((item) => item.id === page.id);
+      if (current && current.revision > page.revision) continue;
+      if (page.deletedAt) {
+        next.pages = next.pages.filter((item) => item.id !== page.id);
+        next.trashedPages = upsert(next.trashedPages, page);
+        next.recent = next.recent.filter((item) => item.kind !== 'page' || item.targetId !== page.id);
+      } else {
+        next.pages = upsert(next.pages, page);
+        if (event.type === 'page.restored') next.trashedPages = next.trashedPages.filter((item) => item.id !== page.id);
+        if (current && (current.title !== page.title || current.icon !== page.icon)) {
+          next.recent = next.recent.map((item) => item.kind === 'page' && item.targetId === page.id ? { ...item, title: page.title || '无标题', icon: page.icon } : item);
+        }
+      }
+    } else if (event.type === 'page.deleted') {
+      next.pages = next.pages.filter((page) => page.id !== event.entityId);
+      next.trashedPages = next.trashedPages.filter((page) => page.id !== event.entityId);
+      next.recent = next.recent.filter((item) => item.kind !== 'page' || item.targetId !== event.entityId);
+    } else if (event.type === 'thread.updated') {
+      next.threads = upsert(next.threads, event.thread);
+      next.recent = next.recent.map((item) => item.kind === 'thread' && item.targetId === event.entityId ? { ...item, title: event.thread.title } : item);
+    } else if (event.type === 'thread.deleted') {
+      next.threads = next.threads.filter((item) => item.id !== event.entityId);
+      next.recent = next.recent.filter((item) => item.kind !== 'thread' || item.targetId !== event.entityId);
+    } else if (event.type === 'agent.updated') {
+      next.agents = upsert(next.agents, event.agent);
+    } else if (event.type === 'agent.deleted') {
+      next.agents = next.agents.filter((item) => item.id !== event.entityId);
+    } else if (event.type === 'settings.updated') {
+      Object.assign(next, event.settings);
+    } else if (event.type === 'recent.updated') {
+      next.recent = event.recent;
+    }
+  }
+  return next;
+}

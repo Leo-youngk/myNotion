@@ -124,7 +124,7 @@ test('validateSafeExternalUrl blocks private/loopback/metadata addresses and all
   assert.equal(validateSafeExternalUrl('file:///etc/passwd').ok, false);
 });
 
-test('WorkspaceStore enforces revision locking, op_id dedupe, trash/restore, and destructive AI confirmation', () => {
+test('WorkspaceStore enforces revision locking, op_id dedupe, trash/restore, and direct user authorization', async () => {
   const store = new WorkspaceStore(null); // in-memory test store
   const created = store.createPage({ title: '测试页', opId: 'op-create-1' });
   const deduped = store.createPage({ title: '重复页', opId: 'op-create-1' });
@@ -146,20 +146,22 @@ test('WorkspaceStore enforces revision locking, op_id dedupe, trash/restore, and
     });
   }, RevisionConflictError);
 
-  // Destructive AI trash_page tool requires explicit confirmation
-  const pending = executeWorkspaceTool(store, 'trash_page', { page_id: created.id }, { runId: 'r1', confirmed: false });
-  assert.equal(pending.receipt.status, 'pending_confirmation');
+  const unauthorized = await executeWorkspaceTool(store, 'trash_page', { page_id: created.id, base_revision: 2 }, {
+    runId: 'run-test', toolCallId: 'unsupported', userInstruction: '总结测试页',
+  });
+  assert.equal(unauthorized.receipt.status, 'error');
   assert.equal(store.getPage(created.id)?.deletedAt, null);
 
-  // Confirmed execution soft-deletes and can be restored
-  const confirmed = executeWorkspaceTool(store, 'trash_page', { page_id: created.id }, { runId: 'r1', confirmed: true });
-  assert.equal(confirmed.receipt.status, 'success');
+  const authorized = await executeWorkspaceTool(store, 'trash_page', { page_id: created.id, base_revision: 2 }, {
+    runId: 'run-test', toolCallId: 'authorized', userInstruction: '删除测试页',
+  });
+  assert.equal(authorized.receipt.status, 'success');
   assert.notEqual(store.getPage(created.id)?.deletedAt, null);
 
   store.restorePage(created.id);
   assert.equal(store.getPage(created.id)?.deletedAt, null);
 
   // Search finds simplified/traditional matches
-  const found = store.searchWorkspace('時間', ['page', 'thread']);
+  const found = store.searchWorkspace('测试页', ['page', 'thread']);
   assert.ok(found.contentMatches.length > 0 || found.titleMatches.length > 0);
 });

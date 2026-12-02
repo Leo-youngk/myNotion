@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import type {
   AttachmentRecord,
+  AiRunSnapshot,
+  WorkspaceEvent,
+  ToolOperationRecord,
   Block,
   BlockOperation,
   ChatMessage,
@@ -18,6 +21,8 @@ import type {
 } from '../../src/types/workspace';
 import {
   applyBlockOperations,
+  cloneBlocksWithFreshIds,
+  isValidBlockType,
   blocksToMarkdown,
   extractBacklinkIds,
   extractBlockPlainText,
@@ -26,6 +31,15 @@ import {
   wouldCreateCycle,
 } from '../../src/lib/workspaceLogic';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
+import { WorkspaceEvents, type WorkspaceField } from './events';
+
+export class WorkspacePersistenceError extends Error {
+  constructor(cause: unknown) { super('保存工作区失败，请重试。', { cause }); }
+}
+
+export class PageUnavailableError extends Error {
+  constructor() { super('页面不存在或已删除'); }
+}
 
 export class RevisionConflictError extends Error {
   currentPage: PageWithBlocks;
@@ -39,64 +53,89 @@ export class RevisionConflictError extends Error {
 /** Where the workspace document lives: a JSON file on Node, Durable Object storage on Cloudflare. */
 export interface StorePersistence {
   load(): WorkspaceDatabase | null;
-  save(db: WorkspaceDatabase): void;
-  /** Debounce window for coalescing writes (ms). */
-  delayMs?: number;
+  save(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>): void;
 }
+
+const EMPTY_VAULT: Record<string, string> = {};
 
 export class WorkspaceStore {
   private db: WorkspaceDatabase;
-  private persistence: StorePersistence | null;
-  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private events: WorkspaceEvents;
+  private dirty = new Set<WorkspaceField>();
+  private depth = 0;
+  private eventContext: Pick<WorkspaceEvent, 'source' | 'operationId'> = { source: 'user' };
 
-  constructor(persistence: StorePersistence | null = null) {
-    this.persistence = persistence;
-    const loaded = persistence?.load() ?? null;
-    if (loaded && Array.isArray(loaded.pages) && Array.isArray(loaded.blocks)) {
-      this.db = loaded;
-    } else {
-      this.db = createSeedDatabase();
-      this.writeNow();
-    }
+  constructor(private readonly persistence: StorePersistence | null = null) {
+    const loaded = persistence?.load();
+    this.db = loaded ?? createSeedDatabase();
+    this.events = new WorkspaceEvents(this.db);
+    if (!loaded && persistence) persistence.save(this.db, new Set(Object.keys(this.db) as WorkspaceField[]));
   }
 
-  private persist(): void {
-    if (!this.persistence) return;
-    // Coalesce bursts of writes (e.g. one per streamed AI token) into a single write.
-    if (this.persistTimer) return;
-    this.persistTimer = setTimeout(() => {
-      this.persistTimer = null;
-      this.writeNow();
-    }, this.persistence.delayMs ?? 250);
-  }
-
-  /** Writes pending state immediately (call on shutdown). */
-  flush(): void {
-    if (this.persistTimer) {
-      clearTimeout(this.persistTimer);
-      this.persistTimer = null;
-    }
-    this.writeNow();
-  }
-
-  /** Replaces the whole workspace (backup restore). */
-  replaceDatabase(db: WorkspaceDatabase): void {
-    if (!db || !Array.isArray(db.pages) || !Array.isArray(db.blocks)) throw new Error('备份数据格式无效');
-    this.db = { ...createSeedDatabase(), ...db };
-    this.flush();
-  }
-
-  private writeNow(): void {
-    if (!this.persistence) return;
+  atomic<T>(fn: () => T, context = this.eventContext): T {
+    if (this.depth) return fn();
+    const memoryBackup = this.persistence ? null : structuredClone(this.db);
+    this.depth = 1;
+    this.eventContext = context;
     try {
-      this.persistence.save(this.db);
-    } catch (err) {
-      console.error('Failed to persist workspace store:', err);
+      const result = fn();
+      this.flush();
+      return result;
+    } catch (error) {
+      if (this.dirty.size) this.restoreCommitted(memoryBackup);
+      throw error;
+    } finally {
+      this.depth = 0;
+      this.eventContext = { source: 'user' };
     }
+  }
+
+  private persist(...fields: WorkspaceField[]): void {
+    fields.forEach((field) => this.dirty.add(field));
+    if (!this.depth) this.flush();
+  }
+
+  flush(): void {
+    if (!this.dirty.size) return;
+    try {
+      this.events.append(this.db, this.dirty, this.eventContext);
+      this.dirty.add('eventCursor').add('workspaceEvents');
+      this.persistence?.save(this.db, this.dirty);
+      this.dirty.clear();
+    } catch (error) {
+      if (!this.depth) this.restoreCommitted(null);
+      throw new WorkspacePersistenceError(error);
+    }
+  }
+
+  private restoreCommitted(memoryBackup: WorkspaceDatabase | null) {
+    const committed = this.persistence?.load() ?? memoryBackup;
+    if (committed) {
+      this.db = committed;
+      this.events = new WorkspaceEvents(this.db);
+    }
+    this.dirty.clear();
+  }
+
+  eventsSince(after: number): { cursor: number; reset: boolean; events: WorkspaceEvent[] } {
+    const cursor = this.db.eventCursor ?? 0;
+    const history = this.db.workspaceEvents ?? [];
+    const reset = after > cursor || after < (history[0]?.seq ?? cursor + 1) - 1;
+    return { cursor, reset, events: reset ? [] : history.filter((event) => event.seq > after) };
+  }
+
+  replaceDatabase(db: WorkspaceDatabase, preserveThreadId?: string): void {
+    if (!db || !Array.isArray(db.pages) || !Array.isArray(db.blocks)) throw new Error('备份数据格式无效');
+    const previous = this.db;
+    this.db = {
+      ...createSeedDatabase(), ...structuredClone(db), aiRuns: [], appliedOps: {},
+      eventCursor: previous.eventCursor || 0, workspaceEvents: previous.workspaceEvents || [],
+    };
+    this.persist(...Object.keys(this.db) as WorkspaceField[]);
   }
 
   private nextId(prefix: string): string {
-    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+    return prefix + '-' + crypto.randomUUID();
   }
 
   // ---- Theme & Settings ----
@@ -107,7 +146,7 @@ export class WorkspaceStore {
 
   setTheme(theme: ThemePreference): ThemePreference {
     this.db.theme = theme;
-    this.persist();
+    this.persist('theme');
     return theme;
   }
 
@@ -117,7 +156,7 @@ export class WorkspaceStore {
 
   setDefaultModelRef(modelRef: string): string {
     this.db.defaultModelRef = modelRef;
-    this.persist();
+    this.persist('defaultModelRef');
     return modelRef;
   }
 
@@ -128,7 +167,7 @@ export class WorkspaceStore {
 
   setFastModelRef(modelRef: string): string {
     this.db.fastModelRef = modelRef;
-    this.persist();
+    this.persist('fastModelRef');
     return modelRef;
   }
 
@@ -153,7 +192,7 @@ export class WorkspaceStore {
       { kind, targetId, title, icon, lastOpenedAt: now },
       ...this.db.recent.filter((r) => !(r.kind === kind && r.targetId === targetId)),
     ].slice(0, 20);
-    this.persist();
+    this.persist('recent');
     return this.getRecent();
   }
 
@@ -201,18 +240,15 @@ export class WorkspaceStore {
       .filter((p) => p.parentId === pageId && !p.deletedAt)
       .sort((a, b) => a.orderKey - b.orderKey);
 
-    // Compute backlinks from other active pages
-    const backlinks: { pageId: string; title: string; icon: string | null }[] = [];
-    const activePages = this.listActivePages();
-    for (const candidate of activePages) {
-      if (candidate.id === pageId) continue;
-      const candBlocks = this.db.blocks.filter((b) => b.pageId === candidate.id);
-      const refs = extractBacklinkIds(candBlocks);
-      if (refs.includes(pageId)) {
-        backlinks.push({ pageId: candidate.id, title: candidate.title, icon: candidate.icon });
-      }
+    const activePages = new Map(this.db.pages.filter((candidate) => !candidate.deletedAt).map((candidate) => [candidate.id, candidate]));
+    const linkedBy = new Set<string>();
+    for (const block of this.db.blocks) {
+      if (block.pageId !== pageId && activePages.has(block.pageId) && extractBacklinkIds([block]).includes(pageId)) linkedBy.add(block.pageId);
     }
-
+    const backlinks = Array.from(linkedBy, (id) => {
+      const linkedPage = activePages.get(id)!;
+      return { pageId: id, title: linkedPage.title, icon: linkedPage.icon };
+    });
     return { ...page, blocks, children, backlinks };
   }
 
@@ -225,7 +261,8 @@ export class WorkspaceStore {
     opId?: string;
     actor?: 'user' | 'ai';
   }): PageWithBlocks {
-    if (input.opId && this.db.appliedOps[input.opId]) {
+    if (!this.depth) return this.atomic(() => this.createPage(input), { source: input.actor || 'user', operationId: input.opId });
+    if (input.opId && Object.hasOwn(this.db.appliedOps, input.opId)) {
       const existing = this.getPage(this.db.appliedOps[input.opId].pageId);
       if (existing) return existing;
     }
@@ -257,8 +294,6 @@ export class WorkspaceStore {
       updatedAt: now,
     };
 
-    this.db.pages.push(page);
-
     const initialBlocks: Block[] =
       input.blocks && input.blocks.length > 0
         ? input.blocks.map((b, idx) => ({
@@ -284,23 +319,12 @@ export class WorkspaceStore {
             },
           ];
 
+    this.validateBlocks(initialBlocks, id);
+    this.db.pages.push(page);
     this.db.blocks.push(...initialBlocks);
+    this.persist('pages', 'blocks');
 
-    // If created inside a parent page, also append a subpage link block in the parent
-    if (parentId) {
-      const parentBlocks = this.db.blocks.filter((b) => b.pageId === parentId);
-      const maxParentOrder = parentBlocks.reduce((m, b) => Math.max(m, b.orderKey), 0);
-      this.db.blocks.push({
-        id: this.nextId('blk'),
-        pageId: parentId,
-        parentBlockId: null,
-        orderKey: maxParentOrder + 1000,
-        type: 'subpage',
-        content: page.title,
-        props: { targetPageId: id },
-        updatedAt: now,
-      });
-    }
+    if (parentId) this.addSubpageLink(parentId, page, input.actor);
 
     this.db.revisions.unshift({
       id: this.nextId('rev'),
@@ -315,12 +339,42 @@ export class WorkspaceStore {
     });
 
     if (input.opId) {
-      this.db.appliedOps[input.opId] = { pageId: id, revision: 1, createdAt: now };
+      this.db.appliedOps = { ...this.db.appliedOps, [input.opId]: { pageId: id, revision: 1, createdAt: now } };
     }
 
     this.touchRecent('page', id);
-    this.persist();
+    this.persist('pages', 'blocks', 'revisions', 'appliedOps');
     return this.getPage(id)!;
+  }
+
+  duplicatePage(pageId: string, title?: string, actor: 'user' | 'ai' = 'user', opId?: string): PageWithBlocks {
+    const source = this.getPage(pageId);
+    if (!source || source.deletedAt) throw new PageUnavailableError();
+    return this.createPage({
+      title: title || source.title + '（副本）', parentId: source.parentId, icon: source.icon, coverKey: source.coverKey,
+      blocks: cloneBlocksWithFreshIds(source.blocks, () => this.nextId('blk')), actor, opId,
+    });
+  }
+
+  private addSubpageLink(parentId: string, page: Page, actor?: 'user' | 'ai') {
+    if (this.db.blocks.some((block) => block.pageId === parentId && block.type === 'subpage' && block.props.targetPageId === page.id)) return;
+    this.applyPageOps(parentId, { operations: [{ type: 'insert', block: {
+      type: 'subpage', content: page.title, parentBlockId: null, props: { targetPageId: page.id },
+    } }], actor, summary: '新增子页面链接' });
+  }
+
+  private validateBlocks(blocks: Block[], pageId: string) {
+    const index = new Map(blocks.map((block) => [block.id, block]));
+    const elsewhere = new Set(this.db.blocks.filter((block) => block.pageId !== pageId).map((block) => block.id));
+    if (index.size !== blocks.length) throw new Error('内容块 ID 重复');
+    for (const block of blocks) {
+      if (elsewhere.has(block.id) || !isValidBlockType(block.type) || typeof block.content !== 'string') throw new Error('内容块无效');
+      for (let cursor = block.parentBlockId, visited = new Set([block.id]); cursor;) {
+        if (visited.has(cursor) || !index.has(cursor)) throw new Error('内容块层级无效');
+        visited.add(cursor);
+        cursor = index.get(cursor)!.parentBlockId;
+      }
+    }
   }
 
   updatePageMetadata(
@@ -335,33 +389,24 @@ export class WorkspaceStore {
       actor?: 'user' | 'ai';
     }
   ): PageWithBlocks {
-    const page = this.db.pages.find((p) => p.id === pageId);
-    if (!page) throw new Error('页面不存在');
-
-    if (patch.baseRevision !== undefined && patch.baseRevision !== page.revision) {
-      throw new RevisionConflictError(this.getPage(pageId)!);
-    }
+    if (!this.depth) return this.atomic(() => this.updatePageMetadata(pageId, patch), { source: patch.actor || 'user' });
+    const page = this.db.pages.find((p) => p.id === pageId && !p.deletedAt);
+    if (!page) throw new PageUnavailableError();
+    if (patch.baseRevision !== undefined && patch.baseRevision !== page.revision) throw new RevisionConflictError(this.getPage(pageId)!);
 
     if (patch.parentId !== undefined && patch.parentId !== page.parentId) {
-      if (patch.parentId !== null) {
-        const targetParent = this.db.pages.find((p) => p.id === patch.parentId && !p.deletedAt);
-        if (!targetParent) throw new Error('目标父页面不存在');
-      }
-      if (wouldCreateCycle(this.db.pages, pageId, patch.parentId)) {
-        throw new Error('不能将页面移动到自身或其子页面下');
-      }
+      if (patch.parentId !== null && !this.db.pages.some((p) => p.id === patch.parentId && !p.deletedAt)) throw new Error('目标父页面不存在');
+      if (wouldCreateCycle(this.db.pages, pageId, patch.parentId)) throw new Error('不能将页面移动到自身或其子页面下');
+      const oldParent = page.parentId;
       page.parentId = patch.parentId;
-    }
-
-    if (patch.title !== undefined) {
-      page.title = patch.title;
-      // Sync subpage reference block text
-      for (const b of this.db.blocks) {
-        if (b.type === 'subpage' && b.props.targetPageId === pageId) {
-          b.content = patch.title || '无标题';
-        }
+      this.persist('pages');
+      if (oldParent && this.db.pages.some((p) => p.id === oldParent && !p.deletedAt)) {
+        const links = this.db.blocks.filter((block) => block.pageId === oldParent && block.type === 'subpage' && block.props.targetPageId === pageId);
+        if (links.length) this.applyPageOps(oldParent, { operations: links.map((block) => ({ type: 'delete', blockId: block.id })), actor: patch.actor, summary: '移动子页面链接' });
       }
+      if (patch.parentId) this.addSubpageLink(patch.parentId, page, patch.actor);
     }
+    if (patch.title !== undefined) page.title = patch.title;
     if (patch.icon !== undefined) page.icon = patch.icon;
     if (patch.coverKey !== undefined) page.coverKey = patch.coverKey;
     if (patch.favorite !== undefined) page.favorite = patch.favorite;
@@ -369,7 +414,7 @@ export class WorkspaceStore {
     const now = new Date().toISOString();
     page.revision += 1;
     page.updatedAt = now;
-    this.persist();
+    this.persist('pages');
     return this.getPage(pageId)!;
   }
 
@@ -383,24 +428,24 @@ export class WorkspaceStore {
       actor?: 'user' | 'ai';
       summary?: string;
     }
-  ): { page: PageWithBlocks; deduplicated: boolean; previousRevision: number } {
-    if (input.opId && this.db.appliedOps[input.opId]) {
-      const existing = this.getPage(pageId);
-      if (existing) {
-        return { page: existing, deduplicated: true, previousRevision: Math.max(1, existing.revision - 1) };
-      }
-    }
-
+  ): { page: PageWithBlocks; deduplicated: boolean; previousRevision: number; appliedRevision: number } {
+    if (!this.depth) return this.atomic(() => this.applyPageOps(pageId, input), { source: input.actor || 'user', operationId: input.opId });
     const page = this.db.pages.find((p) => p.id === pageId && !p.deletedAt);
-    if (!page) throw new Error('页面不存在或已删除');
-
-    if (input.baseRevision !== undefined && input.baseRevision !== page.revision) {
-      throw new RevisionConflictError(this.getPage(pageId)!);
+    if (!page) throw new PageUnavailableError();
+    const fingerprint = crypto.createHash('sha256').update(JSON.stringify([input.baseRevision, input.title, input.operations])).digest('hex');
+    const previousOp = input.opId && Object.hasOwn(this.db.appliedOps, input.opId) ? this.db.appliedOps[input.opId] : undefined;
+    if (previousOp) {
+      if (previousOp.pageId !== pageId || (previousOp.fingerprint && previousOp.fingerprint !== fingerprint)) {
+        throw new Error('同一个操作 ID 不能用于不同的保存内容');
+      }
+      return { page: this.getPage(pageId)!, deduplicated: true, previousRevision: previousOp.revision - 1, appliedRevision: previousOp.revision };
     }
+    if (input.baseRevision !== undefined && input.baseRevision !== page.revision) throw new RevisionConflictError(this.getPage(pageId)!);
 
     const prevRev = page.revision;
     const now = new Date().toISOString();
     const existingBlocks = this.db.blocks.filter((b) => b.pageId === pageId);
+    const titleBefore = page.title;
     const updatedBlocks = applyBlockOperations(
       existingBlocks,
       pageId,
@@ -409,25 +454,26 @@ export class WorkspaceStore {
       () => this.nextId('blk')
     );
 
+    this.validateBlocks(updatedBlocks, pageId);
+
     // Replace blocks for this page atomically in memory
     this.db.blocks = [
       ...this.db.blocks.filter((b) => b.pageId !== pageId),
       ...updatedBlocks,
     ];
 
-    if (input.title !== undefined) {
-      page.title = input.title;
-      for (const b of this.db.blocks) {
-        if (b.type === 'subpage' && b.props.targetPageId === pageId) {
-          b.content = input.title || '无标题';
-        }
-      }
-    }
+    if (input.title !== undefined) page.title = input.title;
 
     page.revision += 1;
     page.updatedAt = now;
 
-    // Record revision snapshot (keep last 40 per page)
+    // Preserve a content checkpoint even when the preceding revision changed only metadata.
+    if (!this.db.revisions.some((revision) => revision.pageId === pageId && revision.newRevision === prevRev)) {
+      this.db.revisions.unshift({
+        id: this.nextId('rev'), pageId, baseRevision: Math.max(0, prevRev - 1), newRevision: prevRev,
+        title: titleBefore, blocksSnapshot: existingBlocks, actor: 'system', summary: '编辑前快照', createdAt: now,
+      });
+    }
     this.db.revisions.unshift({
       id: this.nextId('rev'),
       pageId,
@@ -446,11 +492,11 @@ export class WorkspaceStore {
     }
 
     if (input.opId) {
-      this.db.appliedOps[input.opId] = { pageId, revision: page.revision, createdAt: now };
+      this.db.appliedOps = { ...this.db.appliedOps, [input.opId]: { pageId, revision: page.revision, createdAt: now, fingerprint } };
     }
 
-    this.persist();
-    return { page: this.getPage(pageId)!, deduplicated: false, previousRevision: prevRev };
+    this.persist('pages', 'blocks', 'revisions', 'appliedOps');
+    return { page: this.getPage(pageId)!, deduplicated: false, previousRevision: prevRev, appliedRevision: page.revision };
   }
 
   listPageRevisions(pageId: string): PageRevision[] {
@@ -459,11 +505,11 @@ export class WorkspaceStore {
       .sort((a, b) => b.newRevision - a.newRevision);
   }
 
-  restorePageRevision(pageId: string, revisionNumber: number): PageWithBlocks {
+  restorePageRevision(pageId: string, revisionNumber: number, baseRevision?: number, actor: 'user' | 'ai' = 'user', opId?: string): PageWithBlocks {
     const rev = this.db.revisions.find((r) => r.pageId === pageId && r.newRevision === revisionNumber);
     if (!rev) throw new Error('未找到指定历史版本');
     const result = this.applyPageOps(pageId, {
-      title: rev.title,
+      title: rev.title, baseRevision, opId,
       operations: [
         {
           type: 'replace_all',
@@ -476,62 +522,97 @@ export class WorkspaceStore {
           })),
         },
       ],
-      actor: 'user',
+      actor,
       summary: `恢复至版本 r${revisionNumber}`,
     });
     return result.page;
   }
 
-  trashPage(pageId: string): Page {
+  trashPage(pageId: string, baseRevision?: number): Page {
     const page = this.db.pages.find((p) => p.id === pageId);
-    if (!page) throw new Error('页面不存在');
+    if (!page) throw new PageUnavailableError();
+    if (baseRevision !== undefined && page.revision !== baseRevision) throw new RevisionConflictError(this.getPage(pageId)!);
+    if (page.deletedAt) return page;
     const now = new Date().toISOString();
-    // Soft-delete page and its descendants
-    const toTrash = new Set<string>([pageId]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const p of this.db.pages) {
-        if (p.parentId && toTrash.has(p.parentId) && !toTrash.has(p.id)) {
-          toTrash.add(p.id);
-          changed = true;
-        }
-      }
+    const pending = [page];
+    for (const target of pending) {
+      target.deletedAt = now;
+      target.trashRootId = pageId;
+      target.revision += 1;
+      target.updatedAt = now;
+      pending.push(...this.db.pages.filter((p) => p.parentId === target.id && !p.deletedAt));
     }
-    for (const p of this.db.pages) {
-      if (toTrash.has(p.id)) {
-        p.deletedAt = now;
-        p.favorite = false;
-      }
-    }
-    this.persist();
+    this.persist('pages');
     return page;
   }
 
   restorePage(pageId: string): Page {
     const page = this.db.pages.find((p) => p.id === pageId);
-    if (!page) throw new Error('页面不存在');
-    // If parent is still trashed, move to root
-    if (page.parentId) {
-      const parent = this.db.pages.find((p) => p.id === page.parentId);
-      if (!parent || parent.deletedAt) {
-        page.parentId = null;
-      }
+    if (!page) throw new PageUnavailableError();
+    if (!page.deletedAt) return page;
+    if (page.parentId && !this.db.pages.some((parent) => parent.id === page.parentId && !parent.deletedAt)) page.parentId = null;
+    const now = new Date().toISOString();
+    const originalRoot = page.trashRootId;
+    const pending = [page];
+    for (const target of pending) {
+      if (originalRoot) pending.push(...this.db.pages.filter((p) => p.parentId === target.id && p.deletedAt && p.trashRootId === originalRoot));
+      target.deletedAt = null;
+      delete target.trashRootId;
+      target.revision += 1;
+      target.updatedAt = now;
     }
-    page.deletedAt = null;
-    page.updatedAt = new Date().toISOString();
-    this.persist();
+    this.persist('pages');
     return page;
   }
 
-  permanentlyDeletePage(pageId: string): void {
-    const page = this.db.pages.find((p) => p.id === pageId && p.deletedAt);
-    if (!page) throw new Error('仅支持永久删除回收站中的页面');
+  permanentlyDeletePage(pageId: string, allowActive = false, baseRevision?: number): void {
+    if (!this.depth) return this.atomic(() => this.permanentlyDeletePage(pageId, allowActive, baseRevision));
+    const page = this.db.pages.find((p) => p.id === pageId);
+    if (!page || (!page.deletedAt && !allowActive)) throw new Error('目标页面不在回收站中');
+    if (baseRevision !== undefined && page.revision !== baseRevision) throw new RevisionConflictError(this.getPage(pageId)!);
+    const now = new Date().toISOString();
+    const parentId = this.db.pages.some((p) => p.id === page.parentId && !p.deletedAt) ? page.parentId : null;
+    for (const child of this.db.pages.filter((p) => p.parentId === pageId)) {
+      child.parentId = parentId;
+      child.revision += 1;
+      child.updatedAt = now;
+    }
+    const referencing = new Map<string, BlockOperation[]>();
+    for (const block of this.db.blocks) {
+      if (block.pageId === pageId || !extractBacklinkIds([block]).includes(pageId)) continue;
+      const commands = referencing.get(block.pageId) || [];
+      if (block.props.targetPageId === pageId) {
+        commands.push({ type: 'update', blockId: block.id, blockType: 'paragraph', props: {}, replaceProps: true });
+      } else {
+        const content = block.content.replace(/\[\[([a-zA-Z0-9_-]+)\|([^\]]+)\]\]/g, (match, id: string, label: string) => id === pageId ? label : match);
+        commands.push({ type: 'update', blockId: block.id, content });
+      }
+      referencing.set(block.pageId, commands);
+    }
     this.db.pages = this.db.pages.filter((p) => p.id !== pageId);
     this.db.blocks = this.db.blocks.filter((b) => b.pageId !== pageId);
     this.db.revisions = this.db.revisions.filter((r) => r.pageId !== pageId);
     this.db.recent = this.db.recent.filter((r) => !(r.kind === 'page' && r.targetId === pageId));
-    this.persist();
+    this.db.appliedOps = Object.fromEntries(Object.entries(this.db.appliedOps).filter(([, op]) => op.pageId !== pageId));
+    for (const thread of this.db.threads) {
+      if (thread.linkedPageId === pageId) thread.linkedPageId = null;
+      if (thread.scope?.pageIds.includes(pageId)) thread.scope = { ...thread.scope, pageIds: thread.scope.pageIds.filter((id) => id !== pageId) };
+      if (thread.scope?.selection?.pageId === pageId) thread.scope = { ...thread.scope, selection: undefined };
+    }
+    this.persist('pages', 'blocks', 'revisions', 'recent', 'threads', 'appliedOps');
+    for (const [id, operations] of referencing) {
+      if (this.db.pages.some((p) => p.id === id && !p.deletedAt)) this.applyPageOps(id, {
+        operations, summary: '移除已删除页面引用', actor: this.eventContext.source === 'ai' ? 'ai' : 'user',
+      });
+    }
+  }
+
+  emptyTrash(): string[] {
+    return this.atomic(() => {
+      const ids = this.listTrashedPages().map((page) => page.id);
+      ids.forEach((id) => this.permanentlyDeletePage(id));
+      return ids;
+    });
   }
 
   // ---- Chat Threads & Messages ----
@@ -574,8 +655,9 @@ export class WorkspaceStore {
       updatedAt: now,
     };
     this.db.threads.unshift(thread);
+    this.persist('threads');
     this.touchRecent('thread', thread.id);
-    this.persist();
+    this.persist('threads');
     return thread;
   }
 
@@ -594,7 +676,7 @@ export class WorkspaceStore {
     if (patch.state !== undefined) thread.state = patch.state;
     if (patch.linkedPageId !== undefined) thread.linkedPageId = patch.linkedPageId;
     thread.updatedAt = new Date().toISOString();
-    this.persist();
+    this.persist('threads');
     return thread;
   }
 
@@ -602,7 +684,8 @@ export class WorkspaceStore {
     this.db.threads = this.db.threads.filter((t) => t.id !== threadId);
     this.db.messages = this.db.messages.filter((m) => m.threadId !== threadId);
     this.db.recent = this.db.recent.filter((r) => !(r.kind === 'thread' && r.targetId === threadId));
-    this.persist();
+    this.db.aiRuns = (this.db.aiRuns || []).filter((run) => run.threadId !== threadId);
+    this.persist('threads', 'messages', 'recent', 'aiRuns');
   }
 
   addMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: string }): ChatMessage {
@@ -616,7 +699,7 @@ export class WorkspaceStore {
     if (thread) {
       thread.updatedAt = record.createdAt;
     }
-    this.persist();
+    this.persist('messages', 'threads');
     return record;
   }
 
@@ -624,13 +707,14 @@ export class WorkspaceStore {
     const msg = this.db.messages.find((m) => m.id === messageId);
     if (!msg) return null;
     Object.assign(msg, patch);
-    this.persist();
+    this.persist('messages');
     return msg;
   }
 
   compactThread(threadId: string, summaryText: string): ChatThreadWithMessages {
     const thread = this.getThread(threadId);
     if (!thread) throw new Error('对话不存在');
+    if (thread.state === 'streaming') throw new Error('请等待当前生成结束再整理上下文');
     if (thread.messages.length <= 2) return thread;
     const original = thread.messages.slice();
     this.db.messages = this.db.messages.filter((m) => m.threadId !== threadId);
@@ -641,7 +725,7 @@ export class WorkspaceStore {
       status: 'complete',
       compactedMessages: original,
     });
-    this.persist();
+    this.persist('messages', 'threads');
     return this.getThread(threadId)!;
   }
 
@@ -667,7 +751,7 @@ export class WorkspaceStore {
         existing.description = input.description;
         existing.instructions = input.instructions;
         existing.defaultScope = input.defaultScope;
-        this.persist();
+        this.persist('agents');
         return existing;
       }
     }
@@ -681,7 +765,7 @@ export class WorkspaceStore {
       createdAt: new Date().toISOString(),
     };
     this.db.agents.push(agent);
-    this.persist();
+    this.persist('agents');
     return agent;
   }
 
@@ -691,7 +775,7 @@ export class WorkspaceStore {
       throw new Error('默认个人 AI 不能删除');
     }
     this.db.agents = this.db.agents.filter((a) => a.id !== agentId);
-    this.persist();
+    this.persist('agents');
   }
 
   // ---- Search (Pages + Blocks + Threads with CN Simplified/Traditional normalization) ----
@@ -787,8 +871,8 @@ export class WorkspaceStore {
   // ---- Attachments ----
 
   saveAttachmentRecord(record: AttachmentRecord): AttachmentRecord {
-    this.db.attachments.push(record);
-    this.persist();
+    this.db.attachments = [...this.db.attachments.filter((item) => item.id !== record.id), record];
+    this.persist('attachments');
     return record;
   }
 
@@ -796,9 +880,85 @@ export class WorkspaceStore {
     return this.db.attachments.find((a) => a.id === id) ?? null;
   }
 
+  attachmentReferences(id: string): { pages: string[]; threads: string[]; revisions: string[] } {
+    const attachment = this.getAttachment(id);
+    if (!attachment) throw new Error('附件不存在');
+    const referencedIn = (block: Block) => block.props.attachmentId === id || block.props.url === attachment.url;
+    const readsAttachment = (message: ChatMessage): boolean => Boolean(message.attachments?.some((item) => item.id === id)
+      || message.compactedMessages?.some(readsAttachment));
+    return {
+      pages: [...new Set(this.db.blocks.filter(referencedIn).map((block) => block.pageId))],
+      threads: [...new Set(this.db.messages.filter(readsAttachment).map((message) => message.threadId))],
+      revisions: this.db.revisions.filter((revision) => revision.blocksSnapshot.some(referencedIn)).map((revision) => revision.id),
+    };
+  }
+
+  queueAttachmentDeletion(id: string) {
+    const attachment = this.getAttachment(id);
+    if (!attachment) return;
+    if (Object.values(this.attachmentReferences(id)).some((references) => references.length)) throw new Error('附件仍被页面、对话或历史版本引用');
+    this.db.attachments = this.db.attachments.filter((item) => item.id !== id);
+    this.db.pendingBlobDeletes = [...(this.db.pendingBlobDeletes || []), attachment.storagePath];
+    this.persist('attachments', 'pendingBlobDeletes');
+  }
+
+  pendingBlobDeletes(): string[] { return this.db.pendingBlobDeletes || []; }
+  completeBlobDeletion(path: string) {
+    this.db.pendingBlobDeletes = (this.db.pendingBlobDeletes || []).filter((item) => item !== path);
+    this.persist('pendingBlobDeletes');
+  }
+
+  getProviderVault(): Record<string, string> { return this.db.providerVault || EMPTY_VAULT; }
+  setProviderVault(vault: Record<string, string>) {
+    this.db.providerVault = vault;
+    this.persist('providerVault');
+  }
+
+  findResumedOperation(runId: string, fingerprint: string): ToolOperationRecord | undefined {
+    const seen = new Set<string>();
+    let current: string | undefined = runId;
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      const stored = this.listToolOperations(current).find((item) => item.fingerprint === fingerprint && item.receipt.status === 'success');
+      if (stored) return stored;
+      current = this.listRuns().find((run) => run.runId === current)?.continuationOf;
+    }
+    return undefined;
+  }
+
+  listAttachments(): AttachmentRecord[] {
+    return this.db.attachments.slice();
+  }
+
+  listRuns(): AiRunSnapshot[] {
+    return this.db.aiRuns || [];
+  }
+
+  saveRun(run: AiRunSnapshot): void {
+    const retained = (this.db.aiRuns || []).filter((prior) => prior.runId !== run.runId);
+    const active = retained.filter((prior) => prior.state === 'running' || prior.state === 'queued');
+    const terminal = retained.filter((prior) => prior.state !== 'running' && prior.state !== 'queued');
+    this.db.aiRuns = [...terminal.slice(-399), ...active, structuredClone(run)];
+    this.persist('aiRuns');
+  }
+
+  getToolOperation(id: string): ToolOperationRecord | undefined {
+    return Object.hasOwn(this.db.toolOperations || {}, id) ? this.db.toolOperations?.[id] : undefined;
+  }
+
+  recordToolOperation(id: string, record: ToolOperationRecord): void {
+    this.db.toolOperations = { ...this.db.toolOperations, [id]: structuredClone(record) };
+    this.persist('toolOperations');
+  }
+
+  listToolOperations(taskId?: string): ToolOperationRecord[] {
+    return Object.values(this.db.toolOperations || {}).filter((op) => !taskId || op.taskId === taskId);
+  }
+
   // ---- Import / Export ----
 
-  importPages(items: ImportPreviewItem[], parentId: string | null = null): Page[] {
+  importPages(items: ImportPreviewItem[], parentId: string | null = null, actor: 'user' | 'ai' = 'user'): Page[] {
+    if (!this.depth) return this.atomic(() => this.importPages(items, parentId, actor), { source: actor });
     const created: Page[] = [];
     const tempToReal = new Map<string, string>();
     for (const item of items) {
@@ -808,7 +968,7 @@ export class WorkspaceStore {
         title: item.title,
         icon: item.icon,
         blocks: item.blocks,
-        actor: 'user',
+        actor,
       });
       tempToReal.set(item.tempId, p.id);
       created.push(p);
@@ -835,7 +995,10 @@ export class WorkspaceStore {
     return {
       exportedAt: new Date().toISOString(),
       version: '1.0',
-      data: this.db,
+      data: {
+        ...this.db, providerVault: undefined, pendingBlobDeletes: undefined, workspaceEvents: undefined,
+        aiRuns: undefined, toolOperations: undefined, appliedOps: {},
+      },
       markdownFiles,
     };
   }

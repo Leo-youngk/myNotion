@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -19,6 +19,8 @@ import type {
   ProviderMetadata,
   ThemePreference,
 } from '../types/workspace';
+import { recoverableDrafts } from '../lib/offlineSync';
+import { blocksToMarkdown } from '../lib/workspaceLogic';
 import { api } from '../lib/api';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { ActionSheet } from './ActionSheet';
@@ -30,6 +32,9 @@ interface SettingsViewProps {
   providers: ProviderMetadata[];
   trashedPages: Page[];
   onClose: () => void;
+  openTrash?: boolean;
+  onLogout: () => Promise<void>;
+  onProvidersChanged: (providers: ProviderMetadata[]) => void;
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeDefaultModel: (modelRef: string) => void;
   onChangeFastModel: (modelRef: string) => void;
@@ -46,6 +51,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   providers,
   trashedPages,
   onClose,
+  openTrash,
+  onLogout,
+  onProvidersChanged,
   onChangeTheme,
   onChangeDefaultModel,
   onChangeFastModel,
@@ -56,6 +64,70 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [providerEdit, setProviderEdit] = useState<ProviderMetadata | null>(null);
+  const [providerEndpoint, setProviderEndpoint] = useState('');
+  const [providerKey, setProviderKey] = useState('');
+  const [providerModels, setProviderModels] = useState('');
+  const [savingProvider, setSavingProvider] = useState(false);
+  const [providerError, setProviderError] = useState('');
+  const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof recoverableDrafts>>>([]);
+  const [backup, setBackup] = useState<File | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const trashSection = useRef<HTMLElement | null>(null);
+  const backupInput = useRef<HTMLInputElement | null>(null);
+  useEffect(() => { if (openTrash) trashSection.current?.scrollIntoView({ block: 'start' }); }, [openTrash]);
+  useEffect(() => { void recoverableDrafts().then(setRecovery).catch(() => {}); }, [trashedPages]);
+
+  const openProvider = (provider: ProviderMetadata) => {
+    setProviderEdit(provider);
+    setProviderEndpoint(provider.baseUrlDisplay.startsWith('https://') ? provider.baseUrlDisplay : '');
+    setProviderKey('');
+    setProviderModels(provider.models.map((model) => model.modelName).join('\n'));
+    setProviderError('');
+  };
+
+  const saveProvider = async (discover: boolean) => {
+    if (!providerEdit) return;
+    setSavingProvider(true);
+    setProviderError('');
+    try {
+      const payload = {
+        endpoint: providerEndpoint.trim(), apiKey: providerKey,
+        models: providerModels.split(/[\n,]+/).map((model) => model.trim()).filter(Boolean),
+      };
+      const saved = await api.saveProvider(providerEdit.id, payload);
+      onProvidersChanged(saved.providers);
+      setProviderKey('');
+      if (discover) {
+        const { models } = await api.discoverModels(providerEdit.id);
+        if (!models.length) throw new Error('服务商没有返回模型列表，可以手动填写模型 ID');
+        setProviderModels(models.join('\n'));
+        const discovered = await api.saveProvider(providerEdit.id, { models });
+        onProvidersChanged(discovered.providers);
+        onNotify('已获取 ' + models.length + ' 个模型');
+      } else {
+        setProviderEdit(null);
+        onNotify('已保存服务商配置');
+      }
+    } catch (error) { setProviderError(error instanceof Error ? error.message : '保存失败'); }
+    finally { setSavingProvider(false); }
+  };
+
+  const restoreBackup = async () => {
+    if (!backup || backupBusy) return;
+    setBackupBusy(true);
+    try {
+      if (backup.size > 35_000_000) throw new Error('单次备份恢复上限为 35 MB');
+      const body = await backup.text();
+      await api.restoreBackup(body);
+      onImportCommitted();
+      setBackup(null);
+      onNotify('已恢复工作区备份');
+    } catch (error) { onNotify(error instanceof Error ? error.message : '恢复失败'); }
+    finally { setBackupBusy(false); }
+  };
 
   // Provider test states
   const [testingProto, setTestingProto] = useState<string | null>(null);
@@ -74,7 +146,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleTestProvider = async (protocol: string) => {
     setTestingProto(protocol);
     try {
-      const res = await api.testProvider(protocol);
+      const res = await api.testProvider(protocol, defaultModelRef.startsWith(protocol + ':') ? defaultModelRef : undefined);
       setTestResults((prev) => ({ ...prev, [protocol]: res }));
     } catch (err) {
       setTestResults((prev) => ({
@@ -121,7 +193,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]">
+    <div className="relative min-h-0 flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]">
       <input
         ref={fileInputRef}
         type="file"
@@ -133,6 +205,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           e.target.value = '';
         }}
       />
+
+      <input ref={backupInput} type="file" accept=".json,application/json" hidden onChange={(event) => {
+        setBackup(event.target.files?.[0] ?? null);
+        event.target.value = '';
+      }} />
 
       {/* Header */}
       <header
@@ -224,8 +301,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               模型与多协议适配
             </h2>
             <p className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] mb-3 px-1">
-              密钥全部由服务端环境变量管理，绝不进入前端或日志。选择默认模型并可实时探测各协议连接与能力。
+              选择要使用的默认模型。服务商配置支持自动获取模型列表和手动填写 ID，保存后密钥仅由服务端读取。
             </p>
+            <button type="button" onClick={() => onChangeDefaultModel('')} className="mb-2 min-h-9 px-2 text-[13px] text-[#787774] underline">
+              {defaultModelRef ? '清除默认模型' : '每次新对话手动选模型'}
+            </button>
             <div className="space-y-2.5">
               {providers.map((prov) => {
                 const test = testResults[prov.id];
@@ -241,6 +321,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           {prov.configured ? '服务端已就绪' : `待配置：${prov.envVarHint}`} · {prov.baseUrlDisplay}
                         </div>
                       </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                      <button type="button" onClick={() => openProvider(prov)} className="h-9 px-2 rounded-xl text-[13px]">配置</button>
                       <button
                         type="button"
                         onClick={() => void handleTestProvider(prov.id)}
@@ -250,8 +332,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <RefreshCw
                           className={`w-3.5 h-3.5 ${testingProto === prov.id ? 'animate-spin' : ''}`}
                         />
-                        <span>测试连接</span>
+                        <span>测试回复</span>
                       </button>
+                      </div>
                     </div>
 
                     {test && (
@@ -297,7 +380,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <section aria-label="编辑器 AI 模型">
             <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-1 px-1">编辑器 AI 模型</h2>
             <p className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] mb-3 px-1">
-              用于选区改写、续写、空格唤起的 AI。建议选响应快的模型；编辑器调用会自动关闭深度思考以降低首字延迟。
+              用于选区改写、续写与空格唤起的 AI。可单独选择模型，或跟随默认模型。
             </p>
             <div className="flex flex-wrap gap-1.5 p-3 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07]">
               {[{ id: '', label: '跟随默认模型' }, ...providers.filter((p) => p.configured).flatMap((p) => p.models.map((m) => ({ id: m.id, label: `${p.name} · ${m.label}` })))].map((m) => {
@@ -354,15 +437,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="min-w-0">
                   <div className="text-[15px] font-medium">导出完整备份</div>
                   <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87]">
-                    包含原始 JSON、Markdown 与版本快照
+                    包含笔记、对话、历史版本及附件原件
                   </div>
                 </div>
               </a>
             </div>
           </section>
 
+          <button type="button" className="min-h-11 px-3 text-[14px] underline" onClick={() => backupInput.current?.click()}>从备份恢复</button>
+          {recovery.length > 0 && (
+            <section aria-label="本地恢复草稿" className="space-y-2">
+              <h2 className="text-[14px] font-medium">本地恢复草稿</h2>
+              {recovery.map(({ draft }) => (
+                <button type="button" key={draft.draftId} className="flex items-center gap-2 min-h-11 px-2 underline" onClick={() => {
+                  const blocks = draft.blocks.map((block, index) => ({ ...block, pageId: draft.base.id, orderKey: index + 1, updatedAt: draft.base.updatedAt }));
+                  const url = URL.createObjectURL(new Blob([blocksToMarkdown(draft.title, blocks)], { type: 'text/markdown;charset=utf-8' }));
+                  const link = document.createElement('a');
+                  link.href = url;
+                  link.download = (draft.title || '本地草稿') + '.md';
+                  link.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }}><Download className="w-4 h-4" />{draft.title || '无标题'}</button>
+              ))}
+            </section>
+          )}
+
           {/* 5. Trash (Soft-deleted pages with restore & explicit confirmed delete) */}
-          <section aria-label="回收站">
+          <section ref={trashSection} aria-label="回收站">
             <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-2.5 px-1">
               回收站 ({trashedPages.length})
             </h2>
@@ -418,9 +519,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 ))}
               </div>
             )}
+            {trashedPages.length > 0 && (
+              <button type="button" onClick={async () => {
+                if (!confirmEmpty) { setConfirmEmpty(true); return; }
+                setEmptyingTrash(true);
+                try { await api.emptyTrash(); onImportCommitted(); setConfirmEmpty(false); onNotify('已清空回收站'); }
+                catch (error) { onNotify(error instanceof Error ? error.message : '清空失败'); }
+                finally { setEmptyingTrash(false); }
+              }} disabled={emptyingTrash} className="min-h-11 px-2 text-red-600 text-[14px]">
+                {confirmEmpty ? '确认清空回收站' : '清空回收站'}
+              </button>
+            )}
           </section>
+          <button type="button" onClick={() => void onLogout().catch(() => onNotify('退出失败'))} className="min-h-11 px-2 text-[14px] text-[#787774]">退出登录</button>
         </div>
       </main>
+
+      <ActionSheet open={Boolean(providerEdit)} title={providerEdit?.name} onClose={() => { setProviderEdit(null); setProviderKey(''); }}>
+        <form className="space-y-3 px-3 pb-3" onSubmit={(event) => { event.preventDefault(); void saveProvider(false); }}>
+          <label className="block text-[13px]">API 地址
+            <input type="url" value={providerEndpoint} onChange={(event) => setProviderEndpoint(event.target.value)} className="mt-1 block min-h-11 w-full rounded-xl bg-black/5 dark:bg-white/8 px-3" placeholder="使用服务商默认地址" />
+          </label>
+          <label className="block text-[13px]">API Key
+            <input type="password" autoComplete="off" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} className="mt-1 block min-h-11 w-full rounded-xl bg-black/5 dark:bg-white/8 px-3" placeholder="留空沿用现有密钥" />
+          </label>
+          <label className="block text-[13px]">模型 ID，每行一个
+            <textarea rows={4} value={providerModels} onChange={(event) => setProviderModels(event.target.value)} className="mt-1 block w-full rounded-xl bg-black/5 dark:bg-white/8 px-3 py-2" />
+          </label>
+          {providerError && <p role="status" className="text-[13px] text-amber-700 dark:text-amber-400">{providerError}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" disabled={savingProvider} onClick={() => void saveProvider(true)} className="min-h-11 px-3 text-[14px]">保存并获取模型</button>
+            <button type="submit" disabled={savingProvider} className="min-h-11 rounded-xl bg-[#272725] dark:bg-[#EBEBEB] px-4 text-[14px] text-white dark:text-[#191919]">保存</button>
+          </div>
+        </form>
+      </ActionSheet>
+      <ActionSheet open={Boolean(backup)} title="恢复工作区备份" onClose={() => { if (!backupBusy) setBackup(null); }}>
+        <div className="space-y-3 px-3 pb-3 text-[14px]">
+          <p>恢复 {backup?.name} 会替换当前工作区的已同步内容。</p>
+          <button type="button" onClick={() => void restoreBackup()} disabled={backupBusy} className="min-h-11 rounded-xl bg-[#272725] dark:bg-[#EBEBEB] px-4 text-white dark:text-[#191919]">
+            {backupBusy ? '恢复中…' : '恢复备份'}
+          </button>
+        </div>
+      </ActionSheet>
 
       {/* Import Preview Sheet */}
       <ActionSheet

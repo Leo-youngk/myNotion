@@ -10,6 +10,8 @@ import { FileAttachmentBlobs, FilePersistence } from './server/db/filePersistenc
 import { AgentOrchestrator } from './server/ai/orchestrator';
 import { setProxiedFetch } from './server/ai/providers';
 import { createApiApp } from './server/app';
+import { ProviderSettings } from './server/ai/providerSettings';
+import { AttachmentService } from './server/files/attachments';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), process.env.MYNOTION_DATA_DIR || '.data');
@@ -25,13 +27,18 @@ if (proxyUrl) {
 }
 
 const store = new WorkspaceStore(new FilePersistence(path.join(DATA_DIR, 'workspace.json')));
-const orchestrator = new AgentOrchestrator(store);
-const api = createApiApp({
-  store,
-  orchestrator,
-  blobs: new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments')),
-  accessCode: () => process.env.ACCESS_CODE?.trim() || undefined,
-});
+const blobs = new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments'));
+const accessCode = () => process.env.ACCESS_CODE?.trim() || undefined;
+const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode());
+const attachments = new AttachmentService(store, blobs);
+const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments);
+const scheduleWork = async () => {
+  setImmediate(() => {
+    void Promise.all([attachments.process(), orchestrator.processQueue()]).catch((error) => console.error('Background task failed', error.name));
+  });
+};
+const api = createApiApp({ store, orchestrator, blobs, providers, attachments, accessCode, scheduleWork });
+void scheduleWork();
 
 async function bootstrapServer() {
   const app = express();
@@ -64,7 +71,7 @@ async function bootstrapServer() {
     app.get('*', (_req, res) => res.sendFile(path.join(distDir, 'index.html')));
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, accessCode() ? '0.0.0.0' : '127.0.0.1', () => {
     console.log(`myNotion listening on http://localhost:${PORT}`);
   });
 }

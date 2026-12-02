@@ -1,5 +1,6 @@
 import type {
   AgentRunEvent,
+  AiRunSnapshot,
   AttachmentRecord,
   BlockOperation,
   BootstrapPayload,
@@ -65,7 +66,7 @@ async function requestJson<T>(
       },
     });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 && data.authRequired) {
+    if ((res.status === 401 || res.status === 503) && data.authRequired) {
       window.dispatchEvent(new CustomEvent('mynotion:auth-required'));
       throw new ApiError('需要访问码', 401);
     }
@@ -97,6 +98,8 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
 
+  logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  getWorkspaceEvents: (after: number) => requestJson<{ cursor: number; reset: boolean; events: import('../types/workspace').WorkspaceEvent[] }>('/api/workspace/events?after=' + after),
   getBootstrap: () => requestJson<BootstrapPayload>('/api/bootstrap'),
 
   updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string; fastModelRef?: string }) =>
@@ -120,6 +123,7 @@ export const api = {
     icon?: string | null;
     coverKey?: string | null;
     opId?: string;
+    blocks?: import('../types/workspace').BlockInput[];
   }) =>
     requestJson<PageWithBlocks>('/api/pages', {
       method: 'POST',
@@ -152,7 +156,7 @@ export const api = {
       summary?: string;
     }
   ) =>
-    requestJson<{ page: PageWithBlocks; deduplicated: boolean; previousRevision: number }>(
+    requestJson<{ page: PageWithBlocks; deduplicated: boolean; previousRevision: number; appliedRevision: number }>(
       `/api/pages/${encodeURIComponent(pageId)}/ops`,
       {
         method: 'POST',
@@ -163,10 +167,10 @@ export const api = {
   getPageRevisions: (pageId: string) =>
     requestJson<{ revisions: PageRevision[] }>(`/api/pages/${encodeURIComponent(pageId)}/revisions`),
 
-  restorePageRevision: (pageId: string, revision: number) =>
+  restorePageRevision: (pageId: string, revision: number, baseRevision?: number) =>
     requestJson<PageWithBlocks>(`/api/pages/${encodeURIComponent(pageId)}/restore-revision`, {
       method: 'POST',
-      body: JSON.stringify({ revision }),
+      body: JSON.stringify({ revision, baseRevision }),
     }),
 
   trashPage: (pageId: string) =>
@@ -237,6 +241,8 @@ export const api = {
 
   // AI Runs & SSE
   startAiRun: (payload: {
+    requestId: string;
+    continuationOf?: string;
     threadId?: string | null;
     prompt: string;
     modelRef: string;
@@ -252,9 +258,14 @@ export const api = {
       }
     ),
 
+  getThreadRun: (threadId: string) => requestJson<{ run: AiRunSnapshot | null }>('/api/threads/' + encodeURIComponent(threadId) + '/run'),
+
   cancelAiRun: (runId: string) =>
     requestJson<{ ok: boolean }>(`/api/ai/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
 
+  undoToolOperation: (operationId: string) => requestJson<{ receipt: ToolReceipt }>('/api/ai/operations/undo', {
+    method: 'POST', body: JSON.stringify({ operationId, requestId: crypto.randomUUID() }),
+  }),
   confirmToolAction: (payload: {
     messageId: string;
     opId: string;
@@ -278,7 +289,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  testProvider: (providerId: string) =>
+  saveProvider: (id: string, payload: Record<string, unknown>) =>
+    requestJson<{ providers: import('../types/workspace').ProviderMetadata[] }>('/api/providers/' + encodeURIComponent(id), {
+      method: 'PUT', body: JSON.stringify(payload),
+    }),
+  discoverModels: (id: string) => requestJson<{ models: string[] }>('/api/providers/' + encodeURIComponent(id) + '/models', { timeoutMs: 25_000 }),
+  testProvider: (providerId: string, modelRef?: string) =>
     requestJson<{
       ok: boolean;
       protocol: ProviderProtocol;
@@ -287,15 +303,22 @@ export const api = {
       detectedModels?: string[];
     }>('/api/providers/test', {
       method: 'POST',
-      body: JSON.stringify({ providerId }),
+      body: JSON.stringify({ providerId, modelRef }),
+      timeoutMs: 60_000,
     }),
 
+  getAttachmentStatus: (id: string) => requestJson<AttachmentRecord>('/api/attachments/' + encodeURIComponent(id) + '/status'),
+  retryAttachment: (id: string) => requestJson<{ id: string }>('/api/attachments/' + encodeURIComponent(id) + '/retry', { method: 'POST' }),
+  duplicatePage: (id: string) => requestJson<PageWithBlocks>('/api/pages/' + encodeURIComponent(id) + '/duplicate', { method: 'POST', body: '{}' }),
+  emptyTrash: () => requestJson<{ deleted: string[] }>('/api/trash', { method: 'DELETE' }),
   uploadAttachment: (payload: { fileName: string; mimeType: string; base64Data: string }) =>
     requestJson<AttachmentRecord>('/api/attachments', {
       method: 'POST',
       body: JSON.stringify(payload),
+      timeoutMs: 60_000,
     }),
 
+  restoreBackup: (body: string) => requestJson<{ ok: boolean }>('/api/restore-backup', { method: 'POST', body, timeoutMs: 120_000 }),
   previewImport: (files: { name: string; content: string }[]) =>
     requestJson<{ items: ImportPreviewItem[] }>('/api/import/preview', {
       method: 'POST',
@@ -318,7 +341,6 @@ export function subscribeRunEvents(
   let finished = false;
   let lastSeq = initialAfterSeq;
   let retries = 0;
-  const maxRetries = 3;
   let es: EventSource | null = null;
   let retryTimer: number | null = null;
 
@@ -330,11 +352,11 @@ export function subscribeRunEvents(
     es.onmessage = (evt) => {
       try {
         const parsed = JSON.parse(evt.data) as AgentRunEvent;
-        if (parsed.seq <= lastSeq) return; // strictly deduplicate on reconnect
+        if (parsed.type !== 'snapshot' && parsed.seq <= lastSeq) return; // strictly deduplicate on reconnect
         lastSeq = parsed.seq;
         retries = 0;
         onEvent(parsed);
-        if (parsed.type === 'finish' || parsed.type === 'error') {
+        if (parsed.type === 'finish' || parsed.type === 'error' || (parsed.run && parsed.run.state !== 'queued' && parsed.run.state !== 'running')) {
           finished = true;
           es?.close();
         }
@@ -347,14 +369,10 @@ export function subscribeRunEvents(
       if (finished) return;
       es?.close();
       es = null;
-      if (retries < maxRetries) {
-        const delayMs = 400 * Math.pow(2, retries);
-        retries += 1;
-        retryTimer = window.setTimeout(connect, delayMs);
-      } else {
-        finished = true;
-        onError?.(new Error('流式连接中断，已保留接收内容，可点击继续或重试'));
-      }
+      if (retries === 0) onError?.(new Error('连接中断，正在重新订阅任务'));
+      const delayMs = Math.min(15_000, 400 * 2 ** retries);
+      retries = Math.min(retries + 1, 6);
+      retryTimer = window.setTimeout(connect, delayMs);
     };
   };
 

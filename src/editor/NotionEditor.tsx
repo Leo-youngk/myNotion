@@ -19,7 +19,7 @@ import { api } from '../lib/api';
 import { AiInlinePanel, type AiSession, type AiTarget } from './AiInlinePanel';
 import { MobileEditorToolbar } from './MobileEditorToolbar';
 import { blockNoteToBlocks, blocksToBlockNote, fingerprintBlocks } from './convert';
-import { getRegisteredPages, INSERT_MARKDOWN_EVENT } from './pagesRegistry';
+import { consumeBlockNavigation, getRegisteredPages, INSERT_MARKDOWN_EVENT, OPEN_BLOCK_EVENT } from './pagesRegistry';
 import { notionSchema, type NotionBlock, type NotionEditor as Editor } from './schema';
 
 export type EditorBlocks = ReturnType<typeof blockNoteToBlocks>;
@@ -35,6 +35,7 @@ export interface NotionEditorHandle {
   replaceContent: (blocks: Block[]) => void;
   /** Emit pending debounced changes immediately. */
   flush: () => void;
+  isComposing: () => boolean;
   openAi: (autoPrompt?: string) => void;
   focus: () => void;
   undo: () => void;
@@ -53,6 +54,7 @@ interface NotionEditorProps {
   onCreateSubpage: () => void;
   onNotify: (msg: string) => void;
   onFocusChange?: (focused: boolean) => void;
+  onCompositionSettled?: () => void;
 }
 
 function useIsDark(): boolean {
@@ -117,7 +119,7 @@ const AiToolbarButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
 };
 
 const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
-  ({ pageId, getPageTitle, initialBlocks, onBlocksChange, onCreateSubpage, onNotify, onFocusChange }, ref) => {
+  ({ pageId, getPageTitle, initialBlocks, onBlocksChange, onCreateSubpage, onNotify, onFocusChange, onCompositionSettled }, ref) => {
     const isDark = useIsDark();
     const isMobile = useIsMobile();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -161,6 +163,8 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       lastFingerprintRef.current = fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[]));
     }, [editor]);
 
+    const pendingRemote = useRef<Block[] | null>(null);
+    const applyingRemote = useRef(false);
     const emitChange = useCallback(() => {
       if (changeTimerRef.current) {
         window.clearTimeout(changeTimerRef.current);
@@ -174,9 +178,9 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     }, [editor]);
 
     const handleChange = useCallback(() => {
-      if (changeTimerRef.current) window.clearTimeout(changeTimerRef.current);
-      changeTimerRef.current = window.setTimeout(emitChange, 300);
-    }, [emitChange]);
+      if (applyingRemote.current || editor.prosemirrorView.composing || changeTimerRef.current) return;
+      changeTimerRef.current = window.setTimeout(emitChange, 85);
+    }, [editor, emitChange]);
 
     useEffect(
       () => () => {
@@ -324,16 +328,63 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       else (document.activeElement as HTMLElement | null)?.blur();
     }, [editor]);
 
+    const scrollToBlock = useCallback((blockId: string) => {
+      const target = Array.from(editor.domElement?.querySelectorAll<HTMLElement>('[data-node-type="blockContainer"]') || []).find((node) => node.dataset.id === blockId);
+      target?.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+    }, [editor]);
+
+    useEffect(() => {
+      const navigate = () => {
+        const target = consumeBlockNavigation(pageId);
+        if (target) requestAnimationFrame(() => scrollToBlock(target));
+      };
+      navigate();
+      window.addEventListener(OPEN_BLOCK_EVENT, navigate);
+      return () => window.removeEventListener(OPEN_BLOCK_EVENT, navigate);
+    }, [pageId, scrollToBlock]);
+
+    const replaceContent = useCallback((blocks: Block[]) => {
+      if (editor.prosemirrorView.composing) {
+        pendingRemote.current = blocks;
+        return;
+      }
+      const next = blocksToBlockNote(blocks) as NotionBlock[];
+      const flatten = (nodes: readonly NotionBlock[], parent: string | null = null): { block: NotionBlock; parent: string | null }[] =>
+        nodes.flatMap((node) => [{ block: node, parent }, ...flatten(node.children as NotionBlock[], node.id)]);
+      const current = flatten(editor.document as NotionBlock[]);
+      const incoming = flatten(next);
+      const sameTree = incoming.length === current.length
+        && incoming.every((item, index) => item.block.id === current[index].block.id && item.parent === current[index].parent);
+      const cursor = editor.isFocused() ? editor.getTextCursorPosition().block : null;
+      applyingRemote.current = true;
+      try {
+        editor.transact((transaction) => {
+          if (sameTree) {
+            transaction.setMeta('addToHistory', false);
+            incoming.forEach(({ block }, index) => {
+              const { children, ...fields } = block;
+              const { children: oldChildren, ...previous } = current[index].block;
+              if (JSON.stringify(fields) !== JSON.stringify(previous)) editor.updateBlock(block.id, fields);
+            });
+          } else {
+            transaction.setMeta('addToHistory', false);
+            editor.replaceBlocks(editor.document, next);
+            if (cursor && editor.getBlock(cursor.id)) editor.setTextCursorPosition(cursor.id, 'start');
+          }
+        });
+        lastFingerprintRef.current = fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[]));
+      } finally {
+        applyingRemote.current = false;
+      }
+    }, [editor]);
+
     useImperativeHandle(
       ref,
       () => ({
-        replaceContent: (blocks: Block[]) => {
-          const next = blocksToBlockNote(blocks);
-          editor.replaceBlocks(editor.document, next);
-          lastFingerprintRef.current = fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[]));
-        },
+        replaceContent,
+        isComposing: () => editor.prosemirrorView.composing,
         flush: () => {
-          if (changeTimerRef.current) emitChange();
+          if (!editor.prosemirrorView.composing && changeTimerRef.current) emitChange();
         },
         openAi: (autoPrompt?: string) => {
           const wasFocused = editor.isFocused();
@@ -359,12 +410,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             // ignore
           }
         },
-        scrollToBlock: (blockId: string) => {
-          const el = editor.domElement?.querySelector(
-            `[data-node-type="blockContainer"][data-id="${CSS.escape(blockId)}"]`
-          ) as HTMLElement | null;
-          el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        },
+        scrollToBlock,
         getHeadings: (): OutlineHeading[] => {
           const out: OutlineHeading[] = [];
           const walk = (list: NotionBlock[]) => {
@@ -389,7 +435,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         },
         getBlocks: () => blockNoteToBlocks(editor.document as NotionBlock[]),
       }),
-      [editor, emitChange, openAi, extractBlockText]
+      [editor, emitChange, replaceContent, scrollToBlock, openAi, extractBlockText]
     );
 
     // "Insert into page" from the AI chat: drop parsed markdown after the cursor block (or at the end).
@@ -523,6 +569,17 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     return (
       <div
         ref={wrapperRef}
+        onCompositionEnd={() => {
+          requestAnimationFrame(() => {
+            if (pendingRemote.current) {
+              const server = pendingRemote.current;
+              pendingRemote.current = null;
+              if (fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[])) === lastFingerprintRef.current) replaceContent(server);
+            }
+            emitChange();
+            onCompositionSettled?.();
+          });
+        }}
         className="notion-editor relative"
         onKeyDownCapture={onKeyDownCapture}
         onFocusCapture={() => {

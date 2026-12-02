@@ -44,6 +44,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onOpenThread,
 }) => {
   const [query, setQuery] = useState(initialQuery);
+  const [indexVersion, setIndexVersion] = useState(0);
+  useEffect(() => {
+    const refresh = () => setIndexVersion((version) => version + 1);
+    window.addEventListener('mynotion:workspace-index', refresh);
+    return () => window.removeEventListener('mynotion:workspace-index', refresh);
+  }, []);
   const [filter, setFilter] = useState<'all' | 'page' | 'thread'>('all');
   const [titleMatches, setTitleMatches] = useState<SearchResultItem[]>([]);
   const [contentMatches, setContentMatches] = useState<SearchResultItem[]>([]);
@@ -92,7 +98,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query, filter, onQueryChange]);
+  }, [query, filter, onQueryChange, indexVersion]);
 
   const handleSelect = (item: { kind: 'page' | 'thread'; id: string }) => {
     if (item.kind === 'page') onOpenPage(item.id);

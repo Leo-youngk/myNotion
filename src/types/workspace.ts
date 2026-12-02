@@ -61,6 +61,7 @@ export interface Page {
   favorite: boolean;
   revision: number;
   deletedAt: string | null;
+  trashRootId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -87,7 +88,7 @@ export type BlockInput = Omit<Block, 'id' | 'pageId' | 'orderKey' | 'updatedAt'>
 
 export type BlockOperation =
   | { type: 'insert'; afterBlockId?: string | null; block: BlockInput }
-  | { type: 'update'; blockId: string; content?: string; blockType?: BlockType; props?: Partial<BlockProps> }
+  | { type: 'update'; blockId: string; content?: string; blockType?: BlockType; parentBlockId?: string | null; props?: Partial<BlockProps>; replaceProps?: boolean }
   | { type: 'delete'; blockId: string }
   | { type: 'reorder'; blockIds: string[] }
   | { type: 'replace_all'; blocks: BlockInput[] };
@@ -114,6 +115,9 @@ export interface ToolReceipt {
   summary: string;
   error?: string;
   pendingArgs?: Record<string, unknown>;
+  clientAction?: ClientAction;
+  workspaceChanged?: boolean;
+  reversible?: boolean;
 }
 
 export interface MessageAttachment {
@@ -123,6 +127,8 @@ export interface MessageAttachment {
   size: number;
   url: string;
   extractedText?: string;
+  parseStatus?: AttachmentRecord['parseStatus'];
+  parseError?: string;
 }
 
 export interface ChatMessage {
@@ -134,6 +140,7 @@ export interface ChatMessage {
   error?: string;
   modelRef?: string;
   toolReceipts?: ToolReceipt[];
+  usage?: AiUsage;
   attachments?: MessageAttachment[];
   compactedMessages?: ChatMessage[];
   createdAt: string;
@@ -225,6 +232,8 @@ export interface AttachmentRecord {
   storagePath: string;
   url: string;
   extractedText?: string;
+  parseStatus?: 'uploaded' | 'parsing' | 'ready' | 'failed' | 'vision';
+  parseError?: string;
   createdAt: string;
 }
 
@@ -242,11 +251,12 @@ export interface BootstrapPayload {
   providers: ProviderMetadata[];
   defaultModelRef: string;
   fastModelRef?: string;
+  eventCursor?: number;
 }
 
 export interface AgentRunEvent {
   seq: number;
-  type: 'start' | 'delta' | 'tool_start' | 'tool_result' | 'confirmation_required' | 'usage' | 'finish' | 'error';
+  type: 'start' | 'delta' | 'tool_start' | 'tool_result' | 'confirmation_required' | 'usage' | 'finish' | 'error' | 'snapshot' | 'status';
   runId: string;
   threadId: string;
   timestamp: string;
@@ -256,7 +266,9 @@ export interface AgentRunEvent {
   messageId?: string;
   threadTitle?: string;
   error?: string;
-  usage?: { inputTokens?: number; outputTokens?: number };
+  usage?: AiUsage;
+  run?: AiRunSnapshot;
+  state?: AiRunSnapshot['state'];
 }
 
 export interface ImportPreviewItem {
@@ -267,4 +279,58 @@ export interface ImportPreviewItem {
   parentTempId: string | null;
   blocks: Omit<Block, 'pageId' | 'orderKey' | 'updatedAt'>[];
   warnings: string[];
+}
+
+export interface AiUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+}
+
+export type ClientAction =
+  | { type: 'open_page'; pageId: string; blockId?: string }
+  | { type: 'open_thread'; threadId: string }
+  | { type: 'search'; query: string }
+  | { type: 'open_settings' | 'open_trash' | 'export_workspace' }
+  | { type: 'export_page'; pageId: string };
+
+export type WorkspaceChange =
+  | { seq: number; type: 'page.created' | 'page.updated' | 'page.moved' | 'page.trashed' | 'page.restored'; entityId: string; revision: number; page: Page }
+  | { seq: number; type: 'page.deleted' | 'thread.deleted' | 'agent.deleted' | 'attachment.updated'; entityId: string }
+  | { seq: number; type: 'thread.updated'; entityId: string; thread: ChatThread }
+  | { seq: number; type: 'agent.updated'; entityId: string; agent: PersonalAgent }
+  | { seq: number; type: 'settings.updated'; entityId: string; settings: Pick<BootstrapPayload, 'theme' | 'defaultModelRef' | 'fastModelRef'> }
+  | { seq: number; type: 'recent.updated'; entityId: string; recent: RecentItem[] }
+  | { seq: number; type: 'block.created' | 'block.updated' | 'block.deleted'; entityId: string; pageId: string; revision: number };
+
+export type WorkspaceEvent = WorkspaceChange & { source: 'user' | 'ai' | 'system'; operationId?: string };
+
+export interface AiRunSnapshot {
+  runId: string;
+  requestId: string;
+  threadId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+  modelRef: string;
+  state: 'queued' | 'running' | 'completed' | 'cancelled' | 'interrupted' | 'error';
+  seq: number;
+  text: string;
+  receipts: ToolReceipt[];
+  usage?: AiUsage;
+  error?: string;
+  startedAt: string;
+  updatedAt: string;
+  continuationOf?: string;
+  scope?: ContextScope;
+  agentId?: string;
+}
+
+export interface ToolOperationRecord {
+  taskId: string;
+  toolCallId: string;
+  fingerprint: string;
+  receipt: ToolReceipt;
+  modelOutput: Record<string, unknown>;
+  executedAt: string;
+  reversible: boolean;
 }

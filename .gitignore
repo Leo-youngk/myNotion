@@ -7,3 +7,6 @@ coverage/
 .env*
 !.env.example
 .wrangler/
+
+.data/
+dev-dist/

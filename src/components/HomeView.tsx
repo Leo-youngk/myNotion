@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ChevronRight,
@@ -58,7 +58,13 @@ export const HomeView = memo(function HomeView({
   const [recentOpen, setRecentOpen] = useState(() => readBoolPref('notion_sec_recent', true));
   const [favOpen, setFavOpen] = useState(() => readBoolPref('notion_sec_fav', true));
   const [privateOpen, setPrivateOpen] = useState(() => readBoolPref('notion_sec_private', true));
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem('mynotion-expanded-pages') || '{}'); }
+    catch { return {}; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('mynotion-expanded-pages', JSON.stringify(expandedIds)); } catch { /* storage disabled */ }
+  }, [expandedIds]);
   const [showAllPrivate, setShowAllPrivate] = useState(false);
   const [actionPage, setActionPage] = useState<Page | null>(null);
   const [moveTargetPage, setMoveTargetPage] = useState<Page | null>(null);

@@ -63,41 +63,52 @@ interface MenuItem {
   danger?: boolean;
 }
 
+function targetStillMatches(editor: NotionEditor, target: AiTarget): boolean {
+  if (target.kind === 'cursor') return Boolean(editor.getBlock(target.blockId));
+  if (target.kind === 'blocks') {
+    const blocks = target.blockIds.map((id) => editor.getBlock(id));
+    return blocks.every(Boolean) && editor.blocksToMarkdownLossy(blocks.filter((block) => block !== undefined)) === target.text;
+  }
+  const { doc } = editor.prosemirrorView.state;
+  if (target.to > doc.content.size || !editor.getBlock(target.blockId)) return false;
+  const from = doc.resolve(target.from);
+  const ancestors = Array.from({ length: from.depth + 1 }, (_, depth) => from.node(depth).attrs.id).filter(Boolean);
+  return (!ancestors.length || ancestors.includes(target.blockId)) && doc.textBetween(target.from, target.to, '\n') === target.text;
+}
+
 function applyResult(editor: NotionEditor, target: AiTarget, text: string, mode: 'replace' | 'below'): boolean {
   const md = text.trim();
-  if (!md) return false;
+  if (!md || !targetStillMatches(editor, target)) return false;
   if (target.kind === 'inline' && mode === 'replace') {
-    editor.focus();
-    editor.transact((tr) => {
-      const max = tr.doc.content.size;
-      const from = Math.min(target.from, max);
-      const to = Math.min(target.to, max);
-      tr.setSelection(TextSelection.create(tr.doc, from, to));
+    editor.transact((transaction) => {
+      transaction.setSelection(TextSelection.create(transaction.doc, target.from, target.to));
+      editor.insertInlineContent(markdownToInline(md.replace(/\s*\n+\s*/g, ' ')) as never);
     });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    editor.insertInlineContent(markdownToInline(md.replace(/\s*\n+\s*/g, ' ')) as any);
     return true;
   }
   const blocks = editor.tryParseMarkdownToBlocks(md);
   if (blocks.length === 0) return false;
-  if (target.kind === 'inline') {
-    editor.insertBlocks(blocks, target.blockId, 'after');
-  } else if (target.kind === 'blocks') {
-    const existing = target.blockIds.filter((id) => editor.getBlock(id));
-    if (existing.length === 0) return false;
-    if (mode === 'replace') editor.replaceBlocks(existing, blocks);
-    else editor.insertBlocks(blocks, existing[existing.length - 1], 'after');
-  } else {
-    const blk = editor.getBlock(target.blockId);
-    if (!blk) {
-      const last = editor.document[editor.document.length - 1];
-      editor.insertBlocks(blocks, last, 'after');
+  editor.transact(() => {
+    if (target.kind === 'inline') {
+      editor.insertBlocks(blocks, target.blockId, 'after');
+    } else if (target.kind === 'blocks') {
+      if (mode === 'replace') editor.replaceBlocks(target.blockIds, blocks);
+      else editor.insertBlocks(blocks, target.blockIds[target.blockIds.length - 1], 'after');
     } else if (target.replaceEmpty) {
-      editor.replaceBlocks([blk], blocks);
+      editor.replaceBlocks([target.blockId], blocks);
     } else {
-      editor.insertBlocks(blocks, blk, 'after');
+      editor.insertBlocks(blocks, target.blockId, 'after');
     }
-  }
+  });
+  return true;
+}
+
+function deleteSelected(editor: NotionEditor, target: AiTarget): boolean {
+  if (target.kind === 'cursor' || !targetStillMatches(editor, target)) return false;
+  editor.transact((transaction) => {
+    if (target.kind === 'inline') transaction.deleteRange(target.from, target.to);
+    else editor.removeBlocks(target.blockIds);
+  });
   return true;
 }
 
@@ -180,6 +191,12 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
             }
             setElapsedMs(performance.now() - startedAtRef.current);
             setResult(finalText);
+            const direct = /^(?:请)?(?:帮我)?直接(?:把|将)?/.test(instruction.trim());
+            if (direct && finalText.trim() && applyResult(editor, session.target, finalText, /插入|追加|下方/.test(instruction) ? 'below' : 'replace')) {
+              onApplied('已应用到页面');
+              onClose();
+              return;
+            }
             setPhase(finalText.trim() ? 'result' : 'error');
             if (!finalText.trim()) setError('AI 没有返回内容，请换个说法重试');
             abortRef.current = null;
@@ -193,7 +210,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         }
       );
     },
-    [session, selectionText, inlineOnly, pageTitle, sessionKey, includePageChip, includeBlockChip]
+    [session, selectionText, inlineOnly, pageTitle, sessionKey, includePageChip, includeBlockChip, editor, onApplied, onClose]
   );
 
   useEffect(() => {
@@ -233,6 +250,16 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   const submitInput = () => {
     const text = input.trim();
     if (!text) return;
+    if (isEdit && /^(?:请)?(?:帮我)?(?:直接)?(?:删除|删掉|移除)[这该当所选]/.test(text)) {
+      if (deleteSelected(editor, session.target)) {
+        onApplied('已删除所选内容');
+        onClose();
+      } else {
+        setError('选区已变化，请重新选择要删除的内容。');
+        setPhase('error');
+      }
+      return;
+    }
     setShowPresetsOnMobile(false);
     if (phase === 'result' && result) {
       setInput('');
@@ -258,6 +285,9 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
     if (ok) {
       onApplied(mode === 'replace' && isEdit ? '已替换选区' : '已插入 AI 内容');
       onClose();
+    } else {
+      setError('选区已变化，请重新选择后应用。');
+      setPhase('error');
     }
   };
 
@@ -393,7 +423,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
       }`}
       style={
         isMobile
-          ? { bottom: 'calc(var(--keyboard-offset, 0px) + var(--safe-bottom))' }
+          ? { bottom: 'var(--safe-bottom)' }
           : { top: session.top }
       }
       onMouseDown={(e) => e.stopPropagation()}

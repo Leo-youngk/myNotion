@@ -199,11 +199,18 @@ export function applyBlockOperations(
       if (target) {
         if (op.content !== undefined) target.content = op.content;
         if (op.blockType !== undefined) target.type = op.blockType;
-        if (op.props !== undefined) target.props = { ...target.props, ...op.props };
+        if (op.parentBlockId !== undefined) target.parentBlockId = op.parentBlockId;
+        if (op.props !== undefined) target.props = op.replaceProps ? { ...op.props } : { ...target.props, ...op.props };
         target.updatedAt = nowIso;
       }
     } else if (op.type === 'delete') {
-      list = list.filter((b) => b.id !== op.blockId);
+      const removed = new Set([op.blockId]);
+      let previousSize = 0;
+      while (previousSize !== removed.size) {
+        previousSize = removed.size;
+        for (const block of list) if (block.parentBlockId && removed.has(block.parentBlockId)) removed.add(block.id);
+      }
+      list = list.filter((b) => !removed.has(b.id));
     } else if (op.type === 'reorder') {
       const map = new Map(list.map((b) => [b.id, b]));
       const reordered: Block[] = [];

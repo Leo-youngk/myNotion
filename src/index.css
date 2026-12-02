@@ -62,8 +62,8 @@
       0 8px 24px rgba(0, 0, 0, 0.08);
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
-    --app-height: 100dvh;
-    --keyboard-offset: 0px;
+    --viewport-height: 100dvh;
+    --viewport-offset-top: 0px;
   }
 
   .dark {
@@ -115,10 +115,8 @@
   }
 
   html,
-  body,
-  #root {
+  body {
     height: 100%;
-    height: var(--app-height, 100dvh);
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -131,6 +129,18 @@
     font-family: var(--font-sans);
     background-color: var(--surface-canvas);
     color: var(--text-primary);
+  }
+
+  #root {
+    position: fixed;
+    inset-inline: 0;
+    top: var(--viewport-offset-top);
+    height: var(--viewport-height);
+    overflow: hidden;
+  }
+
+  :root[data-keyboard-open] {
+    --safe-bottom: 0px;
   }
 
   /* Prevent iOS auto-zoom on form focus & eliminate 300ms tap jitter */
@@ -1100,3 +1110,50 @@ html .bn-default-styles {
   font-weight: 500;
 }
 .notion-md strong { font-weight: 600; color: var(--text-primary); }
+
+.notion-composer {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "add input send";
+  align-items: center;
+  column-gap: 6px;
+  min-height: 46px;
+  border-radius: 24px;
+  padding-inline: 10px;
+}
+
+.notion-composer[data-expanded] {
+  grid-template-areas: "chips chips chips" "input input input" "add . send";
+  row-gap: 4px;
+  min-height: 86px;
+  border-radius: 22px;
+  padding: 8px 14px;
+}
+
+.notion-composer:not([data-expanded]) .notion-composer-reference,
+.notion-composer:not([data-expanded]) .notion-composer-submit:not([data-running]) {
+  display: none;
+}
+
+.notion-composer-chips {
+  grid-area: chips;
+  max-height: 72px;
+  overflow: auto;
+}
+
+.notion-composer-input {
+  grid-area: input;
+  scrollbar-width: thin;
+}
+
+.notion-composer-add { grid-area: add; }
+.notion-composer-send { grid-area: send; justify-self: end; }
+.notion-composer-submit[data-running] { background: color-mix(in srgb, #2383e2 14%, transparent); color: #2383e2; }
+
+/* Keep text outside filtered compositor layers in the persistent navigation. */
+[data-ui-header] .notion-glass-subtle,
+[data-ui-header] .notion-glass-ring {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background-color: var(--glass-bg-strong);
+}

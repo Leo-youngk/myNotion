@@ -3,14 +3,17 @@ import { AnimatePresence, motion, MotionConfig, useMotionValue, useTransform } f
 import type {
   BootstrapPayload,
   ChatThread,
+  ClientAction,
   ContextScope,
   Page,
   PageWithBlocks,
   ThemePreference,
 } from './types/workspace';
 import { api } from './lib/api';
-import { offlineStore, QUEUE_CHANGED_EVENT } from './lib/offlineStore';
-import { replayOfflineQueue } from './lib/offlineSync';
+import { offlineStore } from './lib/offlineStore';
+import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
+import { blocksToMarkdown } from './lib/workspaceLogic';
+import { applyWorkspaceEvents } from './lib/workspaceEvents';
 import { NOTION_SPRINGS } from './lib/motion';
 import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
@@ -33,7 +36,7 @@ import {
   type Presentation,
   type RectLike,
 } from './components/MobileOverlayShell';
-import { setRegisteredPages } from './editor/pagesRegistry';
+import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT, requestBlockNavigation, setRegisteredPages } from './editor/pagesRegistry';
 
 // Secondary screens load on demand (and are warmed on idle) to keep cold start light.
 const loadAiChatPanel = () => import('./components/AiChatPanel');
@@ -172,6 +175,8 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
+  const [sessionOpen, setSessionOpen] = useState(false);
+  const [openTrashOnSettings, setOpenTrashOnSettings] = useState(false);
   const toastTimer = useRef<number | null>(null);
   const pagerRef = useRef<HTMLDivElement | null>(null);
 
@@ -338,35 +343,44 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
 
-  // Many actions refresh concurrently; never let an older response overwrite a newer one.
-  const bootstrapSeqRef = useRef(0);
-  const bootstrapAppliedRef = useRef(0);
-  const refreshBootstrap = useCallback(async (): Promise<boolean> => {
-    const seq = ++bootstrapSeqRef.current;
-    try {
-      const fresh = await api.getBootstrap();
-      if (seq < bootstrapAppliedRef.current) return true;
-      bootstrapAppliedRef.current = seq;
-      setData(fresh);
+  const cursorRef = useRef<number | null>(null);
+  const refreshRef = useRef<Promise<boolean> | null>(null);
+  const refreshBootstrap = useCallback((): Promise<boolean> => {
+    if (refreshRef.current) return refreshRef.current;
+    refreshRef.current = api.getBootstrap().then((fresh) => {
+      if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
+      cursorRef.current = fresh.eventCursor ?? 0;
+      try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
+      setSessionOpen(true);
+      dataRef.current = fresh;
+      setData((previous) => previous && JSON.stringify(previous) === JSON.stringify(fresh) ? previous : fresh);
       applyThemeToDocument(fresh.theme);
       void offlineStore.setBootstrap(fresh);
       return true;
-    } catch {
-      return false;
-    }
+    }).catch(() => false).finally(() => { refreshRef.current = null; });
+    return refreshRef.current;
   }, []);
 
+  const endSession = useStableCallback(async () => {
+    setNeedsLogin(true);
+    setSessionOpen(false);
+    dataRef.current = null;
+    setData(null);
+    cursorRef.current = null;
+    clearPageSyncSessions();
+    try {
+      localStorage.removeItem('mynotion-cache-session');
+      await offlineStore.clearPrivate();
+    } catch {
+      notify('本地缓存未能清理，请在 Safari 网站设置中删除本应用数据。');
+    }
+  });
+
   useEffect(() => {
-    const onAuth = () => setNeedsLogin(true);
+    const onAuth = () => { void endSession(); };
     window.addEventListener('mynotion:auth-required', onAuth);
-    api
-      .authStatus()
-      .then((s) => {
-        if (s.required && !s.authenticated) setNeedsLogin(true);
-      })
-      .catch(() => {});
     return () => window.removeEventListener('mynotion:auth-required', onAuth);
-  }, []);
+  }, [endSession]);
 
   useEffect(() => {
     // Warm the editor chunk while the user is still on the home screen.
@@ -381,74 +395,43 @@ export default function App() {
     else window.setTimeout(warm, 1200);
   }, []);
 
-  // Cached bootstrap first (instant), then fresh server state; keep retrying with backoff on failure.
   useEffect(() => {
     let cancelled = false;
-    let timer: number | null = null;
+    let timer: number | undefined;
     let attempt = 0;
-    const run = async () => {
-      const ok = await refreshBootstrap();
-      if (cancelled || ok) return;
-      attempt += 1;
-      timer = window.setTimeout(run, Math.min(30_000, 1500 * 2 ** (attempt - 1)));
-    };
-    void (async () => {
+    const loadOffline = async () => {
+      if (localStorage.getItem('mynotion-cache-session') !== 'active') return;
       const cached = await offlineStore.getBootstrap();
-      if (!cancelled && cached) {
-        setData((prev) => prev ?? cached);
-        if (bootstrapAppliedRef.current === 0) applyThemeToDocument(cached.theme);
-      }
-      await run();
-    })();
-    return () => {
-      cancelled = true;
-      if (timer !== null) window.clearTimeout(timer);
+      if (cancelled || !cached || dataRef.current) return;
+      dataRef.current = cached;
+      cursorRef.current = cached.eventCursor ?? 0;
+      setSessionOpen(true);
+      setData(cached);
+      applyThemeToDocument(cached.theme);
     };
+    const boot = async () => {
+      if (!navigator.onLine) await loadOffline();
+      if (cancelled || await refreshBootstrap() || cancelled) return;
+      await loadOffline();
+      if (!cancelled) timer = window.setTimeout(boot, Math.min(30_000, 1500 * 2 ** attempt++));
+    };
+    void boot();
+    return () => { cancelled = true; window.clearTimeout(timer); };
   }, [refreshBootstrap]);
 
-  // Offline edits: replay on reconnect, when the app comes back to the foreground, and shortly
-  // after something new is queued (a save that failed on a flaky connection).
-  const replayQueue = useStableCallback(async () => {
-    const res = await replayOfflineQueue();
-    if (res.synced > 0) notify(`已同步 ${res.synced} 条离线草稿`);
-    if (res.conflictCopies > 0) notify(`${res.conflictCopies} 篇离线草稿与线上版本冲突，已另存为「离线副本」`);
-    if (res.synced > 0 || res.conflictCopies > 0) await refreshBootstrap();
-    return res.pending;
-  });
-
   useEffect(() => {
-    if (!isOnline) return;
-    void refreshBootstrap();
-    void replayQueue();
-  }, [isOnline, refreshBootstrap, replayQueue]);
-
-  useEffect(() => {
-    let timer: number | null = null;
-    let delay = 2500;
-    const schedule = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(async () => {
-        timer = null;
-        const pending = await replayQueue();
-        if (pending > 0) {
-          delay = Math.min(60_000, delay * 2);
-          schedule();
-        } else {
-          delay = 2500;
-        }
-      }, delay);
+    if (!isOnline || needsLogin) return;
+    const resume = () => {
+      if (document.visibilityState === 'visible') void replayOfflineQueue();
     };
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void replayQueue();
-    };
-    window.addEventListener(QUEUE_CHANGED_EVENT, schedule);
-    document.addEventListener('visibilitychange', onVisible);
+    resume();
+    window.addEventListener('pageshow', resume);
+    document.addEventListener('visibilitychange', resume);
     return () => {
-      if (timer !== null) window.clearTimeout(timer);
-      window.removeEventListener(QUEUE_CHANGED_EVENT, schedule);
-      document.removeEventListener('visibilitychange', onVisible);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
     };
-  }, [replayQueue]);
+  }, [isOnline, needsLogin]);
 
   // Browser back / forward (and our own history.back() calls, which are skipped).
   useEffect(() => {
@@ -623,7 +606,7 @@ export default function App() {
   const handleToggleFavorite = useStableCallback(async (page: Page) => {
     try {
       await api.updatePageMeta(page.id, { favorite: !page.favorite });
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
       notify(page.favorite ? '已取消收藏' : '已加入收藏');
     } catch (err) {
       notify(err instanceof Error ? err.message : '操作失败');
@@ -633,7 +616,7 @@ export default function App() {
   const handleMovePage = useStableCallback(async (pageId: string, newParentId: string | null) => {
     try {
       await api.updatePageMeta(pageId, { parentId: newParentId });
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
       notify('已移动页面');
     } catch (err) {
       notify(err instanceof Error ? err.message : '移动失败');
@@ -651,7 +634,7 @@ export default function App() {
     try {
       await api.trashPage(pageId);
       removeEntriesWhere((r) => r.kind === 'page' && r.pageId === pageId);
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
       notify('已移入回收站，可在设置中恢复');
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
@@ -661,7 +644,7 @@ export default function App() {
   const handleRestorePage = useStableCallback(async (pageId: string) => {
     try {
       await api.restorePage(pageId);
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
       notify('已恢复页面');
     } catch (err) {
       notify(err instanceof Error ? err.message : '恢复失败');
@@ -671,7 +654,7 @@ export default function App() {
   const handlePermanentDeletePage = useStableCallback(async (pageId: string) => {
     try {
       await api.permanentlyDeletePage(pageId);
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
       notify('已彻底删除页面');
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
@@ -717,7 +700,7 @@ export default function App() {
   const handleRenameThread = useStableCallback(async (threadId: string, title: string) => {
     try {
       await api.updateThread(threadId, { title });
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : '重命名失败');
     }
@@ -726,7 +709,7 @@ export default function App() {
   const handleTogglePinThread = useStableCallback(async (thread: ChatThread) => {
     try {
       await api.updateThread(thread.id, { pinned: !thread.pinned });
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
       notify(thread.pinned ? '已取消置顶' : '已置顶对话');
     } catch (err) {
       notify(err instanceof Error ? err.message : '操作失败');
@@ -737,7 +720,7 @@ export default function App() {
     try {
       await api.deleteThread(threadId);
       removeEntriesWhere((r) => r.kind === 'chat' && r.threadId === threadId);
-      await refreshBootstrap();
+      await handleWorkspaceMutated();
       notify('已删除对话');
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
@@ -746,13 +729,13 @@ export default function App() {
 
   const handleSaveAgent = useStableCallback(async (agent: Parameters<typeof api.saveAgent>[0]) => {
     await api.saveAgent(agent);
-    await refreshBootstrap();
+    await handleWorkspaceMutated();
     notify('已保存个人代理');
   });
 
   const handleDeleteAgent = useStableCallback(async (agentId: string) => {
     await api.deleteAgent(agentId);
-    await refreshBootstrap();
+    await handleWorkspaceMutated();
     notify('已删除代理');
   });
 
@@ -789,7 +772,71 @@ export default function App() {
     if (stackRef.current.length > 0) popAll('chats');
   });
 
-  const handleWorkspaceMutated = useStableCallback(() => void refreshBootstrap());
+  const eventFetch = useRef<Promise<void> | null>(null);
+  const handleWorkspaceMutated = useStableCallback((): Promise<void> => {
+    const after = cursorRef.current;
+    if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
+    if (eventFetch.current) return eventFetch.current;
+    eventFetch.current = api.getWorkspaceEvents(after).then(async ({ cursor, reset, events }) => {
+      if (cursorRef.current !== after || !dataRef.current) return;
+      if (reset) {
+        cursorRef.current = null;
+        await refreshBootstrap();
+        return;
+      }
+      if (!events.length) return;
+      const fresh = applyWorkspaceEvents(dataRef.current, events, cursor);
+      cursorRef.current = cursor;
+      dataRef.current = fresh;
+      setData(fresh);
+      if (events.some((event) => event.type === 'settings.updated')) applyThemeToDocument(fresh.theme);
+      void offlineStore.setBootstrap(fresh);
+      const changedPages = new Set<string>();
+      const removedPages = new Set<string>();
+      const removedThreads = new Set<string>();
+      for (const event of events) {
+        if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
+        else if ('page' in event) { changedPages.add(event.entityId); removedPages.delete(event.entityId); }
+        if ('pageId' in event) changedPages.add(event.pageId);
+        if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
+        if (event.type === 'thread.updated' && event.source === 'ai') window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
+      }
+      for (const id of removedPages) getPageSync(id).receiveMissing();
+      removeEntriesWhere((route) => (route.kind === 'page' && removedPages.has(route.pageId))
+        || (route.kind === 'chat' && Boolean(route.threadId && removedThreads.has(route.threadId))));
+      for (const id of changedPages) if (!removedPages.has(id)) {
+        window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
+      }
+      window.dispatchEvent(new Event('mynotion:workspace-index'));
+    }).catch(() => {}).finally(() => { eventFetch.current = null; });
+    return eventFetch.current;
+  });
+
+  const workspaceReady = Boolean(data);
+  useEffect(() => {
+    if (!isOnline || needsLogin || !workspaceReady) return;
+    const poll = () => {
+      if (document.visibilityState === 'visible') void handleWorkspaceMutated();
+    };
+    const timer = window.setInterval(poll, 1_500);
+    window.addEventListener('pageshow', poll);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+      window.removeEventListener('pageshow', poll);
+    };
+  }, [isOnline, needsLogin, workspaceReady, handleWorkspaceMutated]);
+
+  useEffect(() => {
+    const onSaved = (event: Event) => {
+      handlePageMutated((event as CustomEvent<PageWithBlocks>).detail);
+      void handleWorkspaceMutated();
+    };
+    window.addEventListener(PAGE_SYNC_EVENT, onSaved);
+    return () => window.removeEventListener(PAGE_SYNC_EVENT, onSaved);
+  }, [handlePageMutated, handleWorkspaceMutated]);
+
   const handleStartNewChat = useStableCallback((agentId?: string) => handleOpenBlankAi({ agentId, presentation: 'modal' }));
   const handleDockAskAi = useStableCallback((origin: RectLike) => handleOpenBlankAi({ presentation: 'modal', origin }));
   const handleDockCompose = useStableCallback(() => {
@@ -813,7 +860,7 @@ export default function App() {
   const recent = data?.recent || [];
   const agents = data?.agents || [];
   const providers = data?.providers || [];
-  const defaultModelRef = data?.defaultModelRef || 'gemini:gemini-4-hydrogen';
+  const defaultModelRef = data?.defaultModelRef || '';
 
   const topEntry = stack[stack.length - 1] || null;
   const activePageId = topEntry?.route.kind === 'page' ? topEntry.route.pageId : null;
@@ -866,12 +913,55 @@ export default function App() {
     return () => unsubs.forEach((u) => u());
   }, [renderEntries, baseLayer, isDesktop]);
 
-  const baseX = useTransform(baseLayer.coveredByPush, (v) => `${-COVER_PARALLAX_PERCENT * v}%`);
+  const baseX = useTransform(baseLayer.coveredByPush, (value) => value ? -COVER_PARALLAX_PERCENT * value + '%' : 0);
   const baseScrimOpacity = useTransform([baseLayer.coveredByPush, baseLayer.coveredByModal], coveredScrimOpacity);
 
   // ---------------------------------------------------------------------------------------------
   // Rendering
   // ---------------------------------------------------------------------------------------------
+  useEffect(() => {
+    const open = (event: Event) => handleOpenPage((event as CustomEvent<string>).detail);
+    window.addEventListener(OPEN_PAGE_EVENT, open);
+    return () => window.removeEventListener(OPEN_PAGE_EVENT, open);
+  }, [handleOpenPage]);
+
+  useEffect(() => {
+    const runAction = async (event: Event) => {
+      const action = (event as CustomEvent<ClientAction>).detail;
+      if (action.type === 'open_page') {
+        handleOpenPage(action.pageId);
+        if (action.blockId) requestBlockNavigation(action.pageId, action.blockId);
+      } else if (action.type === 'open_thread') {
+        handleOpenThread(action.threadId);
+      } else if (action.type === 'search') {
+        setSearchQuery(action.query);
+        handleOpenSearch();
+      } else if (action.type === 'open_settings' || action.type === 'open_trash') {
+        handleOpenSettings();
+        if (action.type === 'open_trash') setOpenTrashOnSettings(true);
+      } else if (action.type === 'export_workspace') {
+        const download = document.createElement('a');
+        download.href = '/api/export';
+        download.download = 'mynotion-workspace.json';
+        download.click();
+      } else if (action.type === 'export_page') {
+        try {
+          const page = await api.getPage(action.pageId);
+          const blob = new Blob([blocksToMarkdown(page.title, page.blocks)], { type: 'text/markdown;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const download = document.createElement('a');
+          download.href = url;
+          download.download = page.title.replace(/[\/:*?"<>|]/g, '_') + '.md';
+          download.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch { notify('无法导出指定页面。'); }
+      }
+    };
+    const dispatch = (event: Event) => void runAction(event);
+    window.addEventListener('mynotion:client-action', dispatch);
+    return () => window.removeEventListener('mynotion:client-action', dispatch);
+  }, [handleOpenPage, handleOpenThread, handleOpenSearch, handleOpenSettings, notify]);
+
   const renderSideAi = () => {
     if (!sideAi) return null;
     return (
@@ -970,7 +1060,10 @@ export default function App() {
           onChangeFastModel={handleChangeFastModel}
           providers={providers}
           trashedPages={trashedPages}
-          onClose={handleCloseOverlay}
+          onClose={() => { setOpenTrashOnSettings(false); handleCloseOverlay(); }}
+          openTrash={openTrashOnSettings}
+          onLogout={async () => { await api.logout(); await endSession(); }}
+          onProvidersChanged={(providers) => setData((previous) => previous && { ...previous, providers })}
           onChangeTheme={(t) => void handleChangeTheme(t)}
           onChangeDefaultModel={(m) => void handleChangeDefaultModel(m)}
           onRestorePage={(pid) => void handleRestorePage(pid)}
@@ -1016,12 +1109,16 @@ export default function App() {
     return (
       <LoginScreen
         onSuccess={() => {
+          localStorage.setItem('mynotion-cache-session', 'active');
           setNeedsLogin(false);
+          setSessionOpen(true);
           void refreshBootstrap();
         }}
       />
     );
   }
+
+  if (!sessionOpen) return screenFallback;
 
   const baseCovered = !isDesktop && stack.length > 0;
 
@@ -1030,13 +1127,13 @@ export default function App() {
       <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
         <div
           className="relative w-full flex overflow-hidden bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
-          style={{ height: 'var(--app-height, 100dvh)' }}
+          style={{ height: '100%' }}
         >
           {/* Home shell: full screen on iPhone (parallaxes under pushed screens), 390px rail on desktop */}
           <motion.div
             inert={baseCovered}
             style={!isDesktop ? { x: baseX } : undefined}
-            className="notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] will-change-transform"
+            className="notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col md:border-r md:border-black/[0.07] dark:md:border-white/[0.07]"
           >
             <TopCapsuleNav
               activeTab={activeTab}
@@ -1120,7 +1217,6 @@ export default function App() {
                   origin={entry.origin}
                   isTop={isTop}
                   animateIn={entry.animateIn}
-                  deferContent={exiting.length > 0 && entry.layer.progress.get() >= 1}
                   zIndex={40 + index}
                   onGestureDismissed={() => handleGestureDismissed(entry.key)}
                 >
@@ -1141,7 +1237,7 @@ export default function App() {
                 exit={{ opacity: 0, y: -12 }}
                 transition={NOTION_SPRINGS.dock}
                 role="status"
-                className="fixed left-1/2 -translate-x-1/2 z-[1100] px-3.5 py-1.5 rounded-full bg-amber-600 text-white text-[12.5px] font-medium shadow-lg"
+                className="absolute left-1/2 -translate-x-1/2 z-[1100] px-3.5 py-1.5 rounded-full bg-amber-600 text-white text-[12.5px] font-medium shadow-lg"
                 style={{ top: 'calc(var(--safe-top) + 8px)' }}
               >
                 离线模式 · 已启用本地缓存，联网后自动同步
@@ -1158,7 +1254,7 @@ export default function App() {
                 transition={NOTION_SPRINGS.dock}
                 role="status"
                 aria-live="polite"
-                className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
+                className="absolute bottom-20 left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
               >
                 {toast}
               </motion.div>

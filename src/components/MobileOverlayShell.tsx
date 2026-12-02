@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { animate, motion, motionValue, useMotionValue, useTransform, type MotionValue } from 'motion/react';
 import { NOTION_SPRINGS } from '../lib/motion';
 
@@ -76,7 +76,6 @@ interface MobileOverlayShellProps {
   /** Animate from dismissed to presented on mount (false when re-mounting an already-open layer). */
   animateIn: boolean;
   /** Mount heavy content a beat later (layer revealed while another transition is still running). */
-  deferContent?: boolean;
   zIndex: number;
   /** Called after an interactive dismiss gesture has finished animating out. */
   onGestureDismissed: () => void;
@@ -151,7 +150,6 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   origin,
   isTop,
   animateIn,
-  deferContent = false,
   zIndex,
   onGestureDismissed,
   children,
@@ -162,7 +160,6 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const dragShrink = useMotionValue(0);
   const dismissingRef = useRef(false);
   const tracker = useVelocityTracker();
-  const [contentReady, setContentReady] = useState(!deferContent || isTop);
   const onGestureDismissedRef = useRef(onGestureDismissed);
   onGestureDismissedRef.current = onGestureDismissed;
 
@@ -184,16 +181,6 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       s0: clamp(o.width / vw, 0.22, 0.92),
     };
   }
-
-  useEffect(() => {
-    if (contentReady) return;
-    if (isTop) {
-      setContentReady(true);
-      return;
-    }
-    const t = window.setTimeout(() => setContentReady(true), 420);
-    return () => window.clearTimeout(t);
-  }, [contentReady, isTop]);
 
   useEffect(() => {
     if (animateIn && progress.get() < 1) void presentLayer(layer, presentation);
@@ -219,10 +206,10 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const scrimOpacity = useTransform([coveredByPush, coveredByModal], coveredScrimOpacity);
 
   // ---- push ----
-  const pushX = useTransform(
-    [progress, coveredByPush],
-    ([p, c]: number[]) => `${(1 - p) * 100 - c * COVER_PARALLAX_PERCENT}%`
-  );
+  const pushX = useTransform([progress, coveredByPush], ([p, c]: number[]) => {
+    const offset = (1 - p) * 100 - c * COVER_PARALLAX_PERCENT;
+    return Math.abs(offset) < 0.001 ? 0 : offset + '%';
+  });
 
   // ---- modal (zoom) ----
   const g = geometryRef.current;
@@ -250,7 +237,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     if (edgeRef.current?.active) onPushTouchEnd();
     if (presentation !== 'push' || !isTop || dismissingRef.current || e.touches.length !== 1) return;
     const t = e.touches[0];
-    if (t.clientX > EDGE_ZONE_PX) {
+    if (t.clientX > EDGE_ZONE_PX || (e.target as Element).closest('input, textarea, [contenteditable], table, pre, [draggable="true"]')) {
       edgeRef.current = null;
       return;
     }
@@ -355,7 +342,12 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       dragShrink.set(Math.min(0.62, (down / g.vh) * 0.85));
     },
     onTouchEnd: settlePull,
-    onTouchCancel: settlePull,
+    onTouchCancel: () => {
+      pullRef.current = null;
+      animate(dragX, 0, NOTION_SPRINGS.iosZoomSnapBack);
+      animate(dragY, 0, NOTION_SPRINGS.iosZoomSnapBack);
+      animate(dragShrink, 0, NOTION_SPRINGS.iosZoomSnapBack);
+    },
   };
 
   const scrim = (
@@ -366,7 +358,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     />
   );
 
-  const content = contentReady ? children(modalPullHandlers) : null;
+  const content = children(modalPullHandlers);
 
   if (presentation === 'modal') {
     return (
@@ -375,7 +367,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         style={{
           zIndex,
           top: g.top,
-          height: `calc(var(--app-height, 100dvh) - ${g.top}px)`,
+          height: `calc(100% - ${g.top}px)`,
           x: modalX,
           y: modalY,
           scale: modalScale,
@@ -384,7 +376,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
           // Content inside the sheet starts below its own rounded top, not below the status bar.
           ['--safe-top' as string]: `${SHEET_CONTENT_INSET}px`,
         }}
-        className="fixed inset-x-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] shadow-[0_24px_64px_rgba(0,0,0,0.20)] will-change-transform"
+        className="absolute inset-x-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] shadow-[0_24px_64px_rgba(0,0,0,0.20)]"
       >
         {content}
         {scrim}
@@ -398,9 +390,12 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       onTouchStart={onPushTouchStart}
       onTouchMove={onPushTouchMove}
       onTouchEnd={onPushTouchEnd}
-      onTouchCancel={onPushTouchEnd}
-      style={{ zIndex, height: 'var(--app-height, 100dvh)', x: pushX }}
-      className="fixed inset-x-0 top-0 flex flex-col bg-[#FFFFFF] dark:bg-[#191919] shadow-[-10px_0_30px_rgba(0,0,0,0.14)] dark:shadow-[-12px_0_36px_rgba(0,0,0,0.5)] will-change-transform"
+      onTouchCancel={() => {
+        edgeRef.current = null;
+        animate(progress, 1, NOTION_SPRINGS.iosSnapBack);
+      }}
+      style={{ zIndex, height: '100%', x: pushX }}
+      className="absolute inset-x-0 top-0 flex flex-col bg-[#FFFFFF] dark:bg-[#191919] shadow-[-10px_0_30px_rgba(0,0,0,0.14)] dark:shadow-[-12px_0_36px_rgba(0,0,0,0.5)]"
     >
       {content}
       {scrim}

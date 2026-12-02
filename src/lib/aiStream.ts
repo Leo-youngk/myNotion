@@ -78,7 +78,7 @@ export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandl
           }
         }
       }
-      if (!finished && !controller.signal.aborted) handlers.onDone(full.trim(), 0);
+      if (!finished && !controller.signal.aborted) handlers.onError('模型流提前中断，已保留收到的文本');
     } catch (err) {
       if (!controller.signal.aborted) handlers.onError(err instanceof Error ? err.message : '流式连接中断');
     }

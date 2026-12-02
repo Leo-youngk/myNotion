@@ -39,7 +39,7 @@ type TrayMode = 'none' | 'insert' | 'style';
 
 /**
  * Native Notion iOS 2-row Mobile Editing Keyboard Accessory Bar (Video 01:19-01:25, 01:39-01:40).
- * Sits cleanly above `--keyboard-offset` without stealing focus from the editor.
+ * Sits cleanly above the visible viewport edge without stealing focus from the editor.
  */
 export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   editor,
@@ -103,7 +103,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   return (
     <div
       className="sm:hidden fixed inset-x-0 z-30 bg-[#F7F7F5]/95 dark:bg-[#232321]/95 backdrop-blur-xl border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
-      style={{ bottom: 'calc(var(--keyboard-offset, 0px) + var(--safe-bottom))' }}
+      style={{ bottom: 'var(--safe-bottom)' }}
       onMouseDown={keepFocus}
     >
       {/* Optional compact sub-tray for '+' (Insert) or 'Aa' (Turn into) */}

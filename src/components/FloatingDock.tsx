@@ -2,7 +2,7 @@ import React, { memo } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Search } from 'lucide-react';
 import { NOTION_SPRINGS } from '../lib/motion';
-import { useVisualViewport } from '../lib/viewport';
+import { useKeyboardOpen } from '../lib/viewport';
 import type { RectLike } from './MobileOverlayShell';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 
@@ -21,11 +21,10 @@ export function rectOf(el: Element): RectLike {
 
 /**
  * Native Notion iOS floating 3-piece Liquid Glass dock (Video 00:00, 01:07, 01:52).
- * Owns its keyboard subscription so the rest of the app doesn't re-render while the
- * iOS keyboard animates.
+ * Only subscribes to keyboard visibility.
  */
 export const FloatingDock = memo(function FloatingDock({ composeLabel, onSearch, onAskAi, onCompose }: FloatingDockProps) {
-  const { isKeyboardOpen } = useVisualViewport();
+  const isKeyboardOpen = useKeyboardOpen();
 
   return (
     <AnimatePresence initial={false}>

@@ -1,11 +1,16 @@
-import { GoogleGenAI, type Content, type Part } from '@google/genai';
+
 import type {
+  AiUsage,
+  ContextScope,
   ModelOption,
   ProviderMetadata,
   ProviderProtocol,
   ToolReceipt,
 } from '../../src/types/workspace';
 import { validateSafeExternalUrl } from '../../src/lib/workspaceLogic';
+import type { AttachmentService } from '../files/attachments';
+import type { ProviderSetup } from '../db/seed';
+import { iterateSse, parseSseJson, parseToolArguments, ProviderStreamError, requestWithTimeout } from './sse';
 import type { WorkspaceStore } from '../db/store';
 import {
   ANTHROPIC_TOOLS_SCHEMA,
@@ -132,7 +137,7 @@ const PROVIDERS: ProviderDef[] = [
       const k = env('GEMINI_API_KEY');
       return k && k !== 'MY_GEMINI_API_KEY' ? k : undefined;
     },
-    baseUrl: () => 'generativelanguage.googleapis.com (服务端内置)',
+    baseUrl: () => env('GEMINI_BASE_URL') || 'https://generativelanguage.googleapis.com',
     models: () => parseModelList(process.env.GEMINI_MODELS, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']),
     vision: true,
     contextWindow: 1000000,
@@ -175,705 +180,480 @@ const PROVIDERS: ProviderDef[] = [
   },
 ];
 
-function getProviderDef(id: string): ProviderDef | undefined {
-  return PROVIDERS.find((p) => p.id === id);
-}
+export type ProviderOverrides = Record<string, ProviderSetup>;
+const processSessionId = 'mynotion-' + Math.random().toString(36).slice(2);
+const getProviderDef = (id: string) => PROVIDERS.find((provider) => provider.id === id);
 
-function isConfigured(p: ProviderDef): boolean {
-  return Boolean(p.apiKey());
-}
-
-/**
- * Returns non-secret provider metadata for /api/bootstrap and /settings.
- * Configured providers are listed first. Never returns API keys.
- */
-export function getProvidersMetadata(): ProviderMetadata[] {
-  const list = PROVIDERS.map((p): ProviderMetadata => {
-    const models: ModelOption[] = p.models().map((m) => ({
-      id: `${p.id}:${m}`,
-      providerId: p.id,
-      protocol: p.protocol,
-      modelName: m,
-      label: m,
-      capabilities: {
-        streaming: true,
-        tools: true,
-        structuredOutput: p.protocol !== 'openai_compatible',
-        vision: p.vision,
-        contextWindow: p.contextWindow,
-      },
-    }));
+export function getProvidersMetadata(overrides: ProviderOverrides = {}): ProviderMetadata[] {
+  return PROVIDERS.map((provider) => {
+    const setup = overrides[provider.id];
+    const endpoint = setup?.endpoint || provider.baseUrl();
+    const names = setup?.models?.length ? setup.models : provider.models();
     return {
-      id: p.id,
-      name: p.name,
-      protocol: p.protocol,
-      configured: isConfigured(p),
-      baseUrlDisplay: p.baseUrl() || '未配置服务端网关地址',
-      models,
-      envVarHint: p.envVarHint,
+      id: provider.id, name: provider.name, protocol: provider.protocol,
+      configured: Boolean((setup?.apiKey || provider.apiKey()) && endpoint),
+      baseUrlDisplay: endpoint || '未配置服务端网关地址',
+      envVarHint: provider.envVarHint,
+      models: names.map((modelName): ModelOption => {
+        const options = { ...setup, ...setup?.modelSettings?.[modelName] };
+        return ({
+        id: provider.id + ':' + modelName, providerId: provider.id, protocol: provider.protocol, modelName, label: modelName,
+        capabilities: { streaming: true, tools: options.tools !== false, structuredOutput: true,
+          vision: options.vision ?? provider.vision, contextWindow: options.contextWindow || provider.contextWindow },
+      }); }),
     };
   });
-  return list.sort((a, b) => Number(b.configured) - Number(a.configured));
 }
 
-export function resolveModelRef(
-  modelRef: string
-): { providerId: string; protocol: ProviderProtocol; modelName: string } | null {
-  if (!modelRef || !modelRef.includes(':')) return null;
-  const idx = modelRef.indexOf(':');
-  const providerId = modelRef.slice(0, idx);
-  const modelName = modelRef.slice(idx + 1).trim();
+export function resolveModelRef(modelRef: string) {
+  if (typeof modelRef !== 'string') return null;
+  const colon = modelRef.indexOf(':');
+  if (colon < 1) return null;
+  const providerId = modelRef.slice(0, colon);
   const def = getProviderDef(providerId);
-  if (!def || !modelName) return null;
+  const modelName = modelRef.slice(colon + 1).trim();
+  if (!def || !modelName || modelName.length > 256) return null;
   return { providerId, protocol: def.protocol, modelName };
 }
 
-/**
- * Returns the preferred modelRef if its provider is configured; otherwise the first
- * model of the first configured provider. Avoids "default model not configured" errors
- * on a fresh install without ever switching away from a working user choice.
- */
 export function pickEffectiveModelRef(preferred: string | null | undefined): string {
-  const resolved = preferred ? resolveModelRef(preferred) : null;
-  if (resolved) {
-    const def = getProviderDef(resolved.providerId);
-    if (def && isConfigured(def)) return preferred as string;
-  }
-  for (const p of PROVIDERS) {
-    if (isConfigured(p)) {
-      const first = p.models()[0];
-      if (first) return `${p.id}:${first}`;
-    }
-  }
-  return preferred || 'deepseek:deepseek-chat';
+  return preferred || '';
 }
 
-interface ResolvedEndpoint {
+interface Endpoint {
   def: ProviderDef;
-  modelName: string;
-  apiKey: string;
-  baseUrl: string; // validated + normalized (no trailing slash); empty for gemini
+  model: string;
+  key: string;
+  base: string;
+  setup?: ProviderSetup;
 }
 
-function resolveEndpoint(modelRef: string): ResolvedEndpoint {
+function endpoint(modelRef: string, overrides: ProviderOverrides = {}): Endpoint {
   const resolved = resolveModelRef(modelRef);
-  if (!resolved) {
-    throw new Error('请先选择一个有效模型后再发送。');
-  }
+  if (!resolved) throw new Error('请先选择一个有效的 AI 模型');
   const def = getProviderDef(resolved.providerId)!;
-  const apiKey = def.apiKey();
-  if (!apiKey) {
-    throw new Error(`当前选择的「${def.name}」尚未在服务端配置 ${def.envVarHint}，不会静默切换模型。请配置密钥或切换到已就绪的模型。`);
-  }
-  if (def.protocol === 'gemini') {
-    return { def, modelName: resolved.modelName, apiKey, baseUrl: '' };
-  }
-  const urlCheck = validateSafeExternalUrl(def.baseUrl());
-  if (!urlCheck.ok || !urlCheck.normalized) {
-    throw new Error(`服务端网关地址不合法：${urlCheck.reason}`);
-  }
-  return { def, modelName: resolved.modelName, apiKey, baseUrl: urlCheck.normalized };
+  const setup = { ...overrides[def.id], ...overrides[def.id]?.modelSettings?.[resolved.modelName] };
+  const key = setup?.apiKey || def.apiKey();
+  if (!key) throw new Error('当前选择的「' + def.name + '」尚未配置服务端密钥');
+  const config = validateSafeExternalUrl(setup?.endpoint || def.baseUrl());
+  if (!config.ok || !config.normalized) throw new Error('当前模型网关地址无效');
+  return { def, model: resolved.modelName.replace(/^models\//, ''), base: config.normalized, key, setup };
 }
 
-const geminiClients = new Map<string, GoogleGenAI>();
-function getGeminiClient(apiKey: string): GoogleGenAI {
-  let client = geminiClients.get(apiKey);
-  if (!client) {
-    client = new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
-    geminiClients.set(apiKey, client);
-  }
-  return client;
+export function assertModelReady(modelRef: string, overrides?: ProviderOverrides) { endpoint(modelRef, overrides); }
+export function isKnownProvider(id: string): boolean { return Boolean(getProviderDef(id)); }
+
+function headers(ep: Endpoint, sessionId?: string): Record<string, string> {
+  const common = { 'Content-Type': 'application/json', Accept: 'text/event-stream', 'User-Agent': 'myNotion/2.0' };
+  if (ep.def.protocol === 'gemini') return { ...common, 'x-goog-api-key': ep.key };
+  if (ep.def.protocol === 'anthropic') return { ...common, 'x-api-key': ep.key, 'anthropic-version': '2023-06-01' };
+  return { ...common, Authorization: 'Bearer ' + ep.key, ...(ep.def.id === 'opencode_go' ? { 'x-opencode-session': sessionId || processSessionId } : {}) };
 }
 
-const PROCESS_SESSION_ID = `mynotion-${Math.random().toString(36).slice(2, 10)}`;
-const USER_AGENT = 'myNotion/1.0';
+const anthropicPath = (base: string, path: string) => (base.endsWith('/v1') ? base : base + '/v1') + path;
+const geminiPath = (base: string, path: string) => (/\/v1(?:beta)?$/.test(base) ? base : base + '/v1beta') + path;
 
-function openAiHeaders(ep: ResolvedEndpoint, sessionId?: string): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${ep.apiKey}`,
-    'User-Agent': USER_AGENT,
+async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string): Promise<Response> {
+  const controller = new AbortController();
+  const linked = AbortSignal.any([signal, controller.signal]);
+  try {
+    const response = await requestWithTimeout(providerFetch(ep.def, url, {
+      method: body === undefined ? 'GET' : 'POST',
+      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: headers(ep, sessionId), redirect: 'manual', signal: linked,
+    }), signal, 30_000, '模型接口连接超时');
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      const retry = response.headers.get('Retry-After');
+      const retryAfter = retry ? (/^\d+(?:\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : undefined;
+      const hint = response.status === 429 ? '，请求频率已达到上游限制' : response.status === 401 || response.status === 403 ? '，请检查模型权限和密钥' : '';
+      throw Object.assign(new Error('模型接口返回 HTTP ' + response.status + hint), { status: response.status, retryAfter });
+    }
+    return response;
+  } catch (error) {
+    controller.abort();
+    throw error;
+  }
+}
+
+async function retryConnect(request: () => Promise<Response>, signal: AbortSignal, retries: number): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await request(); }
+    catch (error) {
+      const { status, retryAfter } = error as { status?: number; retryAfter?: number };
+      const delay = retryAfter === undefined || !Number.isFinite(retryAfter) ? (500 + Math.random() * 200) * 2 ** attempt : Math.max(0, retryAfter);
+      const transient = status === 429 || (status !== undefined && status >= 500) || error instanceof TypeError;
+      if (signal.aborted || !transient || attempt >= retries || delay > 45_000) throw error;
+      await requestWithTimeout(new Promise<void>((resolve) => setTimeout(resolve, delay)), signal, delay + 1000, '等待重试超时');
+    }
+  }
+}
+
+export async function listProviderModels(providerId: string, overrides: ProviderOverrides = {}): Promise<string[]> {
+  const ep = endpoint(providerId + ':discovery', overrides);
+  const url = ep.def.protocol === 'gemini' ? geminiPath(ep.base, '/models?pageSize=100')
+    : ep.def.protocol === 'anthropic' ? anthropicPath(ep.base, '/models?limit=100') : ep.base + '/models';
+  const signal = AbortSignal.timeout(20_000);
+  const response = await connect(ep, url, undefined, signal);
+  const data = await requestWithTimeout(response.json(), signal, 15_000, '获取模型列表超时') as {
+    data?: { id?: string }[]; models?: { name?: string; supportedGenerationMethods?: string[] }[];
   };
-  if (ep.def.id === 'openrouter') {
-    headers['HTTP-Referer'] = 'http://localhost';
-    headers['X-Title'] = 'myNotion';
-  }
-  if (ep.def.id === 'opencode_go') {
-    // OpenCode Go routes and caches prompts per conversation; it rejects requests without this.
-    headers['x-opencode-session'] = sessionId || PROCESS_SESSION_ID;
-  }
-  return headers;
+  return [...new Set(ep.def.protocol === 'gemini'
+    ? (data.models || []).filter((model) => model.supportedGenerationMethods?.includes('generateContent')).map((model) => model.name?.replace(/^models\//, ''))
+    : (data.data || []).map((model) => model.id))].filter((value): value is string => Boolean(value));
 }
 
-function anthropicHeaders(ep: ResolvedEndpoint, sessionId?: string): Record<string, string> {
-  return {
-    'Content-Type': 'application/json',
-    'x-api-key': ep.apiKey,
-    'anthropic-version': '2023-06-01',
-    'User-Agent': USER_AGENT,
-    ...(ep.def.id === 'opencode_go' ? { 'x-opencode-session': sessionId || PROCESS_SESSION_ID } : {}),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Connection test
-// ---------------------------------------------------------------------------
-
-export async function testProviderConnection(providerId: string): Promise<ProviderTestResult> {
-  const start = Date.now();
+export async function testProviderConnection(providerId: string, overrides: ProviderOverrides = {}, modelRef?: string): Promise<ProviderTestResult> {
   const def = getProviderDef(providerId);
-  if (!def) {
-    return { ok: false, protocol: 'openai_compatible', latencyMs: 0, message: '不支持的服务商' };
-  }
-  const apiKey = def.apiKey();
-  if (!apiKey) {
-    return {
-      ok: false,
-      protocol: def.protocol,
-      latencyMs: 0,
-      message: `服务端未检测到 ${def.envVarHint}`,
-    };
-  }
+  const start = Date.now();
+  const protocol = def?.protocol || 'openai_compatible';
   try {
-    if (def.protocol === 'gemini') {
-      const ai = getGeminiClient(apiKey);
-      const model = def.models()[0];
-      const res = await ai.models.generateContent({ model, contents: 'Reply with OK only.' });
-      return {
-        ok: Boolean(res.text),
-        protocol: 'gemini',
-        latencyMs: Date.now() - start,
-        message: 'Gemini 原生协议连接成功',
-        detectedModels: def.models(),
-        capabilities: { streaming: true, tools: true, vision: true },
-      };
-    }
-    const ep = resolveEndpoint(`${def.id}:${def.models()[0] || 'test'}`);
-    const url = def.protocol === 'anthropic' ? `${ep.baseUrl}/v1/models` : `${ep.baseUrl}/models`;
-    const resp = await providerFetch(def, url, {
-      method: 'GET',
-      headers: def.protocol === 'anthropic' ? anthropicHeaders(ep) : openAiHeaders(ep),
-      redirect: 'manual',
-      signal: AbortSignal.timeout(10000),
+    const detectedModels = await listProviderModels(providerId, overrides).catch(() => []);
+    const selected = modelRef || providerId + ':' + (overrides[providerId]?.models?.[0] || detectedModels[0] || def?.models()[0] || '');
+    if (resolveModelRef(selected)?.providerId !== providerId) throw new Error('请选择要验证的服务商模型');
+    await streamCompletion({
+      modelRef: selected, overrides, system: 'Reply with OK.',
+      messages: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(35_000),
+      maxTokens: 64, onDelta: () => {}, fast: true,
     });
-    if (!resp.ok) {
-      return {
-        ok: false,
-        protocol: def.protocol,
-        latencyMs: Date.now() - start,
-        message: `接口返回 HTTP ${resp.status}（请检查密钥或接口地址）`,
-      };
-    }
-    const json = (await resp.json().catch(() => ({}))) as { data?: { id: string }[] };
-    const models = Array.isArray(json.data) ? json.data.slice(0, 12).map((m) => m.id) : [];
-    return {
-      ok: true,
-      protocol: def.protocol,
-      latencyMs: Date.now() - start,
-      message: models.length > 0 ? `连接成功，探测到 ${models.length}+ 个模型` : '连接成功',
-      detectedModels: models,
-      capabilities: { streaming: true, tools: true, vision: def.vision },
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '网络请求失败';
-    return { ok: false, protocol: def.protocol, latencyMs: Date.now() - start, message: `连接失败：${msg}` };
+    return { ok: true, protocol, latencyMs: Date.now() - start, message: '已收到所选模型的完整流式回复', detectedModels };
+  } catch (error) {
+    return { ok: false, protocol, latencyMs: Date.now() - start, message: error instanceof Error ? error.message : '模型验证失败' };
   }
 }
 
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
-
-function isRetryableUpstreamError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  const status = (err as { status?: number })?.status;
-  if (status === 429 || (typeof status === 'number' && status >= 500 && status < 600)) {
-    return true;
-  }
-  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT|fetch failed)\b/i.test(msg);
-}
-
-/**
- * Bounded exponential backoff retry BEFORE first token/tool execution only.
- * Never replays after any chunk or tool mutation has started.
- */
-async function withPreFirstTokenRetry<T>(fn: () => Promise<T>, signal: AbortSignal, maxRetries = 2): Promise<T> {
-  let attempt = 0;
-  while (true) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (signal.aborted || attempt >= maxRetries || !isRetryableUpstreamError(err)) {
-        throw err;
-      }
-      const delayMs = 500 * Math.pow(2, attempt);
-      attempt += 1;
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, delayMs);
-        signal.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer);
-            reject(new Error('请求已取消'));
-          },
-          { once: true }
-        );
-      });
-    }
-  }
-}
-
-async function postStreaming(ep: ResolvedEndpoint, url: string, headers: Record<string, string>, body: unknown, signal: AbortSignal): Promise<Response> {
-  const r = await providerFetch(ep.def, url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    redirect: 'manual',
-    signal,
-  });
-  if (!r.ok || !r.body) {
-    const errText = await r.text().catch(() => '');
-    const e = new Error(`上游模型接口返回 HTTP ${r.status}${errText ? `: ${errText.slice(0, 240)}` : ''}`) as Error & {
-      status?: number;
-    };
-    e.status = r.status;
-    throw e;
-  }
-  return r;
-}
-
-/** Iterates `data:` payloads of an SSE response body. */
-async function* iterateSseData(resp: Response, signal: AbortSignal): AsyncGenerator<string> {
-  const reader = resp.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  try {
-    while (!signal.aborted) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        yield payload;
-      }
-    }
-  } finally {
-    reader.cancel().catch(() => {});
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Plain streaming completion (no tools) — used by inline AI editing
-// ---------------------------------------------------------------------------
-
+export interface ModelImage { mimeType: string; base64: string }
+interface ModelMessage { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }
 export interface StreamCompletionParams {
   modelRef: string;
+  overrides?: ProviderOverrides;
   system: string;
-  messages: { role: 'user' | 'assistant'; content: string }[];
+  messages: ModelMessage[];
   signal: AbortSignal;
-  /** Prefer latency over depth: turns off "thinking" on models that support toggling it. */
   fast?: boolean;
-  /** Stable per-conversation id (used by OpenCode Go for routing/caching). */
   sessionId?: string;
   onDelta: (chunk: string) => void;
   maxTokens?: number;
   temperature?: number;
 }
 
-/**
- * Extra request fields that skip the reasoning phase. Measured on OpenCode Go deepseek-v4.1-flash:
- * first token ~1.6s with thinking disabled vs ~2.6-3.5s with it on.
- */
-function fastModeBody(ep: ResolvedEndpoint): Record<string, unknown> {
-  if (/deepseek|glm|kimi/i.test(ep.modelName) && ep.def.id !== 'deepseek') {
-    return { thinking: { type: 'disabled' } };
-  }
-  return {};
-}
-
-export async function streamCompletion(params: StreamCompletionParams): Promise<string> {
-  const ep = resolveEndpoint(params.modelRef);
-  let full = '';
-  const emit = (t: string) => {
-    if (!t) return;
-    full += t;
-    params.onDelta(t);
-  };
-
-  if (ep.def.protocol === 'gemini') {
-    const ai = getGeminiClient(ep.apiKey);
-    const stream = await withPreFirstTokenRetry(
-      () =>
-        ai.models.generateContentStream({
-          model: ep.modelName,
-          contents: params.messages.map((m) => ({
-            role: m.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: m.content }],
-          })),
-          config: {
-            systemInstruction: params.system,
-            temperature: params.temperature,
-            maxOutputTokens: params.maxTokens,
-            abortSignal: params.signal,
-          },
-        }),
-      params.signal
-    );
-    for await (const chunk of stream) {
-      if (params.signal.aborted) break;
-      if (chunk.text) emit(chunk.text);
-    }
-    return full;
-  }
-
-  if (ep.def.protocol === 'anthropic') {
-    const resp = await withPreFirstTokenRetry(
-      () =>
-        postStreaming(
-          ep,
-          `${ep.baseUrl}/v1/messages`,
-          anthropicHeaders(ep, params.sessionId),
-          {
-            model: ep.modelName,
-            max_tokens: params.maxTokens ?? 2048,
-            temperature: params.temperature,
-            system: params.system,
-            messages: params.messages,
-            stream: true,
-          },
-          params.signal
-        ),
-      params.signal
-    );
-    for await (const payload of iterateSseData(resp, params.signal)) {
-      try {
-        const ev = JSON.parse(payload) as { type?: string; delta?: { type?: string; text?: string }; error?: { message?: string } };
-        if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) emit(ev.delta.text);
-        if (ev.type === 'error') throw new Error(ev.error?.message || 'Anthropic 流式输出错误');
-      } catch (err) {
-        if (err instanceof SyntaxError) continue;
-        throw err;
-      }
-    }
-    return full;
-  }
-
-  // OpenAI / OpenAI-compatible
-  const resp = await withPreFirstTokenRetry(
-    () =>
-      postStreaming(
-        ep,
-        `${ep.baseUrl}/chat/completions`,
-        openAiHeaders(ep, params.sessionId),
-        {
-          model: ep.modelName,
-          messages: [{ role: 'system', content: params.system }, ...params.messages],
-          stream: true,
-          ...(params.maxTokens ? { max_tokens: params.maxTokens } : {}),
-          ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
-          ...(params.fast ? fastModeBody(ep) : {}),
-        },
-        params.signal
-      ),
-    params.signal
-  );
-  for await (const payload of iterateSseData(resp, params.signal)) {
-    try {
-      const parsed = JSON.parse(payload) as { choices?: { delta?: { content?: string } }[] };
-      const text = parsed.choices?.[0]?.delta?.content;
-      if (text) emit(text);
-    } catch {
-      // ignore keepalive / malformed chunk
-    }
-  }
-  return full;
-}
-
-// ---------------------------------------------------------------------------
-// Agent turn (streaming + multi-step tool calling)
-// ---------------------------------------------------------------------------
-
-export interface AgentRunCallbacks {
-  onDelta: (chunk: string) => void;
-  onToolStart: (toolName: string) => void;
+interface AgentRunCallbacks {
+  onDelta: (text: string) => void;
+  onToolStart: (name: string) => void;
   onToolResult: (receipt: ToolReceipt) => void;
-  onConfirmationRequired: (receipt: ToolReceipt) => void;
+  onUsage?: (usage: AiUsage) => void;
 }
 
 export interface RunAgentTurnParams {
   store: WorkspaceStore;
   runId: string;
   modelRef: string;
+  overrides?: ProviderOverrides;
   systemInstruction: string;
-  history: { role: 'user' | 'assistant'; content: string }[];
+  history: ModelMessage[];
+  userInstruction: string;
+  scope: ContextScope;
+  threadId: string;
   signal: AbortSignal;
   sessionId?: string;
   callbacks: AgentRunCallbacks;
+  toolRoundBudget?: number;
+  resumeFrom?: string;
+  attachments?: AttachmentService;
 }
 
-const MAX_TOOL_ROUNDS = 8;
-
-export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[] }> {
-  const ep = resolveEndpoint(params.modelRef);
-  if (ep.def.protocol === 'gemini') return runGeminiTurn(params, ep);
-  if (ep.def.protocol === 'anthropic') return runAnthropicTurn(params, ep);
-  return runOpenAICompatibleTurn(params, ep);
+type Json = Record<string, unknown>;
+interface ToolCall { id: string; name: string; args: Record<string, unknown> }
+interface Round {
+  text: string;
+  calls: ToolCall[];
+  appendResults: (outputs: Json[]) => void;
+  usage?: AiUsage;
 }
 
-function execTool(params: RunAgentTurnParams, name: string, args: Record<string, unknown>, receipts: ToolReceipt[]) {
-  params.callbacks.onToolStart(name);
-  const exec = executeWorkspaceTool(params.store, name, args, { runId: params.runId });
-  receipts.push(exec.receipt);
-  if (exec.receipt.status === 'pending_confirmation') {
-    params.callbacks.onConfirmationRequired(exec.receipt);
-  } else {
-    params.callbacks.onToolResult(exec.receipt);
+interface ProtocolOptions {
+  system: string;
+  history: ModelMessage[];
+  signal: AbortSignal;
+  sessionId?: string;
+  maxTokens?: number;
+  temperature?: number;
+  fast?: boolean;
+  tools: boolean;
+  onDelta: (text: string) => void;
+}
+
+export async function streamCompletion(params: StreamCompletionParams): Promise<string> {
+  const ep = endpoint(params.modelRef, params.overrides);
+  const send = protocol(ep, { ...params, history: params.messages, tools: false });
+  const round = await send(0);
+  if (!round.text.trim()) throw new ProviderStreamError('模型返回了空白回复');
+  return round.text;
+}
+
+function addUsage(total: AiUsage | undefined, usage: AiUsage): AiUsage {
+  const merged = { ...total };
+  for (const key of ['inputTokens', 'outputTokens', 'cachedTokens'] as const) {
+    if (usage[key] !== undefined) merged[key] = (merged[key] ?? 0) + usage[key]!;
   }
-  return exec;
+  return merged;
 }
 
-async function runGeminiTurn(params: RunAgentTurnParams, ep: ResolvedEndpoint) {
-  const ai = getGeminiClient(ep.apiKey);
-  const contents: Content[] = params.history.map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
+export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[]; usage?: AiUsage }> {
+  const ep = endpoint(params.modelRef, params.overrides);
+  const send = protocol(ep, { ...params, system: params.systemInstruction, tools: ep.setup?.tools !== false, onDelta: params.callbacks.onDelta });
   const receipts: ToolReceipt[] = [];
+  const attempts = new Map<string, number>();
+  const budget = Math.min(100, Math.max(1, params.toolRoundBudget ?? 36));
   let fullText = '';
-
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    if (params.signal.aborted) break;
-    const stream = await withPreFirstTokenRetry(
-      () =>
-        ai.models.generateContentStream({
-          model: ep.modelName,
-          contents,
-          config: {
-            systemInstruction: params.systemInstruction,
-            tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
-            abortSignal: params.signal,
-          },
-        }),
-      params.signal,
-      round === 0 ? 2 : 0
-    );
-
-    const modelParts: Part[] = [];
-    const functionCalls: { id?: string; name: string; args: Record<string, unknown> }[] = [];
-    for await (const chunk of stream) {
-      if (params.signal.aborted) break;
-      const candidateParts = chunk.candidates?.[0]?.content?.parts;
-      if (candidateParts) {
-        for (const p of candidateParts) {
-          modelParts.push(p);
-          if (p.functionCall?.name) {
-            functionCalls.push({
-              id: p.functionCall.id,
-              name: p.functionCall.name,
-              args: (p.functionCall.args as Record<string, unknown>) || {},
-            });
-          }
-        }
-      }
-      if (chunk.text) {
-        fullText += chunk.text;
-        params.callbacks.onDelta(chunk.text);
-      }
+  let usage: AiUsage | undefined;
+  let calls = 0;
+  for (let round = 0; round < budget; round++) {
+    params.signal.throwIfAborted();
+    const result = await send(round);
+    fullText += result.text;
+    if (result.usage) {
+      usage = addUsage(usage, result.usage);
+      params.callbacks.onUsage?.(usage);
     }
-    if (params.signal.aborted || functionCalls.length === 0) break;
-
-    contents.push({ role: 'model', parts: modelParts });
-    const responseParts: Part[] = [];
-    for (const fc of functionCalls) {
-      const exec = execTool(params, fc.name, fc.args, receipts);
-      responseParts.push({ functionResponse: { id: fc.id, name: fc.name, response: exec.modelOutput } });
+    if (!result.calls.length) {
+      if (!result.text.trim()) throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
+      const lastTool = receipts.at(-1);
+      if (lastTool?.status === 'error') throw new ProviderStreamError('最后一项工具操作未成功：' + lastTool.summary, true);
+      return { fullText, receipts, usage };
     }
-    contents.push({ role: 'user', parts: responseParts });
-  }
-  return { fullText, receipts };
-}
-
-async function runOpenAICompatibleTurn(params: RunAgentTurnParams, ep: ResolvedEndpoint) {
-  const messages: Record<string, unknown>[] = [
-    { role: 'system', content: params.systemInstruction },
-    ...params.history.map((m) => ({ role: m.role, content: m.content })),
-  ];
-  const receipts: ToolReceipt[] = [];
-  let fullText = '';
-
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    if (params.signal.aborted) break;
-    const resp = await withPreFirstTokenRetry(
-      () =>
-        postStreaming(
-          ep,
-          `${ep.baseUrl}/chat/completions`,
-          openAiHeaders(ep, params.sessionId),
-          { model: ep.modelName, messages, tools: OPENAI_TOOLS_SCHEMA, stream: true },
-          params.signal
-        ),
-      params.signal,
-      round === 0 ? 2 : 0
-    );
-
-    let roundText = '';
-    let roundReasoning = '';
-    const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>();
-    for await (const payload of iterateSseData(resp, params.signal)) {
-      try {
-        const parsed = JSON.parse(payload) as {
-          choices?: {
-            delta?: {
-              content?: string;
-              reasoning_content?: string;
-              tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[];
-            };
-          }[];
-        };
-        const delta = parsed.choices?.[0]?.delta;
-        if (delta?.content) {
-          roundText += delta.content;
-          fullText += delta.content;
-          params.callbacks.onDelta(delta.content);
-        }
-        if (delta?.reasoning_content) roundReasoning += delta.reasoning_content;
-        if (delta?.tool_calls) {
-          for (const tc of delta.tool_calls) {
-            const curr = toolCallMap.get(tc.index) || { id: tc.id || `call_${tc.index}`, name: '', arguments: '' };
-            if (tc.id) curr.id = tc.id;
-            if (tc.function?.name) curr.name += tc.function.name;
-            if (tc.function?.arguments) curr.arguments += tc.function.arguments;
-            toolCallMap.set(tc.index, curr);
-          }
-        }
-      } catch {
-        // ignore keepalive / malformed chunk
-      }
-    }
-
-    if (toolCallMap.size === 0 || params.signal.aborted) break;
-
-    const toolCalls = Array.from(toolCallMap.values());
-    messages.push({
-      role: 'assistant',
-      content: roundText || null,
-      // DeepSeek thinking mode requires reasoning_content to be echoed back inside a tool-call turn.
-      ...(roundReasoning ? { reasoning_content: roundReasoning } : {}),
-      tool_calls: toolCalls.map((tc) => ({
-        id: tc.id,
-        type: 'function',
-        function: { name: tc.name, arguments: tc.arguments },
-      })),
-    });
-    if (roundText && !roundText.endsWith('\n')) {
+    if (result.text && !result.text.endsWith('\n')) {
       fullText += '\n\n';
       params.callbacks.onDelta('\n\n');
     }
-
-    for (const tc of toolCalls) {
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(tc.arguments || '{}') as Record<string, unknown>;
-      } catch {
-        parsedArgs = {};
-      }
-      const exec = execTool(params, tc.name, parsedArgs, receipts);
-      messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(exec.modelOutput) });
+    const results: Json[] = [];
+    for (const call of result.calls) {
+      params.signal.throwIfAborted();
+      const signature = JSON.stringify([call.name, call.args]);
+      const repeated = (attempts.get(signature) ?? 0) + 1;
+      attempts.set(signature, repeated);
+      calls += 1;
+      if (repeated > 3 || calls > budget * 5) throw new ProviderStreamError('任务已保存进度，重复调用或工具预算达到上限', true);
+      params.callbacks.onToolStart(call.name);
+      const output = await executeWorkspaceTool(params.store, call.name, call.args, {
+        runId: params.runId, toolCallId: round + ':' + call.id,
+        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal,
+      });
+      receipts.push(output.receipt);
+      params.callbacks.onToolResult(output.receipt);
+      results.push(output.modelOutput);
     }
+    result.appendResults(results);
   }
-  return { fullText, receipts };
+  throw new ProviderStreamError('工具轮次预算用完，已记录执行进度，可继续任务', true);
 }
 
-async function runAnthropicTurn(params: RunAgentTurnParams, ep: ResolvedEndpoint) {
-  const messages: Record<string, unknown>[] = params.history.map((m) => ({ role: m.role, content: m.content }));
-  const receipts: ToolReceipt[] = [];
-  let fullText = '';
+interface OpenAiEvent {
+  error?: { message?: string };
+  choices?: Array<{
+    finish_reason?: string | null;
+    delta?: { content?: string; reasoning_content?: string; tool_calls?: Array<{
+      index: number; id?: string; function?: { name?: string; arguments?: string };
+    }> };
+  }>;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number }; prompt_cache_hit_tokens?: number };
+}
+interface GeminiPart {
+  text?: string; thought?: boolean; thoughtSignature?: string;
+  functionCall?: { id?: string; name: string; args?: Json };
+}
+interface GeminiEvent {
+  error?: { message?: string };
+  promptFeedback?: { blockReason?: string };
+  candidates?: Array<{ finishReason?: string; content?: { parts?: GeminiPart[] } }>;
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; cachedContentTokenCount?: number };
+}
+interface AnthropicPart extends Json {
+  type: string;
+  id?: string; name?: string; input?: Json; text?: string; thinking?: string; signature?: string;
+}
+interface AnthropicEvent {
+  type: string; index?: number;
+  message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
+  content_block?: AnthropicPart;
+  delta?: { type?: string; text?: string; partial_json?: string; thinking?: string; signature?: string; stop_reason?: string };
+  usage?: { input_tokens?: number; output_tokens?: number };
+  error?: { message?: string };
+}
 
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    if (params.signal.aborted) break;
-    const resp = await withPreFirstTokenRetry(
-      () =>
-        postStreaming(
-          ep,
-          `${ep.baseUrl}/v1/messages`,
-          anthropicHeaders(ep, params.sessionId),
-          {
-            model: ep.modelName,
-            max_tokens: 8192,
-            system: params.systemInstruction,
-            tools: ANTHROPIC_TOOLS_SCHEMA,
-            messages,
-            stream: true,
-          },
-          params.signal
-        ),
-      params.signal,
-      round === 0 ? 2 : 0
-    );
+function protocol(ep: Endpoint, opts: ProtocolOptions): (round: number) => Promise<Round> {
+  if (ep.def.protocol === 'gemini') return geminiProtocol(ep, opts);
+  if (ep.def.protocol === 'anthropic') return anthropicProtocol(ep, opts);
+  return openAiProtocol(ep, opts);
+}
 
-    // Rebuild content blocks from the event stream
-    const blocks: { type: string; text?: string; id?: string; name?: string; input?: unknown; json?: string }[] = [];
-    for await (const payload of iterateSseData(resp, params.signal)) {
-      let ev: {
-        type?: string;
-        index?: number;
-        content_block?: { type: string; text?: string; id?: string; name?: string };
-        delta?: { type?: string; text?: string; partial_json?: string };
-        error?: { message?: string };
+function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
+  const messages: Json[] = [{ role: 'system', content: opts.system }, ...opts.history.map((message) => ({
+    role: message.role,
+    content: message.images?.length ? [
+      { type: 'text', text: message.content },
+      ...message.images.map(({ mimeType, base64 }) => ({ type: 'image_url', image_url: { url: 'data:' + mimeType + ';base64,' + base64 } })),
+    ] : message.content,
+  }))];
+  return async (round: number): Promise<Round> => {
+    const max = opts.maxTokens ?? ep.setup?.maxOutput;
+    const body: Json = {
+      model: ep.model, messages, stream: true,
+      ...(max ? { [ep.def.protocol === 'openai' ? 'max_completion_tokens' : 'max_tokens']: max } : {}),
+      ...(opts.temperature !== undefined && !/^(gpt-5|o[134])/.test(ep.model) ? { temperature: opts.temperature } : {}),
+      ...(opts.tools ? { tools: OPENAI_TOOLS_SCHEMA } : {}),
+      ...(ep.def.id === 'openai' || ep.def.id === 'openrouter' ? { stream_options: { include_usage: true } } : {}),
+      ...(ep.setup?.reasoning && ep.def.id === 'openai' ? { reasoning_effort: ep.setup.reasoning } : {}),
+      ...(opts.fast && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
+    };
+    const response = await retryConnect(() => connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
+    const calls = new Map<number, { id: string; name: string; raw: string }>();
+    let text = '', reasoning = '', stop = '', done = false;
+    let usage: AiUsage | undefined;
+    for await (const payload of iterateSse(response, opts.signal)) {
+      if (payload === '[DONE]') { done = true; break; }
+      const event = parseSseJson<OpenAiEvent>(payload);
+      if (event.error) throw new ProviderStreamError('兼容协议模型返回流式错误', Boolean(text));
+      if (event.usage) usage = {
+        inputTokens: event.usage.prompt_tokens, outputTokens: event.usage.completion_tokens,
+        cachedTokens: event.usage.prompt_tokens_details?.cached_tokens ?? event.usage.prompt_cache_hit_tokens,
       };
-      try {
-        ev = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-      if (ev.type === 'error') throw new Error(ev.error?.message || 'Anthropic 流式输出错误');
-      if (ev.type === 'content_block_start' && typeof ev.index === 'number' && ev.content_block) {
-        blocks[ev.index] = { ...ev.content_block, json: '' };
-      } else if (ev.type === 'content_block_delta' && typeof ev.index === 'number') {
-        const b = blocks[ev.index];
-        if (!b) continue;
-        if (ev.delta?.type === 'text_delta' && ev.delta.text) {
-          b.text = (b.text || '') + ev.delta.text;
-          fullText += ev.delta.text;
-          params.callbacks.onDelta(ev.delta.text);
-        } else if (ev.delta?.type === 'input_json_delta' && ev.delta.partial_json) {
-          b.json = (b.json || '') + ev.delta.partial_json;
-        }
+      const choice = event.choices?.[0];
+      if (choice?.finish_reason) stop = choice.finish_reason;
+      if (choice?.delta?.content) { text += choice.delta.content; opts.onDelta(choice.delta.content); }
+      if (choice?.delta?.reasoning_content) reasoning += choice.delta.reasoning_content;
+      for (const fragment of choice?.delta?.tool_calls || []) {
+        const call = calls.get(fragment.index) || { id: 'call_' + fragment.index, name: '', raw: '' };
+        if (fragment.id) call.id = fragment.id;
+        if (fragment.function?.name) call.name += fragment.function.name;
+        if (fragment.function?.arguments) call.raw += fragment.function.arguments;
+        calls.set(fragment.index, call);
       }
     }
+    opts.signal.throwIfAborted();
+    if (stop === 'length') throw new ProviderStreamError('已达到模型输出长度上限，可继续生成', true);
+    if (stop && stop !== 'stop' && stop !== 'tool_calls' && stop !== 'function_call') throw new ProviderStreamError('模型提前结束（' + stop + '）', Boolean(text));
+    if ((!stop && !done) || (calls.size && stop !== 'tool_calls' && stop !== 'function_call')) throw new ProviderStreamError('模型流在收到完成标记前断开', Boolean(text));
+    if (!calls.size && (stop === 'tool_calls' || stop === 'function_call')) throw new ProviderStreamError('模型未返回有效的工具请求', Boolean(text));
+    const toolCalls = [...calls.values()];
+    return {
+      text, usage, calls: toolCalls.map((call) => ({ id: call.id, name: call.name, args: parseToolArguments(call.raw) })),
+      appendResults(outputs) {
+        messages.push({ role: 'assistant', content: text || null, ...(reasoning ? { reasoning_content: reasoning } : {}),
+          tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.raw || '{}' } })) });
+        messages.push(...outputs.map((output, index) => ({ role: 'tool', tool_call_id: toolCalls[index].id, content: JSON.stringify(output) })));
+      },
+    };
+  };
+}
 
-    const toolUses = blocks.filter((b) => b && b.type === 'tool_use' && b.id && b.name);
-    if (toolUses.length === 0 || params.signal.aborted) break;
-
-    const assistantContent = blocks
-      .filter(Boolean)
-      .map((b) => {
-        if (b.type === 'tool_use') {
-          let input: unknown = {};
-          try {
-            input = b.json ? JSON.parse(b.json) : {};
-          } catch {
-            input = {};
-          }
-          b.input = input;
-          return { type: 'tool_use', id: b.id, name: b.name, input };
-        }
-        return { type: 'text', text: b.text || '' };
-      })
-      .filter((b) => b.type !== 'text' || (b as { text: string }).text);
-    messages.push({ role: 'assistant', content: assistantContent });
-
-    const toolResults: Record<string, unknown>[] = [];
-    for (const tu of toolUses) {
-      const exec = execTool(params, tu.name!, (tu.input as Record<string, unknown>) || {}, receipts);
-      toolResults.push({ type: 'tool_result', tool_use_id: tu.id, content: JSON.stringify(exec.modelOutput) });
+function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
+  const contents: Json[] = opts.history.map((message) => ({
+    role: message.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: message.content }, ...(message.images || []).map((image) => ({ inlineData: { mimeType: image.mimeType, data: image.base64 } }))],
+  }));
+  return async (round: number): Promise<Round> => {
+    const max = opts.maxTokens ?? ep.setup?.maxOutput;
+    const response = await retryConnect(() => connect(ep, geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse'), {
+      systemInstruction: { parts: [{ text: opts.system }] }, contents,
+      ...(opts.tools ? { tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }] } : {}),
+      generationConfig: {
+        ...(max ? { maxOutputTokens: max } : {}),
+        ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+      },
+    }, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
+    let text = '', stop = '';
+    let usage: AiUsage | undefined;
+    const parts: GeminiPart[] = [];
+    const toolCalls: { name: string; id?: string; args?: Json }[] = [];
+    for await (const payload of iterateSse(response, opts.signal)) {
+      const event = parseSseJson<GeminiEvent>(payload);
+      if (event.error || event.promptFeedback?.blockReason) throw new ProviderStreamError('Gemini 拒绝或中断了模型请求', Boolean(text));
+      const candidate = event.candidates?.[0];
+      if (candidate?.finishReason) stop = candidate.finishReason;
+      for (const part of candidate?.content?.parts ?? []) {
+        parts.push(part);
+        if (part.text && !part.thought) { text += part.text; opts.onDelta(part.text); }
+        if (part.functionCall) toolCalls.push(part.functionCall);
+      }
+      if (event.usageMetadata) {
+        const data = event.usageMetadata;
+        usage = {
+          inputTokens: data.promptTokenCount,
+          outputTokens: data.candidatesTokenCount === undefined && data.thoughtsTokenCount === undefined ? undefined : (data.candidatesTokenCount || 0) + (data.thoughtsTokenCount || 0),
+          cachedTokens: data.cachedContentTokenCount,
+        };
+      }
     }
-    messages.push({ role: 'user', content: toolResults });
-  }
-  return { fullText, receipts };
+    opts.signal.throwIfAborted();
+    if (stop === 'MAX_TOKENS') throw new ProviderStreamError('Gemini 已达到输出长度上限，可继续生成', true);
+    if (stop !== 'STOP') throw new ProviderStreamError(stop ? 'Gemini 提前结束（' + stop + '）' : 'Gemini 流在收到完成标记前断开', Boolean(text));
+    return {
+      text, usage,
+      calls: toolCalls.map((call, index) => ({ id: call.id || String(index), name: call.name, args: parseToolArguments(call.args) })),
+      appendResults(outputs) {
+        contents.push({ role: 'model', parts });
+        contents.push({ role: 'user', parts: outputs.map((output, index) => ({ functionResponse: { id: toolCalls[index].id, name: toolCalls[index].name, response: output } })) });
+      },
+    };
+  };
+}
+
+function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
+  const messages: Json[] = opts.history.map((message) => ({
+    role: message.role,
+    content: message.images?.length ? [{ type: 'text', text: message.content }, ...message.images.map((image) => ({
+      type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.base64 },
+    }))] : message.content,
+  }));
+  return async (round: number): Promise<Round> => {
+    const response = await retryConnect(() => connect(ep, anthropicPath(ep.base, '/messages'), {
+      model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192, system: opts.system,
+      messages, stream: true, ...(opts.tools ? { tools: ANTHROPIC_TOOLS_SCHEMA } : {}),
+      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+    }, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
+    const blocks: AnthropicPart[] = [];
+    const partial = new Map<number, string>();
+    let text = '', stop = '', done = false;
+    let usage: AiUsage | undefined;
+    for await (const payload of iterateSse(response, opts.signal)) {
+      const event = parseSseJson<AnthropicEvent>(payload);
+      if (event.type === 'error') throw new ProviderStreamError('Anthropic 返回流式错误', Boolean(text));
+      if (event.type === 'message_start' && event.message?.usage) {
+        const data = event.message.usage;
+        usage = { inputTokens: (data.input_tokens || 0) + (data.cache_read_input_tokens || 0) + (data.cache_creation_input_tokens || 0), cachedTokens: data.cache_read_input_tokens };
+      } else if (event.type === 'content_block_start' && event.index !== undefined && event.content_block) {
+        blocks[event.index] = { ...event.content_block };
+        if (event.content_block.text) { text += event.content_block.text; opts.onDelta(event.content_block.text); }
+      } else if (event.type === 'content_block_delta' && event.index !== undefined && event.delta) {
+        const block = blocks[event.index];
+        const delta = event.delta;
+        if (!block) throw new ProviderStreamError('Anthropic 流内容块顺序无效', Boolean(text));
+        if (delta.text) { block.text = (block.text || '') + delta.text; text += delta.text; opts.onDelta(delta.text); }
+        if (delta.partial_json) partial.set(event.index, (partial.get(event.index) || '') + delta.partial_json);
+        if (delta.thinking) block.thinking = (block.thinking || '') + delta.thinking;
+        if (delta.signature) block.signature = (block.signature || '') + delta.signature;
+      } else if (event.type === 'message_delta') {
+        stop = event.delta?.stop_reason || stop;
+        if (event.usage?.output_tokens !== undefined) usage = { ...usage, outputTokens: event.usage.output_tokens };
+      } else if (event.type === 'message_stop') {
+        done = true;
+        break;
+      }
+    }
+    opts.signal.throwIfAborted();
+    if (stop === 'max_tokens') throw new ProviderStreamError('Anthropic 已达到输出长度上限，可继续生成', true);
+    if (!done || !stop) throw new ProviderStreamError('Anthropic 流在收到完成标记前断开', Boolean(text));
+    if (!['end_turn', 'stop_sequence', 'tool_use'].includes(stop)) throw new ProviderStreamError('Anthropic 提前结束（' + stop + '）', Boolean(text));
+    const calls = blocks.flatMap((block, index) => {
+      if (block.type !== 'tool_use' || !block.id || !block.name) return [];
+      block.input = parseToolArguments(partial.get(index) || block.input);
+      return [{ id: block.id, name: block.name, args: block.input }];
+    });
+    if ((stop === 'tool_use') !== Boolean(calls.length)) throw new ProviderStreamError('Anthropic 工具调用不完整', Boolean(text));
+    return { text, usage, calls, appendResults(outputs) {
+      messages.push({ role: 'assistant', content: blocks });
+      messages.push({ role: 'user', content: outputs.map((output, index) => ({ type: 'tool_result', tool_use_id: calls[index].id, content: JSON.stringify(output), is_error: output.ok === false })) });
+    } };
+  };
 }
