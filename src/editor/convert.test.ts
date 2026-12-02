@@ -1,0 +1,109 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { blockNoteToBlocks, blocksToBlockNote, inlineToMarkdown, markdownToInline } from './convert';
+import type { Block } from '../types/workspace';
+import type { NotionBlock } from './schema';
+
+const roundTrip = (md: string) => inlineToMarkdown(markdownToInline(md));
+
+test('inline markdown round-trips through BlockNote inline content', () => {
+  const cases = [
+    '普通文本',
+    '这是**加粗**和*斜体*以及~~删除~~和`代码`',
+    '链接 [OpenAI](https://openai.com) 结束',
+    '引用页面 [[page-4000-weeks|四千周]] 之后',
+    '字面星号 \\* 与反引号 \\` 保留',
+  ];
+  for (const md of cases) {
+    assert.equal(roundTrip(md), md, md);
+  }
+  // Styled links normalize once (markers move inside the link) and then stay stable.
+  const nested = roundTrip('**加粗里有[链接](https://a.b)**');
+  assert.equal(nested, '**加粗里有**[**链接**](https://a.b)');
+  assert.equal(roundTrip(nested), nested);
+});
+
+test('markdownToInline parses mentions, links and styles', () => {
+  const items = markdownToInline('A **b** [[p1|页]] [x](https://x.y)');
+  assert.deepEqual(
+    items.map((i) => i.type),
+    ['text', 'text', 'text', 'pageMention', 'text', 'link']
+  );
+  const bold = items[1];
+  assert.ok(bold.type === 'text' && bold.styles.bold && bold.text === 'b');
+});
+
+test('unmatched markers stay literal text', () => {
+  assert.equal(inlineToMarkdown(markdownToInline('5 * 3 = 15')), '5 \\* 3 = 15');
+  assert.equal(markdownToInline('5 * 3 = 15').map((i) => (i.type === 'text' ? i.text : '')).join(''), '5 * 3 = 15');
+});
+
+test('workspace blocks survive a BlockNote round trip, including nesting and legacy toggles', () => {
+  const now = new Date().toISOString();
+  const mk = (id: string, type: Block['type'], content: string, props: Block['props'] = {}, parentBlockId: string | null = null, orderKey = 0): Block => ({
+    id,
+    pageId: 'p',
+    parentBlockId,
+    orderKey,
+    type,
+    content,
+    props,
+    updatedAt: now,
+  });
+  const blocks: Block[] = [
+    mk('b1', 'heading_1', '标题', {}, null, 1000),
+    mk('b2', 'bullet_list', '父项', {}, null, 2000),
+    mk('b3', 'bullet_list', '子项 **粗**', {}, 'b2', 3000),
+    mk('b4', 'todo', '待办', { checked: true }, null, 4000),
+    mk('b5', 'callout', '提示', { icon: '⚠️' }, null, 5000),
+    mk('b6', 'code', 'const a = 1;', { language: 'typescript' }, null, 6000),
+    mk('b7', 'table', '', { rows: [['A', 'B'], ['1', '2']] }, null, 7000),
+    mk('b8', 'toggle', '折叠', { details: '隐藏内容' }, null, 8000),
+    mk('b9', 'subpage', '子页面标题', { targetPageId: 'page-x' }, null, 9000),
+    mk('b10', 'divider', '', {}, null, 10000),
+  ];
+  const bn = blocksToBlockNote(blocks) as unknown as NotionBlock[];
+  // Simulate BlockNote filling ids/children for the generated legacy toggle child.
+  const normalize = (list: NotionBlock[]): NotionBlock[] =>
+    list.map((b, i) => ({
+      ...b,
+      id: b.id || `gen-${i}`,
+      props: (b as { props?: object }).props || {},
+      children: normalize(((b as { children?: NotionBlock[] }).children || []) as NotionBlock[]),
+    })) as NotionBlock[];
+  const back = blockNoteToBlocks(normalize(bn));
+
+  const byId = new Map(back.map((b) => [b.id, b]));
+  assert.equal(byId.get('b1')?.type, 'heading_1');
+  assert.equal(byId.get('b3')?.parentBlockId, 'b2');
+  assert.equal(byId.get('b3')?.content, '子项 **粗**');
+  assert.equal(byId.get('b4')?.props.checked, true);
+  assert.equal(byId.get('b5')?.props.icon, '⚠️');
+  assert.equal(byId.get('b6')?.content, 'const a = 1;');
+  assert.equal(byId.get('b6')?.props.language, 'typescript');
+  assert.deepEqual(byId.get('b7')?.props.rows, [['A', 'B'], ['1', '2']]);
+  assert.equal(byId.get('b9')?.props.targetPageId, 'page-x');
+  assert.equal(byId.get('b9')?.content, '子页面标题');
+  assert.equal(byId.get('b10')?.type, 'divider');
+  const toggleChild = back.find((b) => b.parentBlockId === 'b8');
+  assert.equal(toggleChild?.content, '隐藏内容');
+});
+
+test('colors are kept losslessly via props.rich while content stays plain markdown', () => {
+  const bn = [
+    {
+      id: 'x',
+      type: 'paragraph',
+      props: {},
+      content: [{ type: 'text', text: '红色', styles: { textColor: 'red' } }],
+      children: [],
+    },
+  ] as unknown as NotionBlock[];
+  const [b] = blockNoteToBlocks(bn);
+  assert.equal(b.content, '红色');
+  assert.ok(Array.isArray(b.props.rich));
+  assert.equal(b.props.richSrc, '红色');
+  const again = blocksToBlockNote([{ ...b, pageId: 'p', orderKey: 1, updatedAt: '' }]);
+  const content = (again[0] as { content: { styles: { textColor?: string } }[] }).content;
+  assert.equal(content[0].styles.textColor, 'red');
+});

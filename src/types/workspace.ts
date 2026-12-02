@@ -33,6 +33,11 @@ export interface BlockProps {
   caption?: string;
   targetPageId?: string; // For subpage or page link block
   align?: 'left' | 'center' | 'right';
+  textColor?: string;
+  backgroundColor?: string;
+  /** Lossless editor inline content; only valid while richSrc === content. */
+  rich?: unknown;
+  richSrc?: string;
 }
 
 export interface Block {
@@ -236,6 +241,7 @@ export interface BootstrapPayload {
   agents: PersonalAgent[];
   providers: ProviderMetadata[];
   defaultModelRef: string;
+  fastModelRef?: string;
 }
 
 export interface AgentRunEvent {

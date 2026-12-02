@@ -1,0 +1,445 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { TextSelection } from '@tiptap/pm/state';
+import { ArrowUp, Check, CornerDownLeft, RefreshCw, Square, Trash2, ArrowDownToLine } from 'lucide-react';
+import { streamInlineAi } from '../lib/aiStream';
+import { Markdown } from '../components/Markdown';
+import { NotionAiAvatar } from '../components/NotionIcons';
+import { EDIT_ACTIONS, WRITE_ACTIONS, type AiAction } from './aiActions';
+import { markdownToInline } from './convert';
+import type { NotionEditor } from './schema';
+
+export type AiTarget =
+  | { kind: 'inline'; blockId: string; from: number; to: number; text: string }
+  | { kind: 'blocks'; blockIds: string[]; text: string }
+  | { kind: 'cursor'; blockId: string; replaceEmpty: boolean };
+
+export interface AiSession {
+  id: number;
+  mode: 'edit' | 'write';
+  target: AiTarget;
+  /** Vertical offset (px) inside the editor wrapper where the panel should appear. */
+  top: number;
+  before: string;
+  after: string;
+}
+
+interface AiInlinePanelProps {
+  session: AiSession;
+  editor: NotionEditor;
+  pageTitle: string;
+  sessionKey: string;
+  isMobile: boolean;
+  onClose: () => void;
+  onApplied: (message: string) => void;
+}
+
+type Phase = 'prompt' | 'streaming' | 'result' | 'error';
+
+interface MenuItem {
+  key: string;
+  label: string;
+  icon: React.ReactNode;
+  hint?: string;
+  run: () => void;
+  danger?: boolean;
+}
+
+function applyResult(editor: NotionEditor, target: AiTarget, text: string, mode: 'replace' | 'below'): boolean {
+  const md = text.trim();
+  if (!md) return false;
+  if (target.kind === 'inline' && mode === 'replace') {
+    editor.focus();
+    editor.transact((tr) => {
+      const max = tr.doc.content.size;
+      const from = Math.min(target.from, max);
+      const to = Math.min(target.to, max);
+      tr.setSelection(TextSelection.create(tr.doc, from, to));
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    editor.insertInlineContent(markdownToInline(md.replace(/\s*\n+\s*/g, ' ')) as any);
+    return true;
+  }
+  const blocks = editor.tryParseMarkdownToBlocks(md);
+  if (blocks.length === 0) return false;
+  if (target.kind === 'inline') {
+    editor.insertBlocks(blocks, target.blockId, 'after');
+  } else if (target.kind === 'blocks') {
+    const existing = target.blockIds.filter((id) => editor.getBlock(id));
+    if (existing.length === 0) return false;
+    if (mode === 'replace') editor.replaceBlocks(existing, blocks);
+    else editor.insertBlocks(blocks, existing[existing.length - 1], 'after');
+  } else {
+    const blk = editor.getBlock(target.blockId);
+    if (!blk) {
+      const last = editor.document[editor.document.length - 1];
+      editor.insertBlocks(blocks, last, 'after');
+    } else if (target.replaceEmpty) {
+      editor.replaceBlocks([blk], blocks);
+    } else {
+      editor.insertBlocks(blocks, blk, 'after');
+    }
+  }
+  return true;
+}
+
+export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
+  session,
+  editor,
+  pageTitle,
+  sessionKey,
+  isMobile,
+  onClose,
+  onApplied,
+}) => {
+  const [phase, setPhase] = useState<Phase>('prompt');
+  const [input, setInput] = useState('');
+  const [result, setResult] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [prefer, setPrefer] = useState<'replace' | 'below'>('replace');
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<(() => void) | null>(null);
+  const instructionRef = useRef('');
+  const historyRef = useRef<{ role: 'user' | 'assistant'; content: string }[]>([]);
+  const pendingTextRef = useRef('');
+  const rafRef = useRef<number | null>(null);
+  const startedAtRef = useRef(0);
+
+  const isEdit = session.mode === 'edit';
+  const inlineOnly = session.target.kind === 'inline';
+  const selectionText = session.target.kind === 'cursor' ? '' : session.target.text;
+
+  useEffect(() => {
+    inputRef.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+    return () => {
+      abortRef.current?.();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const run = useCallback(
+    (instruction: string, history: { role: 'user' | 'assistant'; content: string }[]) => {
+      abortRef.current?.();
+      instructionRef.current = instruction;
+      historyRef.current = history;
+      setPhase('streaming');
+      setError(null);
+      setResult('');
+      setActiveIndex(0);
+      pendingTextRef.current = '';
+      startedAtRef.current = performance.now();
+      abortRef.current = streamInlineAi(
+        {
+          mode: session.mode,
+          instruction,
+          selection: selectionText || undefined,
+          inlineOnly,
+          pageTitle,
+          before: session.before,
+          after: session.after,
+          history,
+          sessionId: `inline-${sessionKey}`,
+        },
+        {
+          onDelta: (_d, full) => {
+            pendingTextRef.current = full;
+            if (rafRef.current === null) {
+              rafRef.current = requestAnimationFrame(() => {
+                rafRef.current = null;
+                setResult(pendingTextRef.current);
+              });
+            }
+          },
+          onDone: (finalText) => {
+            if (rafRef.current !== null) {
+              cancelAnimationFrame(rafRef.current);
+              rafRef.current = null;
+            }
+            setElapsedMs(performance.now() - startedAtRef.current);
+            setResult(finalText);
+            setPhase(finalText.trim() ? 'result' : 'error');
+            if (!finalText.trim()) setError('AI 没有返回内容，请换个说法重试');
+            abortRef.current = null;
+            requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+          },
+          onError: (msg) => {
+            setError(msg);
+            setPhase('error');
+            abortRef.current = null;
+          },
+        }
+      );
+    },
+    [session, selectionText, inlineOnly, pageTitle, sessionKey]
+  );
+
+  const startAction = (action: AiAction) => {
+    if (action.needsInput) {
+      setInput(action.label);
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+      return;
+    }
+    setPrefer(action.insertBelow ? 'below' : 'replace');
+    setInput('');
+    run(action.prompt, []);
+  };
+
+  const submitInput = () => {
+    const text = input.trim();
+    if (!text) return;
+    if (phase === 'result' && result) {
+      // Follow-up refinement on the current draft.
+      setInput('');
+      run(instructionRef.current, [...historyRef.current, { role: 'assistant', content: result }, { role: 'user', content: text }]);
+      return;
+    }
+    // Free-form instruction; expand "头脑风暴：xxx" style prefills into the full prompt.
+    const prefill = WRITE_ACTIONS.find((a) => a.needsInput && text.startsWith(a.label));
+    const instruction = prefill ? `${prefill.prompt}${text.slice(prefill.label.length).trim()}` : text;
+    setPrefer('replace');
+    setInput('');
+    run(instruction, []);
+  };
+
+  const stop = () => {
+    abortRef.current?.();
+    abortRef.current = null;
+    setResult(pendingTextRef.current);
+    setPhase(pendingTextRef.current.trim() ? 'result' : 'prompt');
+  };
+
+  const accept = (mode: 'replace' | 'below') => {
+    const ok = applyResult(editor, session.target, result, mode);
+    if (ok) {
+      onApplied(mode === 'replace' && isEdit ? '已替换选区' : '已插入 AI 内容');
+      onClose();
+    }
+  };
+
+  const retry = () => run(instructionRef.current, [...historyRef.current, { role: 'assistant', content: result }]);
+
+  const suggestions = useMemo(() => {
+    const base = isEdit ? EDIT_ACTIONS : WRITE_ACTIONS;
+    const q = input.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((a) => a.label.toLowerCase().includes(q) || a.group.includes(q));
+  }, [isEdit, input]);
+
+  const menu: MenuItem[] = useMemo(() => {
+    if (phase === 'result') {
+      const items: MenuItem[] = [];
+      const primaryBelow = !isEdit || prefer === 'below';
+      if (isEdit) {
+        const replaceItem: MenuItem = { key: 'replace', label: '替换选区', icon: <Check className="w-4 h-4" />, hint: '↵', run: () => accept('replace') };
+        const belowItem: MenuItem = { key: 'below', label: '插入到下方', icon: <ArrowDownToLine className="w-4 h-4" />, run: () => accept('below') };
+        items.push(...(primaryBelow ? [{ ...belowItem, hint: '↵' }, { ...replaceItem, hint: undefined }] : [replaceItem, belowItem]));
+      } else {
+        items.push({ key: 'insert', label: '完成', icon: <Check className="w-4 h-4" />, hint: '↵', run: () => accept('replace') });
+      }
+      items.push({ key: 'retry', label: '重试', icon: <RefreshCw className="w-4 h-4" />, run: retry });
+      items.push({ key: 'discard', label: '丢弃', icon: <Trash2 className="w-4 h-4" />, run: onClose, danger: true });
+      return items;
+    }
+    if (phase === 'prompt') {
+      return suggestions.map((a) => ({
+        key: a.id,
+        label: a.label,
+        icon: <span className="w-4 text-center">{a.icon}</span>,
+        run: () => startAction(a),
+      }));
+    }
+    return [];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, suggestions, isEdit, prefer, result]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [phase, input]);
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (phase === 'streaming') stop();
+      else onClose();
+      return;
+    }
+    if (e.key === 'ArrowDown' && menu.length > 0) {
+      e.preventDefault();
+      setActiveIndex((i) => (i + 1) % menu.length);
+      return;
+    }
+    if (e.key === 'ArrowUp' && menu.length > 0) {
+      e.preventDefault();
+      setActiveIndex((i) => (i - 1 + menu.length) % menu.length);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (input.trim() && !(phase === 'prompt' && input.trim() && suggestions.length > 0 && activeIndex > 0)) {
+        submitInput();
+      } else if (menu[activeIndex]) {
+        menu[activeIndex].run();
+      }
+    }
+  };
+
+  // Close on outside click only while nothing has been generated yet.
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (phase !== 'prompt' && phase !== 'error') return;
+      if (panelRef.current && !panelRef.current.contains(e.target as Node)) onClose();
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [phase, onClose]);
+
+  const groups = useMemo(() => {
+    if (phase !== 'prompt') return null;
+    const out: { group: string; items: { item: MenuItem; index: number }[] }[] = [];
+    menu.forEach((item, index) => {
+      const g = suggestions[index]?.group || '';
+      let bucket = out.find((x) => x.group === g);
+      if (!bucket) {
+        bucket = { group: g, items: [] };
+        out.push(bucket);
+      }
+      bucket.items.push({ item, index });
+    });
+    return out;
+  }, [phase, menu, suggestions]);
+
+  const placeholder =
+    phase === 'result' ? '告诉 AI 接下来怎么改…' : isEdit ? '让 AI 编辑选中内容…' : '让 AI 写点什么…（Esc 关闭）';
+
+  const renderItem = (item: MenuItem, index: number) => (
+    <button
+      key={item.key}
+      type="button"
+      onMouseDown={(e) => e.preventDefault()}
+      onMouseEnter={() => setActiveIndex(index)}
+      onClick={item.run}
+      className={`w-full h-8 px-2 rounded-md flex items-center gap-2.5 text-left text-[14px] transition-colors ${
+        index === activeIndex ? 'bg-black/[0.05] dark:bg-white/[0.07]' : ''
+      } ${item.danger ? 'text-[#EB5757]' : 'text-[#37352F] dark:text-[#E6E6E4]'}`}
+    >
+      <span className={`shrink-0 flex items-center justify-center ${item.danger ? '' : 'text-[#787774] dark:text-[#9B9A97]'}`}>
+        {item.icon}
+      </span>
+      <span className="flex-1 truncate">{item.label}</span>
+      {item.hint && index === activeIndex && (
+        <CornerDownLeft className="w-3.5 h-3.5 text-[#9B9A97]" aria-hidden="true" />
+      )}
+    </button>
+  );
+
+  return (
+    <div
+      ref={panelRef}
+      className={`notion-ai-panel z-40 ${isMobile
+          ? 'fixed inset-x-2 p-1.5 rounded-2xl bg-[#F7F7F5] dark:bg-[#1F1F1F] border border-black/[0.08] dark:border-white/[0.08] shadow-[0_-8px_40px_rgba(0,0,0,0.25)] max-h-[70vh] overflow-y-auto'
+          : 'absolute left-0 right-0'}`}
+      style={
+        isMobile
+          ? { bottom: 'calc(var(--keyboard-offset, 0px) + var(--safe-bottom) + 8px)' }
+          : { top: session.top }
+      }
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      {/* Streaming / result preview */}
+      {(phase === 'streaming' || phase === 'result') && (
+        <div className="notion-ai-preview mb-1.5 rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#252525] shadow-[0_8px_30px_rgba(15,15,15,0.12)] px-4 py-3 max-h-[46vh] overflow-y-auto">
+          {result ? (
+            inlineOnly ? (
+              <p className="text-[15.5px] leading-[1.6] whitespace-pre-wrap">{result}</p>
+            ) : (
+              <Markdown text={result} className="text-[15px]" />
+            )
+          ) : (
+            <span className="notion-shimmer-text text-[14px]">AI 正在思考…</span>
+          )}
+          {phase === 'streaming' && result && <span className="notion-stream-caret" aria-hidden="true" />}
+        </div>
+      )}
+
+      <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#252525] shadow-[0_8px_30px_rgba(15,15,15,0.14)] overflow-hidden">
+        <div className="flex items-center gap-2 px-3 h-11">
+          <NotionAiAvatar size={22} mood={phase === 'streaming' ? 'writing' : 'idle'} className="shrink-0" />
+          {phase === 'streaming' ? (
+            <span className="flex-1 notion-shimmer-text text-[14.5px] font-medium">AI 正在写作…</span>
+          ) : (
+            <input
+              ref={inputRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={onKeyDown}
+              placeholder={placeholder}
+              aria-label="AI 指令"
+              className="flex-1 min-w-0 bg-transparent text-[16px] text-[#37352F] dark:text-[#E6E6E4] placeholder:text-[#9B9A97] focus:outline-none"
+            />
+          )}
+          {phase === 'result' && elapsedMs > 0 && !input && (
+            <span className="text-[12px] text-[#9B9A97] tabular-nums shrink-0">{(elapsedMs / 1000).toFixed(1)}s</span>
+          )}
+          {phase === 'streaming' ? (
+            <button
+              type="button"
+              onClick={stop}
+              aria-label="停止生成"
+              className="shrink-0 w-7 h-7 rounded-full bg-[#37352F] dark:bg-[#E6E6E4] text-white dark:text-[#191919] flex items-center justify-center"
+            >
+              <Square className="w-3 h-3 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={submitInput}
+              disabled={!input.trim()}
+              aria-label="发送 AI 指令"
+              className="shrink-0 w-7 h-7 rounded-full bg-[#2383E2] text-white disabled:bg-black/10 dark:disabled:bg-white/10 disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
+            >
+              <ArrowUp className="w-4 h-4" strokeWidth={2.4} />
+            </button>
+          )}
+        </div>
+
+        {error && phase === 'error' && (
+          <div className="mx-3 mb-2 px-3 py-2 rounded-lg bg-[#EB5757]/10 text-[#EB5757] text-[13px] flex items-center justify-between gap-2">
+            <span className="min-w-0 break-words">{error}</span>
+            <button
+              type="button"
+              onClick={() => run(instructionRef.current || input || '继续写作', historyRef.current)}
+              className="shrink-0 font-medium hover:underline"
+            >
+              重试
+            </button>
+          </div>
+        )}
+      </div>
+
+      {menu.length > 0 && (
+        <div className="mt-1.5 w-full sm:w-[300px] rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#252525] shadow-[0_8px_30px_rgba(15,15,15,0.14)] p-1 max-h-[300px] overflow-y-auto">
+          {groups
+            ? groups.map((g) => (
+                <div key={g.group || 'default'} className="pb-1">
+                  {g.group && <div className="px-2 pt-1.5 pb-1 text-[12px] font-medium text-[#9B9A97]">{g.group}</div>}
+                  {g.items.map(({ item, index }) => renderItem(item, index))}
+                </div>
+              ))
+            : menu.map((item, index) => renderItem(item, index))}
+        </div>
+      )}
+    </div>
+  );
+};

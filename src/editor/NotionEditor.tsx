@@ -1,0 +1,488 @@
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from '@blocknote/core/extensions';
+import { zh } from '@blocknote/core/locales';
+import {
+  FormattingToolbar,
+  FormattingToolbarController,
+  getDefaultReactSlashMenuItems,
+  getFormattingToolbarItems,
+  SuggestionMenuController,
+  useComponentsContext,
+  useCreateBlockNote,
+  type DefaultReactSuggestionItem,
+} from '@blocknote/react';
+import { BlockNoteView } from '@blocknote/mantine';
+import '@blocknote/mantine/style.css';
+import { FilePlus, MessageSquareQuote, Sparkles } from 'lucide-react';
+import type { Block } from '../types/workspace';
+import { api } from '../lib/api';
+import { AiInlinePanel, type AiSession, type AiTarget } from './AiInlinePanel';
+import { blockNoteToBlocks, blocksToBlockNote, fingerprintBlocks } from './convert';
+import { getRegisteredPages, INSERT_MARKDOWN_EVENT } from './pagesRegistry';
+import { notionSchema, type NotionBlock, type NotionEditor as Editor } from './schema';
+
+export type EditorBlocks = ReturnType<typeof blockNoteToBlocks>;
+
+export interface NotionEditorHandle {
+  /** Replace the whole document (e.g. after an AI agent edited the page on the server). */
+  replaceContent: (blocks: Block[]) => void;
+  /** Emit pending debounced changes immediately. */
+  flush: () => void;
+  openAi: () => void;
+  focus: () => void;
+  getBlocks: () => EditorBlocks;
+}
+
+interface NotionEditorProps {
+  pageId: string;
+  pageTitle: string;
+  initialBlocks: Block[];
+  onBlocksChange: (blocks: EditorBlocks) => void;
+  onCreateSubpage: () => void;
+  onNotify: (msg: string) => void;
+  onFocusChange?: (focused: boolean) => void;
+}
+
+function useIsDark(): boolean {
+  const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'));
+  useEffect(() => {
+    const obs = new MutationObserver(() => setDark(document.documentElement.classList.contains('dark')));
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => obs.disconnect();
+  }, []);
+  return dark;
+}
+
+function useIsMobile(): boolean {
+  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 640px), (pointer: coarse)').matches);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 640px), (pointer: coarse)');
+    const onChange = () => setMobile(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  return mobile;
+}
+
+const HIGHLIGHT_NAME = 'mynotion-ai-selection';
+
+function setSelectionHighlight(range: Range | null) {
+  const registry = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
+  const HighlightCtor = (window as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight;
+  if (!registry || !HighlightCtor) return;
+  if (range) registry.set(HIGHLIGHT_NAME, new HighlightCtor(range));
+  else registry.delete(HIGHLIGHT_NAME);
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+const HiddenToolbar = () => null;
+
+const AiToolbarButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
+  const Components = useComponentsContext();
+  if (!Components) return null;
+  return (
+    <Components.FormattingToolbar.Button
+      className="notion-ai-toolbar-button"
+      mainTooltip="让 AI 编辑（Ctrl/⌘ + J）"
+      icon={<Sparkles size={15} />}
+      label="AI"
+      onClick={onClick}
+    >
+      <span className="inline-flex items-center gap-1 font-medium">
+        <Sparkles size={15} />
+        <span>AI</span>
+      </span>
+    </Components.FormattingToolbar.Button>
+  );
+};
+
+export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
+  ({ pageId, pageTitle, initialBlocks, onBlocksChange, onCreateSubpage, onNotify, onFocusChange }, ref) => {
+    const isDark = useIsDark();
+    const isMobile = useIsMobile();
+    const wrapperRef = useRef<HTMLDivElement | null>(null);
+    const lastFingerprintRef = useRef<string>('');
+    const changeTimerRef = useRef<number | null>(null);
+    const onBlocksChangeRef = useRef(onBlocksChange);
+    onBlocksChangeRef.current = onBlocksChange;
+    const [aiSession, setAiSession] = useState<AiSession | null>(null);
+    const sessionCounter = useRef(0);
+    const focusOnCloseRef = useRef(true);
+
+    const editor = useCreateBlockNote(
+      {
+        schema: notionSchema,
+        initialContent: blocksToBlockNote(initialBlocks),
+        dictionary: {
+          ...zh,
+          placeholders: {
+            ...zh.placeholders,
+            default: '输入 “/” 唤起命令，空行按空格让 AI 写作',
+            emptyDocument: '开始书写，或按空格让 AI 写作…',
+          },
+        },
+        tabBehavior: 'prefer-indent',
+        uploadFile: async (file: File) => {
+          const base64Data = await readFileAsDataUrl(file);
+          const uploaded = await api.uploadAttachment({
+            fileName: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            base64Data,
+          });
+          return uploaded.url;
+        },
+      },
+      []
+    ) as Editor;
+
+    // Baseline fingerprint so the initial render doesn't trigger a save.
+    useEffect(() => {
+      lastFingerprintRef.current = fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[]));
+    }, [editor]);
+
+    const emitChange = useCallback(() => {
+      if (changeTimerRef.current) {
+        window.clearTimeout(changeTimerRef.current);
+        changeTimerRef.current = null;
+      }
+      const blocks = blockNoteToBlocks(editor.document as NotionBlock[]);
+      const fp = fingerprintBlocks(blocks);
+      if (fp === lastFingerprintRef.current) return;
+      lastFingerprintRef.current = fp;
+      onBlocksChangeRef.current(blocks);
+    }, [editor]);
+
+    const handleChange = useCallback(() => {
+      if (changeTimerRef.current) window.clearTimeout(changeTimerRef.current);
+      changeTimerRef.current = window.setTimeout(emitChange, 300);
+    }, [emitChange]);
+
+    useEffect(
+      () => () => {
+        // Flush on unmount so navigating away never drops the last keystrokes.
+        if (changeTimerRef.current) emitChange();
+        setSelectionHighlight(null);
+      },
+      [emitChange]
+    );
+
+    // ---- AI session management ----
+
+    const topLevelIndexOf = useCallback(
+      (blockId: string): number => {
+        let current = editor.getBlock(blockId);
+        let parent = current ? editor.getParentBlock(current) : undefined;
+        while (parent) {
+          current = parent;
+          parent = editor.getParentBlock(parent);
+        }
+        return current ? editor.document.findIndex((b) => b.id === current!.id) : -1;
+      },
+      [editor]
+    );
+
+    const contextAround = useCallback(
+      (firstId: string, lastId: string, includeCurrent: boolean) => {
+        const doc = editor.document;
+        const start = topLevelIndexOf(firstId);
+        const end = topLevelIndexOf(lastId);
+        const beforeBlocks = doc.slice(Math.max(0, start - 40), includeCurrent ? end + 1 : start);
+        const afterBlocks = doc.slice(end + 1, end + 12);
+        return {
+          before: beforeBlocks.length ? editor.blocksToMarkdownLossy(beforeBlocks) : '',
+          after: afterBlocks.length ? editor.blocksToMarkdownLossy(afterBlocks) : '',
+        };
+      },
+      [editor, topLevelIndexOf]
+    );
+
+    const anchorTop = useCallback((rect: DOMRect | null | undefined): number => {
+      const wrapper = wrapperRef.current;
+      if (!wrapper) return 0;
+      const wr = wrapper.getBoundingClientRect();
+      return rect ? rect.bottom - wr.top + 8 : 0;
+    }, []);
+
+    const blockRect = useCallback(
+      (blockId: string): DOMRect | null => {
+        const el = editor.domElement?.querySelector(`[data-node-type="blockContainer"][data-id="${CSS.escape(blockId)}"]`) as
+          | HTMLElement
+          | null;
+        const content = el?.querySelector('.bn-block-content') as HTMLElement | null;
+        return (content || el)?.getBoundingClientRect() ?? null;
+      },
+      [editor]
+    );
+
+    const openAi = useCallback(
+      (forceWrite = false, restoreFocus = true) => {
+        focusOnCloseRef.current = restoreFocus;
+        const view = editor.prosemirrorView;
+        if (!view) return;
+        const sel = view.state.selection;
+        const cursorBlock = editor.getTextCursorPosition().block;
+        let session: AiSession;
+        const id = ++sessionCounter.current;
+
+        if (!sel.empty && !forceWrite) {
+          const selection = editor.getSelection();
+          const blocks = selection?.blocks || [cursorBlock];
+          const domSel = window.getSelection();
+          const range = domSel && domSel.rangeCount > 0 ? domSel.getRangeAt(0).cloneRange() : null;
+          let target: AiTarget;
+          if (blocks.length <= 1) {
+            target = {
+              kind: 'inline',
+              blockId: blocks[0].id,
+              from: sel.from,
+              to: sel.to,
+              text: view.state.doc.textBetween(sel.from, sel.to, '\n'),
+            };
+          } else {
+            target = {
+              kind: 'blocks',
+              blockIds: blocks.map((b) => b.id),
+              text: editor.blocksToMarkdownLossy(blocks),
+            };
+          }
+          const first = blocks[0].id;
+          const last = blocks[blocks.length - 1].id;
+          const ctx = contextAround(first, last, false);
+          session = {
+            id,
+            mode: 'edit',
+            target,
+            top: anchorTop(editor.getSelectionBoundingBox() || blockRect(last)),
+            ...ctx,
+          };
+          setSelectionHighlight(range);
+        } else {
+          const isEmpty =
+            Array.isArray(cursorBlock.content) &&
+            cursorBlock.content.length === 0 &&
+            (cursorBlock.type === 'paragraph' || cursorBlock.type === 'heading');
+          const ctx = contextAround(cursorBlock.id, cursorBlock.id, !isEmpty);
+          session = {
+            id,
+            mode: 'write',
+            target: { kind: 'cursor', blockId: cursorBlock.id, replaceEmpty: isEmpty },
+            top: anchorTop(blockRect(cursorBlock.id)),
+            ...ctx,
+          };
+          setSelectionHighlight(null);
+        }
+        setAiSession(session);
+      },
+      [editor, contextAround, anchorTop, blockRect]
+    );
+
+    const closeAi = useCallback(() => {
+      setAiSession(null);
+      setSelectionHighlight(null);
+      // Only return focus when AI was opened while typing; on iPhone this would otherwise pop the keyboard.
+      if (focusOnCloseRef.current) requestAnimationFrame(() => editor.focus());
+      else (document.activeElement as HTMLElement | null)?.blur();
+    }, [editor]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        replaceContent: (blocks: Block[]) => {
+          const next = blocksToBlockNote(blocks);
+          editor.replaceBlocks(editor.document, next);
+          lastFingerprintRef.current = fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[]));
+        },
+        flush: () => {
+          if (changeTimerRef.current) emitChange();
+        },
+        openAi: () => {
+          const wasFocused = editor.isFocused();
+          if (!wasFocused) {
+            // Reading mode: put the cursor at the end of the document so AI writes there.
+            const last = editor.document[editor.document.length - 1];
+            if (last) editor.setTextCursorPosition(last, 'end');
+          }
+          openAi(false, wasFocused);
+        },
+        focus: () => editor.focus(),
+        getBlocks: () => blockNoteToBlocks(editor.document as NotionBlock[]),
+      }),
+      [editor, emitChange, openAi]
+    );
+
+    // "Insert into page" from the AI chat: drop parsed markdown after the cursor block (or at the end).
+    useEffect(() => {
+      const onInsert = (e: Event) => {
+        const detail = (e as CustomEvent<{ pageId: string; markdown: string; handled: boolean }>).detail;
+        if (!detail || detail.pageId !== pageId || detail.handled) return;
+        const blocks = editor.tryParseMarkdownToBlocks(detail.markdown);
+        if (blocks.length === 0) return;
+        let ref = editor.document[editor.document.length - 1];
+        try {
+          if (editor.isFocused()) ref = editor.getTextCursorPosition().block;
+        } catch {
+          // no cursor yet
+        }
+        const isEmptyPara = ref && ref.type === 'paragraph' && Array.isArray(ref.content) && ref.content.length === 0;
+        if (isEmptyPara) editor.replaceBlocks([ref], blocks);
+        else editor.insertBlocks(blocks, ref, 'after');
+        detail.handled = true;
+      };
+      window.addEventListener(INSERT_MARKDOWN_EVENT, onInsert);
+      return () => window.removeEventListener(INSERT_MARKDOWN_EVENT, onInsert);
+    }, [editor, pageId]);
+
+    // Space on an empty line or Ctrl/⌘+J opens AI, like Notion.
+    const onKeyDownCapture = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (aiSession) return;
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        e.stopPropagation();
+        openAi();
+        return;
+      }
+      if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        const view = editor.prosemirrorView;
+        if (!view || !view.state.selection.empty) return;
+        const block = editor.getTextCursorPosition().block;
+        if (block.type === 'paragraph' && Array.isArray(block.content) && block.content.length === 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          openAi(true);
+        }
+      }
+    };
+
+    // ---- Menus ----
+
+    const getSlashItems = useCallback(
+      async (query: string): Promise<DefaultReactSuggestionItem[]> => {
+        const defaults = getDefaultReactSlashMenuItems(editor);
+        const custom: DefaultReactSuggestionItem[] = [
+          {
+            title: '让 AI 写作',
+            subtext: '续写、总结、头脑风暴、起草…',
+            aliases: ['ai', 'ask', 'xiezuo', 'xz', '写作', '人工智能'],
+            group: 'AI',
+            icon: <Sparkles size={18} />,
+            onItemClick: () => setTimeout(() => openAi(true), 0),
+          },
+          {
+            title: '提示块',
+            subtext: '带图标的醒目提示',
+            aliases: ['callout', 'tishi', 'ts', '提示', '标注'],
+            group: '基础区块',
+            icon: <MessageSquareQuote size={18} />,
+            onItemClick: () => {
+              insertOrUpdateBlockForSlashMenu(editor, { type: 'callout' } as never);
+            },
+          },
+          {
+            title: '子页面',
+            subtext: '在当前页面中新建嵌套页面',
+            aliases: ['page', 'subpage', 'yemian', 'ym', '页面'],
+            group: '基础区块',
+            icon: <FilePlus size={18} />,
+            onItemClick: () => onCreateSubpage(),
+          },
+        ];
+        const [aiItem, ...basicCustom] = custom;
+        // Keep custom basic blocks inside the default "basic blocks" group so group headers stay contiguous.
+        const merged = [aiItem, ...defaults];
+        const basicGroup = zh.slash_menu.paragraph.group;
+        let insertAt = merged.length;
+        for (let i = merged.length - 1; i >= 1; i--) {
+          if (merged[i].group === basicGroup) {
+            insertAt = i + 1;
+            break;
+          }
+        }
+        merged.splice(insertAt, 0, ...basicCustom.map((it) => ({ ...it, group: basicGroup })));
+        return filterSuggestionItems(merged, query);
+      },
+      [editor, openAi, onCreateSubpage]
+    );
+
+    const getMentionItems = useCallback(
+      async (query: string): Promise<DefaultReactSuggestionItem[]> => {
+        const q = query.trim().toLowerCase();
+        return getRegisteredPages()
+          .filter((p) => p.id !== pageId && (!q || (p.title || '无标题').toLowerCase().includes(q)))
+          .slice(0, 12)
+          .map((p) => ({
+            title: p.title || '无标题',
+            group: '链接到页面',
+            icon: <span className="text-[16px] leading-none">{p.icon || '📄'}</span>,
+            onItemClick: () => {
+              editor.insertInlineContent([
+                { type: 'pageMention', props: { pageId: p.id, title: p.title || '无标题' } },
+                ' ',
+              ] as never);
+            },
+          }));
+      },
+      [editor, pageId]
+    );
+
+    const formattingToolbar = useMemo(
+      () =>
+        function NotionFormattingToolbar() {
+          return (
+            <FormattingToolbar>
+              <AiToolbarButton key="ai" onClick={() => openAi()} />
+              {getFormattingToolbarItems()}
+            </FormattingToolbar>
+          );
+        },
+      [openAi]
+    );
+
+    return (
+      <div
+        ref={wrapperRef}
+        className="notion-editor relative"
+        onKeyDownCapture={onKeyDownCapture}
+        onFocusCapture={() => onFocusChange?.(true)}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onFocusChange?.(false);
+        }}
+      >
+        <BlockNoteView
+          editor={editor}
+          theme={isDark ? 'dark' : 'light'}
+          onChange={handleChange}
+          formattingToolbar={false}
+          slashMenu={false}
+          data-mynotion-editor=""
+        >
+          <FormattingToolbarController formattingToolbar={aiSession ? HiddenToolbar : formattingToolbar} />
+          <SuggestionMenuController triggerCharacter="/" getItems={getSlashItems} />
+          <SuggestionMenuController triggerCharacter="@" getItems={getMentionItems} />
+        </BlockNoteView>
+
+        {aiSession && (
+          <AiInlinePanel
+            key={aiSession.id}
+            session={aiSession}
+            editor={editor}
+            pageTitle={pageTitle}
+            sessionKey={pageId}
+            isMobile={isMobile}
+            onClose={closeAi}
+            onApplied={onNotify}
+          />
+        )}
+      </div>
+    );
+  }
+);
+NotionEditor.displayName = 'NotionEditor';

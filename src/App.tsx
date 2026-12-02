@@ -23,6 +23,8 @@ import { SearchView } from './components/SearchView';
 import { SettingsView } from './components/SettingsView';
 import { NotionAiAvatar } from './components/NotionIcons';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { LoginScreen } from './components/LoginScreen';
+import { setRegisteredPages } from './editor/pagesRegistry';
 
 type OverlayRoute =
   | { kind: 'none' }
@@ -80,6 +82,20 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
+  const [isWide, setIsWide] = useState<boolean>(() => window.matchMedia('(min-width: 1180px)').matches);
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1180px)');
+    const onChange = (e: MediaQueryListEvent) => setIsWide(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  const [sideAi, setSideAi] = useState<{
+    scope: ContextScope;
+    agentId: string;
+    threadId: string | null;
+    key: number;
+  } | null>(null);
+
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     const parsed = parseLocationToRoute(window.location.pathname);
@@ -96,6 +112,7 @@ export default function App() {
   const [previousOverlay, setPreviousOverlay] = useState<OverlayRoute>({ kind: 'none' });
   const [searchQuery, setSearchQuery] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [needsLogin, setNeedsLogin] = useState(false);
   const toastTimer = useRef<number | null>(null);
 
   const notify = useCallback((msg: string) => {
@@ -116,6 +133,26 @@ export default function App() {
   }, []);
 
   // Load cached bootstrap immediately (≤200ms target), then sync fresh server state
+  useEffect(() => {
+    const onAuth = () => setNeedsLogin(true);
+    window.addEventListener('mynotion:auth-required', onAuth);
+    api
+      .authStatus()
+      .then((s) => {
+        if (s.required && !s.authenticated) setNeedsLogin(true);
+      })
+      .catch(() => {});
+    return () => window.removeEventListener('mynotion:auth-required', onAuth);
+  }, []);
+
+  useEffect(() => {
+    // Warm the editor chunk while the user is still on the home screen.
+    const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
+    const warm = () => void import('./editor/NotionEditor');
+    if (idle) idle(warm);
+    else window.setTimeout(warm, 1200);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const init = async () => {
@@ -401,6 +438,10 @@ export default function App() {
   };
 
   const pages = data?.pages || [];
+
+  useEffect(() => {
+    setRegisteredPages(data?.pages || []);
+  }, [data?.pages]);
   const trashedPages = data?.trashedPages || [];
   const threads = data?.threads || [];
   const recent = data?.recent || [];
@@ -410,6 +451,49 @@ export default function App() {
 
   const activePageId = overlay.kind === 'page' ? overlay.pageId : null;
   const activeThreadId = overlay.kind === 'chat' ? overlay.threadId : null;
+
+  // Wide desktop: page AI opens as a side panel next to the page (like Notion), so edits are visible live.
+  const openPageAi = (pageObj: PageWithBlocks, selection?: { blockId: string; text: string }) => {
+    const scope: ContextScope = {
+      mode: 'page',
+      pageIds: [pageObj.id],
+      selection: selection ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text } : undefined,
+    };
+    if (isDesktop && isWide) {
+      setSideAi({ scope, agentId: data?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
+      return;
+    }
+    handleOpenBlankAi({ scope });
+  };
+
+  const renderSideAi = () => {
+    if (!sideAi) return null;
+    return (
+      <aside className="w-[420px] shrink-0 h-full flex flex-col border-l border-black/[0.07] dark:border-white/[0.07]">
+        <AiChatPanel
+          key={`side-${sideAi.key}`}
+          threadId={sideAi.threadId}
+          initialScope={sideAi.scope}
+          initialAgentId={sideAi.agentId}
+          defaultModelRef={defaultModelRef}
+          pages={pages}
+          agents={agents}
+          providers={providers}
+          compact
+          onClose={() => setSideAi(null)}
+          onOpenHistory={() => {
+            setActiveTab('chats');
+            pushPath('/chats');
+          }}
+          onOpenPage={handleOpenPage}
+          onNewChat={() => setSideAi((prev) => (prev ? { ...prev, threadId: null, key: Date.now() } : prev))}
+          onThreadChanged={(newTid) => setSideAi((prev) => (prev ? { ...prev, threadId: newTid } : prev))}
+          onWorkspaceMutated={() => void refreshBootstrap()}
+          onNotify={notify}
+        />
+      </aside>
+    );
+  };
 
   const renderDetailPane = () => {
     if (overlay.kind === 'page') {
@@ -422,17 +506,8 @@ export default function App() {
           isOnline={isOnline}
           onBack={handleCloseOverlay}
           onOpenPage={handleOpenPage}
-          onOpenPageAi={(pageObj, selection) =>
-            handleOpenBlankAi({
-              scope: {
-                mode: 'page',
-                pageIds: [pageObj.id],
-                selection: selection
-                  ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text }
-                  : undefined,
-              },
-            })
-          }
+          onOpenPageAi={openPageAi}
+
           onCreateSubpage={(pid) => void handleCreatePage(pid)}
           onPageMutated={handlePageMutated}
           onTrashPage={(pid) => void handleTrashPage(pid)}
@@ -490,6 +565,14 @@ export default function App() {
         <SettingsView
           theme={data?.theme || 'dark'}
           defaultModelRef={defaultModelRef}
+          fastModelRef={data?.fastModelRef || ''}
+          onChangeFastModel={(m) => {
+            setData((prev) => (prev ? { ...prev, fastModelRef: m } : prev));
+            api
+              .updateSettings({ fastModelRef: m })
+              .then(() => notify('已更新编辑器 AI 模型'))
+              .catch(() => notify('更新失败'));
+          }}
           providers={providers}
           trashedPages={trashedPages}
           onClose={handleCloseOverlay}
@@ -517,22 +600,14 @@ export default function App() {
           isOnline={isOnline}
           onBack={() => {}}
           onOpenPage={handleOpenPage}
-          onOpenPageAi={(pageObj, selection) =>
-            handleOpenBlankAi({
-              scope: {
-                mode: 'page',
-                pageIds: [pageObj.id],
-                selection: selection
-                  ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text }
-                  : undefined,
-              },
-            })
-          }
+          onOpenPageAi={openPageAi}
+
           onCreateSubpage={(pid) => void handleCreatePage(pid)}
           onPageMutated={handlePageMutated}
           onTrashPage={(pid) => void handleTrashPage(pid)}
           onNotify={notify}
           trackRecent={false}
+          hideBack
         />
       );
     }
@@ -544,6 +619,17 @@ export default function App() {
       </div>
     );
   };
+
+  if (needsLogin) {
+    return (
+      <LoginScreen
+        onSuccess={() => {
+          setNeedsLogin(false);
+          void refreshBootstrap();
+        }}
+      />
+    );
+  }
 
   return (
     <MotionConfig reducedMotion="user">
@@ -644,10 +730,13 @@ export default function App() {
 
           {/* Desktop Right Workspace Pane (>= md) */}
           {isDesktop && (
-            <div className="flex flex-1 min-w-0 h-full flex-col bg-[#FFFFFF] dark:bg-[#202020]">
-              <ErrorBoundary fallbackTitle="详情视图出现异常" onReset={handleCloseOverlay}>
-                {renderDetailPane()}
-              </ErrorBoundary>
+            <div className="flex flex-1 min-w-0 h-full bg-[#FFFFFF] dark:bg-[#191919]">
+              <div className="flex flex-1 min-w-0 h-full flex-col">
+                <ErrorBoundary fallbackTitle="详情视图出现异常" onReset={handleCloseOverlay}>
+                  {renderDetailPane()}
+                </ErrorBoundary>
+              </div>
+              {isWide && overlay.kind !== 'chat' && renderSideAi()}
             </div>
           )}
 

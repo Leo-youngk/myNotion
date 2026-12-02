@@ -6,6 +6,8 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
+  FileInput,
   FileText,
   Layers,
   Paperclip,
@@ -29,6 +31,9 @@ import { api, subscribeRunEvents } from '../lib/api';
 import { offlineStore } from '../lib/offlineStore';
 import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
 import { AiThinkingActivity } from './AiThinkingActivity';
+import { Markdown } from './Markdown';
+import { INSERT_MARKDOWN_EVENT, PAGE_UPDATED_EVENT } from '../editor/pagesRegistry';
+import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { ActionSheet } from './ActionSheet';
 
 interface AiChatPanelProps {
@@ -46,6 +51,8 @@ interface AiChatPanelProps {
   onThreadChanged: (threadId: string) => void;
   onWorkspaceMutated: () => void;
   onNotify: (msg: string) => void;
+  /** Rendered as a docked side panel next to a page (desktop). */
+  compact?: boolean;
 }
 
 export const AiChatPanel: React.FC<AiChatPanelProps> = ({
@@ -63,6 +70,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   onThreadChanged,
   onWorkspaceMutated,
   onNotify,
+  compact = false,
 }) => {
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -355,6 +363,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             );
             if (rec.status === 'success' && ['create_page', 'patch_blocks', 'move_page', 'trash_page'].includes(rec.toolName)) {
               onWorkspaceMutated();
+              if (rec.pageId && rec.toolName === 'patch_blocks') {
+                window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: rec.pageId }));
+              }
             }
           } else if (ev.type === 'finish') {
             if (runStartRef.current !== null) {
@@ -449,9 +460,38 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     try {
       await api.restorePageRevision(receipt.pageId, receipt.previousRevision);
       onWorkspaceMutated();
+      window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: receipt.pageId }));
       onNotify(`已撤销 AI 写入，恢复至版本 r${receipt.previousRevision}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '撤销失败');
+    }
+  };
+
+  /** "Add to page": prefer the open editor (keeps undo + no conflicts), else append on the server. */
+  const handleInsertIntoPage = async (markdown: string) => {
+    const targetPageId = scope.pageIds[0];
+    if (!targetPageId || !markdown.trim()) return;
+    const detail = { pageId: targetPageId, markdown, handled: false };
+    window.dispatchEvent(new CustomEvent(INSERT_MARKDOWN_EVENT, { detail }));
+    if (detail.handled) {
+      onNotify('已插入到页面');
+      return;
+    }
+    try {
+      const current = await api.getPage(targetPageId);
+      const parsed = parseMarkdownToBlocks(markdown, () => `blk-${Math.random().toString(36).slice(2, 10)}`);
+      let after: string | undefined = current.blocks[current.blocks.length - 1]?.id;
+      const operations = parsed.blocks.map((b) => {
+        const op = { type: 'insert' as const, afterBlockId: after, block: { id: b.id, parentBlockId: null, type: b.type, content: b.content, props: b.props } };
+        after = b.id;
+        return op;
+      });
+      if (operations.length === 0) return;
+      await api.applyPageOps(targetPageId, { operations, summary: '插入 AI 回复' });
+      onWorkspaceMutated();
+      onNotify('已插入到页面末尾');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '插入失败');
     }
   };
 
@@ -536,7 +576,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {/* Top Bar (PDF p.1 & p.5: History/Close left, Dead-Center Agent avatar+name, New Chat right; swipe-down dismiss) */}
       <header
         className="shrink-0 px-4 pb-2 grid grid-cols-[1fr_auto_1fr] items-start touch-pan-y"
-        style={{ paddingTop: 'calc(var(--safe-top) + 10px)' }}
+        style={{ paddingTop: compact ? '8px' : 'calc(var(--safe-top) + 10px)' }}
         onTouchStart={(e) => {
           headerTouchStartY.current = e.touches[0]?.clientY ?? null;
         }}
@@ -716,9 +756,35 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
                   {/* Assistant Text Body */}
                   {msg.content && (
-                    <div className="text-[15.5px] leading-[1.65] text-[#272725] dark:text-[#EBEBEB] whitespace-pre-wrap break-words">
-                      {msg.content}
+                    <div className="text-[15.5px] leading-[1.65] text-[#37352F] dark:text-[#E6E6E4] break-words">
+                      <Markdown text={msg.content} onOpenPage={onOpenPage} />
                       {isMsgStreaming && <span className="notion-stream-caret" aria-hidden="true" />}
+                    </div>
+                  )}
+
+                  {msg.status === 'complete' && msg.content && (
+                    <div className="flex items-center gap-1 -ml-1.5 text-[#9B9A97]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(msg.content).catch(() => {});
+                          onNotify('已复制');
+                        }}
+                        className="h-7 px-1.5 rounded-md inline-flex items-center gap-1 text-[12.5px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] hover:text-[#37352F] dark:hover:text-[#E6E6E4]"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>复制</span>
+                      </button>
+                      {scope.pageIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleInsertIntoPage(msg.content)}
+                          className="h-7 px-1.5 rounded-md inline-flex items-center gap-1 text-[12.5px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] hover:text-[#37352F] dark:hover:text-[#E6E6E4]"
+                        >
+                          <FileInput className="w-3.5 h-3.5" />
+                          <span>插入到页面</span>
+                        </button>
+                      )}
                     </div>
                   )}
 

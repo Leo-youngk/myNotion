@@ -13,6 +13,7 @@ import type {
 export interface WorkspaceDatabase {
   theme: ThemePreference;
   defaultModelRef: string;
+  fastModelRef?: string;
   pages: Page[];
   blocks: Block[];
   revisions: PageRevision[];
