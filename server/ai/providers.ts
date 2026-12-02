@@ -1,5 +1,4 @@
 import { GoogleGenAI, type Content, type Part } from '@google/genai';
-import { fetch as undiciFetch, ProxyAgent } from 'undici';
 import type {
   ModelOption,
   ProviderMetadata,
@@ -46,19 +45,21 @@ interface ProviderDef {
   proxied?: boolean;
 }
 
-let proxyAgent: ProxyAgent | null | undefined;
-function getProxyAgent(): ProxyAgent | null {
-  if (proxyAgent !== undefined) return proxyAgent;
-  const url = env('MYNOTION_PROXY') || env('HTTPS_PROXY') || env('https_proxy') || env('HTTP_PROXY') || env('http_proxy');
-  proxyAgent = url ? new ProxyAgent(url) : null;
-  return proxyAgent;
+type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+let proxiedFetch: FetchLike | null = null;
+
+/**
+ * Node entry installs a proxy-aware fetch (local HTTP proxy for overseas providers).
+ * On Cloudflare Workers no proxy is needed, so this stays unset.
+ */
+export function setProxiedFetch(fn: FetchLike | null): void {
+  proxiedFetch = fn;
 }
 
 /** fetch() that honours the provider's proxy setting. Domestic providers stay direct for lower latency. */
 function providerFetch(def: ProviderDef, url: string, init: RequestInit): Promise<Response> {
-  const agent = def.proxied ? getProxyAgent() : null;
-  if (!agent) return fetch(url, init);
-  return undiciFetch(url, { ...(init as Parameters<typeof undiciFetch>[1]), dispatcher: agent }) as unknown as Promise<Response>;
+  if (def.proxied && proxiedFetch) return proxiedFetch(url, init);
+  return fetch(url, init);
 }
 
 function env(name: string): string | undefined {

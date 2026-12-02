@@ -17,7 +17,6 @@ import type {
   ImportPreviewItem,
   Page,
   ProviderMetadata,
-  ProviderProtocol,
   ThemePreference,
 } from '../types/workspace';
 import { api } from '../lib/api';
@@ -27,11 +26,13 @@ import { ActionSheet } from './ActionSheet';
 interface SettingsViewProps {
   theme: ThemePreference;
   defaultModelRef: string;
+  fastModelRef: string;
   providers: ProviderMetadata[];
   trashedPages: Page[];
   onClose: () => void;
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeDefaultModel: (modelRef: string) => void;
+  onChangeFastModel: (modelRef: string) => void;
   onRestorePage: (pageId: string) => void;
   onPermanentDeletePage: (pageId: string) => void;
   onImportCommitted: () => void;
@@ -41,11 +42,13 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   theme,
   defaultModelRef,
+  fastModelRef,
   providers,
   trashedPages,
   onClose,
   onChangeTheme,
   onChangeDefaultModel,
+  onChangeFastModel,
   onRestorePage,
   onPermanentDeletePage,
   onImportCommitted,
@@ -55,7 +58,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
   // Provider test states
-  const [testingProto, setTestingProto] = useState<ProviderProtocol | null>(null);
+  const [testingProto, setTestingProto] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<
     Record<string, { ok: boolean; latencyMs: number; message: string }>
   >({});
@@ -68,7 +71,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Two-step confirmation for permanent delete
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const handleTestProvider = async (protocol: ProviderProtocol) => {
+  const handleTestProvider = async (protocol: string) => {
     setTestingProto(protocol);
     try {
       const res = await api.testProvider(protocol);
@@ -225,7 +228,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </p>
             <div className="space-y-2.5">
               {providers.map((prov) => {
-                const test = testResults[prov.protocol];
+                const test = testResults[prov.id];
                 return (
                   <div
                     key={prov.id}
@@ -240,12 +243,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() => void handleTestProvider(prov.protocol)}
-                        disabled={testingProto === prov.protocol}
+                        onClick={() => void handleTestProvider(prov.id)}
+                        disabled={testingProto === prov.id}
                         className="shrink-0 h-9 px-3 rounded-xl bg-black/[0.06] dark:bg-white/[0.09] text-[13px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-black/[0.10] dark:hover:bg-white/[0.14]"
                       >
                         <RefreshCw
-                          className={`w-3.5 h-3.5 ${testingProto === prov.protocol ? 'animate-spin' : ''}`}
+                          className={`w-3.5 h-3.5 ${testingProto === prov.id ? 'animate-spin' : ''}`}
                         />
                         <span>测试连接</span>
                       </button>
@@ -285,6 +288,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       })}
                     </div>
                   </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 3b. Fast model for in-editor AI */}
+          <section aria-label="编辑器 AI 模型">
+            <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-1 px-1">编辑器 AI 模型</h2>
+            <p className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] mb-3 px-1">
+              用于选区改写、续写、空格唤起的 AI。建议选响应快的模型；编辑器调用会自动关闭深度思考以降低首字延迟。
+            </p>
+            <div className="flex flex-wrap gap-1.5 p-3 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07]">
+              {[{ id: '', label: '跟随默认模型' }, ...providers.filter((p) => p.configured).flatMap((p) => p.models.map((m) => ({ id: m.id, label: `${p.name} · ${m.label}` })))].map((m) => {
+                const active = (fastModelRef || '') === m.id;
+                return (
+                  <button
+                    key={m.id || 'default'}
+                    type="button"
+                    onClick={() => onChangeFastModel(m.id)}
+                    className={`h-8 px-3 rounded-lg text-[13px] inline-flex items-center gap-1.5 transition-colors ${
+                      active
+                        ? 'bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] font-medium'
+                        : 'bg-black/[0.05] dark:bg-white/[0.06] text-[#272725] dark:text-[#EBEBEB]'
+                    }`}
+                  >
+                    {active && <Check className="w-3.5 h-3.5" />}
+                    <span>{m.label}</span>
+                  </button>
                 );
               })}
             </div>

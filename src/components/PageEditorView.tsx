@@ -1,55 +1,33 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
-  ArrowDown,
-  ArrowUp,
-  AtSign,
   Check,
-  CheckSquare,
-  ChevronDown,
   ChevronLeft,
-  ChevronRight,
-  Code,
   Copy,
   Download,
   FilePlus,
-  FileText,
   FolderInput,
-  Heading1,
-  Heading2,
-  Heading3,
   History,
   Image as ImageIcon,
-  List,
-  ListOrdered,
-  MessageSquareQuote,
-  Minus,
   MoreHorizontal,
-  Paperclip,
-  Plus,
-  Redo2,
-  RefreshCw,
   RotateCcw,
+  Smile,
   Sparkles,
   Star,
-  Table,
   Trash2,
-  Type,
-  Undo2,
 } from 'lucide-react';
-import type {
-  Block,
-  BlockType,
-  Page,
-  PageRevision,
-  PageWithBlocks,
-} from '../types/workspace';
+import type { Block, Page, PageRevision, PageWithBlocks } from '../types/workspace';
 import { api, ApiConflictError } from '../lib/api';
 import { offlineStore } from '../lib/offlineStore';
 import { blocksToMarkdown, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
-import { NotionAiAvatar, NotionPageIcon } from './NotionIcons';
+import { NotionAiAvatar } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
+import type { EditorBlocks, NotionEditorHandle } from '../editor/NotionEditor';
+
+// The block editor is the heaviest chunk; load it on demand (and preload when idle, see App).
+const NotionEditor = lazy(() => import('../editor/NotionEditor').then((m) => ({ default: m.NotionEditor })));
+import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT } from '../editor/pagesRegistry';
 
 const COVER_PRESETS: { key: string; label: string; style: string }[] = [
   { key: 'cover-graphite', label: '石墨暗影', style: 'from-[#2A2A28] via-[#3B3B38] to-[#242422]' },
@@ -62,22 +40,6 @@ const COVER_PRESETS: { key: string; label: string; style: string }[] = [
 const EMOJI_CHOICES = [
   '📄', '📝', '📖', '📚', '🌿', '🧘', '📐', '🌱', '🎙️', '📓',
   '🗂️', '🪶', '💡', '✦', '🧭', '📌', '⚡', '🎯', '🔖', '🛠️',
-];
-
-const BLOCK_PICKER_ITEMS: { type: BlockType; label: string; desc: string; icon: React.ReactNode }[] = [
-  { type: 'paragraph', label: '文本', desc: '普通正文段落', icon: <Type className="w-4 h-4" /> },
-  { type: 'heading_1', label: '一级标题', desc: '大号章节标题', icon: <Heading1 className="w-4 h-4" /> },
-  { type: 'heading_2', label: '二级标题', desc: '中号小节标题', icon: <Heading2 className="w-4 h-4" /> },
-  { type: 'heading_3', label: '三级标题', desc: '小号子标题', icon: <Heading3 className="w-4 h-4" /> },
-  { type: 'bullet_list', label: '无序列表', desc: '项目符号条目', icon: <List className="w-4 h-4" /> },
-  { type: 'numbered_list', label: '有序列表', desc: '自动编号列表', icon: <ListOrdered className="w-4 h-4" /> },
-  { type: 'todo', label: '待办清单', desc: '可勾选任务项', icon: <CheckSquare className="w-4 h-4" /> },
-  { type: 'toggle', label: '折叠列表', desc: '可展开/收起隐藏内容', icon: <ChevronRight className="w-4 h-4" /> },
-  { type: 'quote', label: '引用', desc: '摘录与核心金句', icon: <MessageSquareQuote className="w-4 h-4" /> },
-  { type: 'callout', label: '提示块', desc: '醒目背景与图标提示', icon: <Sparkles className="w-4 h-4" /> },
-  { type: 'table', label: '普通表格', desc: '可编辑多行多列表格', icon: <Table className="w-4 h-4" /> },
-  { type: 'code', label: '代码块', desc: '等宽代码片段', icon: <Code className="w-4 h-4" /> },
-  { type: 'divider', label: '分割线', desc: '轻量水平分隔', icon: <Minus className="w-4 h-4" /> },
 ];
 
 interface PageEditorViewProps {
@@ -94,31 +56,24 @@ interface PageEditorViewProps {
   onNotify: (msg: string) => void;
   onEditModeChange?: (isEditing: boolean) => void;
   trackRecent?: boolean;
+  /** Hide the back button (desktop default pane). */
+  hideBack?: boolean;
 }
 
-function autoResizeTextarea(el: HTMLTextAreaElement | null, scroller?: HTMLElement | null) {
+function autoResizeTextarea(el: HTMLTextAreaElement | null) {
   if (!el) return;
-  const prevHeight = el.style.height;
-  const scrollContainer = scroller ?? (el.closest('.notion-scroll') as HTMLElement | null);
-  const prevScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
-
   el.style.height = 'auto';
-  const nextHeight = `${Math.max(24, el.scrollHeight)}px`;
-  if (nextHeight !== prevHeight) {
-    el.style.height = nextHeight;
-  } else {
-    el.style.height = prevHeight;
-  }
+  el.style.height = `${Math.max(40, el.scrollHeight)}px`;
+}
 
-  if (scrollContainer && scrollContainer.scrollTop !== prevScrollTop) {
-    scrollContainer.scrollTop = prevScrollTop;
-  }
+function toPageBlocks(pageId: string, blocks: EditorBlocks): Block[] {
+  const now = new Date().toISOString();
+  return blocks.map((b, i) => ({ ...b, pageId, orderKey: (i + 1) * 1000, updatedAt: now }));
 }
 
 export const PageEditorView: React.FC<PageEditorViewProps> = ({
   pageId,
   allPages,
-  defaultModelRef,
   isOnline,
   onBack,
   onOpenPage,
@@ -129,25 +84,17 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   onNotify,
   onEditModeChange,
   trackRecent = true,
+  hideBack = false,
 }) => {
   const [page, setPage] = useState<PageWithBlocks | null>(null);
+  const [initialBlocks, setInitialBlocks] = useState<Block[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [title, setTitle] = useState('');
-  const [blocks, setBlocks] = useState<Block[]>([]);
-  const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'offline' | 'conflict' | 'error'>('idle');
   const [conflictPage, setConflictPage] = useState<PageWithBlocks | null>(null);
 
-  // Local undo / redo stacks
-  const [undoStack, setUndoStack] = useState<{ title: string; blocks: Block[] }[]>([]);
-  const [redoStack, setRedoStack] = useState<{ title: string; blocks: Block[] }[]>([]);
-
-  // Sheets & Pickers
-  const [showInsertSheet, setShowInsertSheet] = useState(false);
-  const [showFormatSheet, setShowFormatSheet] = useState(false);
-  const [showMentionSheet, setShowMentionSheet] = useState(false);
   const [showPageActions, setShowPageActions] = useState(false);
   const [showRevisions, setShowRevisions] = useState(false);
   const [revisions, setRevisions] = useState<PageRevision[]>([]);
@@ -155,107 +102,48 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [showCoverPicker, setShowCoverPicker] = useState(false);
   const [showMovePicker, setShowMovePicker] = useState(false);
 
-  // Selection AI state (PDF p.6)
-  const [selectionInfo, setSelectionInfo] = useState<{
-    blockId: string;
-    start: number;
-    end: number;
-    text: string;
-  } | null>(null);
-  const [showInlineAiSheet, setShowInlineAiSheet] = useState(false);
-  const [inlineInstruction, setInlineInstruction] = useState('保留原意，重新排版');
-  const [inlinePreview, setInlinePreview] = useState('');
-  const [inlineLoading, setInlineLoading] = useState(false);
-  const [inlineError, setInlineError] = useState<string | null>(null);
-
-  const isComposingRef = useRef(false);
+  const editorRef = useRef<NotionEditorHandle | null>(null);
+  const titleRef = useRef<HTMLTextAreaElement | null>(null);
+  const pageRef = useRef<PageWithBlocks | null>(null);
+  const titleValueRef = useRef('');
+  const blocksRef = useRef<EditorBlocks>([]);
   const saveTimerRef = useRef<number | null>(null);
   const latestRevisionRef = useRef<number>(1);
   const inFlightSaveRef = useRef(false);
-  const pendingSaveRef = useRef<{
-    pageId: string;
-    title: string;
-    blocks: Block[];
-    summary: string;
-  } | null>(null);
-  const mainScrollRef = useRef<HTMLElement | null>(null);
-  const blockInputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const localEditsRef = useRef(false);
+  const pendingSaveRef = useRef<{ pageId: string; title: string; blocks: EditorBlocks; summary: string } | null>(null);
+  const onPageMutatedRef = useRef(onPageMutated);
+  onPageMutatedRef.current = onPageMutated;
+
+  pageRef.current = page;
+  titleValueRef.current = title;
 
   const ancestors = useMemo(() => getPageAncestors(allPages, pageId), [allPages, pageId]);
-  const parentLabel = ancestors.length > 0 ? ancestors[ancestors.length - 1].title : '主页';
+  const parentLabel = ancestors.length > 0 ? ancestors[ancestors.length - 1].title || '无标题' : '主页';
 
   useEffect(() => {
     onEditModeChange?.(isEditing);
-    return () => onEditModeChange?.(false);
   }, [isEditing, onEditModeChange]);
+  useEffect(() => () => onEditModeChange?.(false), [onEditModeChange]);
 
-  // Load page from IndexedDB cache first (fast ≤500ms), then refresh from server
+  // Mentions / sub-page rows inside the editor navigate through a DOM event.
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
-    setConflictPage(null);
-    setSaveState('idle');
-    setUndoStack([]);
-    setRedoStack([]);
-    setSelectionInfo(null);
-    setIsEditing(false);
-
-    const loadPage = async () => {
-      const cached = await offlineStore.getPage(pageId);
-      if (!cancelled && cached) {
-        setPage(cached);
-        setTitle(cached.title);
-        setBlocks(cached.blocks);
-        latestRevisionRef.current = cached.revision;
-        setLoading(false);
-      }
-
-      try {
-        const fresh = await api.getPage(pageId);
-        if (cancelled) return;
-        setPage(fresh);
-        setTitle(fresh.title);
-        setBlocks(fresh.blocks);
-        latestRevisionRef.current = fresh.revision;
-        setLoading(false);
-        await offlineStore.setPage(fresh);
-        if (trackRecent) {
-          api.touchRecent('page', pageId).catch(() => {});
-        }
-      } catch (err) {
-        if (cancelled) return;
-        if (!cached) {
-          setLoadError(err instanceof Error ? err.message : '加载页面失败');
-          setLoading(false);
-        }
-      }
+    const onOpen = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (id) onOpenPage(id);
     };
+    window.addEventListener(OPEN_PAGE_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_PAGE_EVENT, onOpen);
+  }, [onOpenPage]);
 
-    void loadPage();
-    return () => {
-      cancelled = true;
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      // Flush any unsaved debounced edits cleanly instead of dropping them on navigation
-      if (pendingSaveRef.current) {
-        void flushSaveQueue();
-      }
-    };
-  }, [pageId, trackRecent]);
-
-  // Resize block textareas synchronously before paint ONLY when page loads or block count changes
-  // (individual keystrokes resize only the active textarea without triggering N-block reflow!)
-  useLayoutEffect(() => {
-    const scroller = mainScrollRef.current;
-    for (const el of Object.values(blockInputRefs.current)) {
-      autoResizeTextarea(el, scroller);
-    }
-  }, [pageId, blocks.length, loading]);
+  const applyServerPage = useCallback((fresh: PageWithBlocks, replaceEditor: boolean) => {
+    setPage(fresh);
+    setTitle(fresh.title);
+    latestRevisionRef.current = fresh.revision;
+    blocksRef.current = fresh.blocks.map(({ id, parentBlockId, type, content, props }) => ({ id, parentBlockId, type, content, props }));
+    if (replaceEditor) editorRef.current?.replaceContent(fresh.blocks);
+    requestAnimationFrame(() => autoResizeTextarea(titleRef.current));
+  }, []);
 
   const flushSaveQueue = useCallback(async () => {
     if (inFlightSaveRef.current) return;
@@ -268,31 +156,26 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     const operations = [
       {
         type: 'replace_all' as const,
-        blocks: job.blocks.map((b) => ({
-          id: b.id,
-          parentBlockId: b.parentBlockId,
-          type: b.type,
-          content: b.content,
-          props: b.props,
-        })),
+        blocks: job.blocks.map((b) => ({ id: b.id, parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props })),
       },
     ];
+    const enqueueOffline = () =>
+      offlineStore.enqueueOp({
+        id: opId,
+        pageId: job.pageId,
+        baseRevision: latestRevisionRef.current,
+        title: job.title,
+        operations,
+        opId,
+        createdAt: new Date().toISOString(),
+      });
 
     try {
       if (!navigator.onLine) {
         setSaveState('offline');
-        await offlineStore.enqueueOp({
-          id: opId,
-          pageId: job.pageId,
-          baseRevision: latestRevisionRef.current,
-          title: job.title,
-          operations,
-          opId,
-          createdAt: new Date().toISOString(),
-        });
+        await enqueueOffline();
         return;
       }
-
       setSaveState('saving');
       const res = await api.applyPageOps(job.pageId, {
         baseRevision: latestRevisionRef.current,
@@ -303,8 +186,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       });
       latestRevisionRef.current = res.page.revision;
       setPage(res.page);
-      onPageMutated(res.page);
-      await offlineStore.setPage(res.page);
+      onPageMutatedRef.current(res.page);
+      void offlineStore.setPage(res.page);
       setSaveState('idle');
     } catch (err) {
       if (err instanceof ApiConflictError) {
@@ -312,313 +195,146 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         setSaveState('conflict');
       } else {
         setSaveState('offline');
-        await offlineStore.enqueueOp({
-          id: opId,
-          pageId: job.pageId,
-          baseRevision: latestRevisionRef.current,
-          title: job.title,
-          operations,
-          opId,
-          createdAt: new Date().toISOString(),
-        });
+        await enqueueOffline();
       }
     } finally {
       inFlightSaveRef.current = false;
-      // If newer edits arrived while this save was in flight, immediately flush them with the fresh revision!
-      if (pendingSaveRef.current) {
-        void flushSaveQueue();
-      }
+      if (pendingSaveRef.current) void flushSaveQueue();
     }
-  }, [onPageMutated]);
+  }, []);
 
   const schedulePersist = useCallback(
-    (nextTitle: string, nextBlocks: Block[], summary = '编辑页面内容') => {
+    (nextTitle: string, nextBlocks: EditorBlocks, summary = '编辑页面内容') => {
+      localEditsRef.current = true;
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-
-      // Immediately persist local draft to IndexedDB
-      if (page) {
-        const draftPage: PageWithBlocks = {
-          ...page,
+      const current = pageRef.current;
+      if (current) {
+        void offlineStore.setPage({
+          ...current,
           title: nextTitle,
-          blocks: nextBlocks,
+          blocks: toPageBlocks(pageId, nextBlocks),
           updatedAt: new Date().toISOString(),
-        };
-        void offlineStore.setPage(draftPage);
+        });
       }
-
-      pendingSaveRef.current = {
-        pageId,
-        title: nextTitle,
-        blocks: nextBlocks,
-        summary,
-      };
-
+      pendingSaveRef.current = { pageId, title: nextTitle, blocks: nextBlocks, summary };
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
         void flushSaveQueue();
-      }, 420);
+      }, 450);
     },
-    [page, pageId, flushSaveQueue]
+    [pageId, flushSaveQueue]
   );
 
-  const pushUndoSnapshot = useCallback(() => {
-    setUndoStack((prev) => [...prev.slice(-29), { title, blocks: blocks.map((b) => ({ ...b, props: { ...b.props } })) }]);
-    setRedoStack([]);
-  }, [title, blocks]);
+  // Load from IndexedDB cache first (instant), then refresh from server.
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    setConflictPage(null);
+    setSaveState('idle');
+    setIsEditing(false);
+    setPage(null);
+    setInitialBlocks(null);
+    localEditsRef.current = false;
 
-  const handleUndo = () => {
-    if (undoStack.length === 0) return;
-    const last = undoStack[undoStack.length - 1];
-    setRedoStack((prev) => [...prev, { title, blocks }]);
-    setUndoStack((prev) => prev.slice(0, -1));
-    setTitle(last.title);
-    setBlocks(last.blocks);
-    schedulePersist(last.title, last.blocks, '撤销修改');
-  };
-
-  const handleRedo = () => {
-    if (redoStack.length === 0) return;
-    const next = redoStack[redoStack.length - 1];
-    setUndoStack((prev) => [...prev, { title, blocks }]);
-    setRedoStack((prev) => prev.slice(0, -1));
-    setTitle(next.title);
-    setBlocks(next.blocks);
-    schedulePersist(next.title, next.blocks, '重做修改');
-  };
-
-  const handleTitleChange = (val: string) => {
-    pushUndoSnapshot();
-    setTitle(val);
-    schedulePersist(val, blocks, '修改标题');
-  };
-
-  const updateBlock = (blockId: string, updater: (b: Block) => Block, recordUndo = false) => {
-    if (recordUndo) pushUndoSnapshot();
-    setBlocks((prev) => {
-      const next = prev.map((b) => (b.id === blockId ? updater(b) : b));
-      schedulePersist(title, next);
-      return next;
-    });
-  };
-
-  const insertBlock = (type: BlockType, afterId?: string | null, extraProps: Block['props'] = {}, content = '') => {
-    pushUndoSnapshot();
-    const newId = `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const defaultProps: Block['props'] = {
-      ...(type === 'todo' ? { checked: false } : {}),
-      ...(type === 'toggle' ? { collapsed: false, details: '' } : {}),
-      ...(type === 'callout' ? { icon: '💡' } : {}),
-      ...(type === 'code' ? { language: 'typescript' } : {}),
-      ...(type === 'table'
-        ? {
-            rows: [
-              ['列 1', '列 2', '列 3'],
-              ['', '', ''],
-            ],
-          }
-        : {}),
-      ...extraProps,
-    };
-
-    const newBlock: Block = {
-      id: newId,
-      pageId,
-      parentBlockId: null,
-      orderKey: 0,
-      type,
-      content,
-      props: defaultProps,
-      updatedAt: new Date().toISOString(),
-    };
-
-    setBlocks((prev) => {
-      const list = prev.slice();
-      const idx = afterId ? list.findIndex((b) => b.id === afterId) : list.length - 1;
-      list.splice(idx + 1, 0, newBlock);
-      const normalized = list.map((b, i) => ({ ...b, orderKey: (i + 1) * 1000 }));
-      schedulePersist(title, normalized, `插入${type}块`);
-      return normalized;
-    });
-
-    setFocusedBlockId(newId);
-    setIsEditing(true);
-    setShowInsertSheet(false);
-    setTimeout(() => {
-      blockInputRefs.current[newId]?.focus();
-    }, 40);
-  };
-
-  const deleteBlock = (blockId: string) => {
-    pushUndoSnapshot();
-    setBlocks((prev) => {
-      const idx = prev.findIndex((b) => b.id === blockId);
-      let next = prev.filter((b) => b.id !== blockId);
-      if (next.length === 0) {
-        next = [
-          {
-            id: `blk-${Date.now().toString(36)}`,
-            pageId,
-            parentBlockId: null,
-            orderKey: 1000,
-            type: 'paragraph',
-            content: '',
-            props: {},
-            updatedAt: new Date().toISOString(),
-          },
-        ];
+    const loadPage = async () => {
+      const cached = await offlineStore.getPage(pageId);
+      let shownRevision: number | null = null;
+      if (!cancelled && cached) {
+        applyServerPage(cached, false);
+        setInitialBlocks(cached.blocks);
+        shownRevision = cached.revision;
+        setLoading(false);
       }
-      schedulePersist(title, next, '删除内容块');
-      const focusTarget = next[Math.max(0, idx - 1)]?.id;
-      if (focusTarget) {
-        setFocusedBlockId(focusTarget);
-        setTimeout(() => blockInputRefs.current[focusTarget]?.focus(), 30);
-      }
-      return next;
-    });
-  };
-
-  const moveBlock = (blockId: string, dir: -1 | 1) => {
-    const idx = blocks.findIndex((b) => b.id === blockId);
-    const targetIdx = idx + dir;
-    if (idx < 0 || targetIdx < 0 || targetIdx >= blocks.length) return;
-    pushUndoSnapshot();
-    const next = blocks.slice();
-    const [moved] = next.splice(idx, 1);
-    next.splice(targetIdx, 0, moved);
-    const normalized = next.map((b, i) => ({ ...b, orderKey: (i + 1) * 1000 }));
-    setBlocks(normalized);
-    schedulePersist(title, normalized, '调整块顺序');
-  };
-
-  const wrapSelectionFormat = (wrapper: string) => {
-    if (!focusedBlockId) return;
-    const el = blockInputRefs.current[focusedBlockId];
-    const blk = blocks.find((b) => b.id === focusedBlockId);
-    if (!blk) return;
-    const start = el?.selectionStart ?? blk.content.length;
-    const end = el?.selectionEnd ?? blk.content.length;
-    const selected = blk.content.slice(start, end) || '文本';
-    const nextContent = `${blk.content.slice(0, start)}${wrapper}${selected}${wrapper}${blk.content.slice(end)}`;
-    updateBlock(focusedBlockId, (b) => ({ ...b, content: nextContent }), true);
-    setShowFormatSheet(false);
-  };
-
-  const insertPageMention = (targetPage: Page) => {
-    const token = `[[${targetPage.id}|${targetPage.title}]]`;
-    if (focusedBlockId) {
-      updateBlock(
-        focusedBlockId,
-        (b) => ({ ...b, content: b.content ? `${b.content} ${token}` : token }),
-        true
-      );
-    } else {
-      insertBlock('paragraph', null, {}, token);
-    }
-    setShowMentionSheet(false);
-  };
-
-  const handleFileUpload = async (file: File, kind: 'image' | 'attachment') => {
-    const reader = new FileReader();
-    reader.onload = async () => {
       try {
-        const base64Data = String(reader.result || '');
-        const uploaded = await api.uploadAttachment({
-          fileName: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          base64Data,
-        });
-        insertBlock(kind, focusedBlockId, {
-          attachmentId: uploaded.id,
-          url: uploaded.url,
-          fileName: uploaded.fileName,
-          fileSize: uploaded.size,
-          mimeType: uploaded.mimeType,
-          caption: kind === 'image' ? uploaded.fileName : undefined,
-        });
-        onNotify(kind === 'image' ? '图片已插入' : '附件已上传');
+        const fresh = await api.getPage(pageId);
+        if (cancelled) return;
+        if (shownRevision === null) {
+          applyServerPage(fresh, false);
+          setInitialBlocks(fresh.blocks);
+        } else if (!localEditsRef.current && fresh.revision !== shownRevision) {
+          applyServerPage(fresh, true);
+        } else {
+          setPage(fresh);
+          latestRevisionRef.current = fresh.revision;
+        }
+        setLoading(false);
+        void offlineStore.setPage(fresh);
+        if (trackRecent) api.touchRecent('page', pageId).catch(() => {});
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : '上传失败');
+        if (cancelled) return;
+        if (!cached) {
+          setLoadError(err instanceof Error ? err.message : '加载页面失败');
+          setLoading(false);
+        }
       }
     };
-    reader.readAsDataURL(file);
-  };
 
-  // Selection tracking inside block textareas
-  const handleTextareaSelect = (blockId: string, el: HTMLTextAreaElement) => {
-    const start = el.selectionStart ?? 0;
-    const end = el.selectionEnd ?? 0;
-    if (end > start) {
-      const text = el.value.slice(start, end);
-      if (text.trim().length > 0) {
-        setSelectionInfo({ blockId, start, end, text });
+    void loadPage();
+    return () => {
+      cancelled = true;
+      editorRef.current?.flush();
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingSaveRef.current) void flushSaveQueue();
+    };
+  }, [pageId, trackRecent, applyServerPage, flushSaveQueue]);
+
+  // Reload when the AI agent changed this page on the server.
+  useEffect(() => {
+    const onUpdated = async (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (id !== pageId) return;
+      editorRef.current?.flush();
+      if (pendingSaveRef.current || inFlightSaveRef.current) {
+        // Our own save will hit a revision conflict and surface the banner.
+        void flushSaveQueue();
         return;
       }
-    }
-    if (selectionInfo?.blockId === blockId) {
-      setSelectionInfo(null);
-    }
-  };
+      try {
+        const fresh = await api.getPage(pageId);
+        if (fresh.revision !== latestRevisionRef.current) {
+          applyServerPage(fresh, true);
+          void offlineStore.setPage(fresh);
+          onNotify('页面已根据 AI 的修改更新');
+        }
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener(PAGE_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(PAGE_UPDATED_EVENT, onUpdated);
+  }, [pageId, applyServerPage, flushSaveQueue, onNotify]);
 
-  // Trigger Selection AI preview
-  const openInlineAi = () => {
-    const targetBlk = focusedBlockId ? blocks.find((b) => b.id === focusedBlockId) : blocks[0];
-    if (!selectionInfo && targetBlk && targetBlk.content.trim()) {
-      setSelectionInfo({
-        blockId: targetBlk.id,
-        start: 0,
-        end: targetBlk.content.length,
-        text: targetBlk.content,
-      });
-    } else if (!selectionInfo && page) {
-      onOpenPageAi(page);
-      return;
-    }
-    setInlinePreview('');
-    setInlineError(null);
-    setShowInlineAiSheet(true);
-  };
+  // Flush pending saves when the tab is hidden / closed.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        editorRef.current?.flush();
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        void flushSaveQueue();
+      }
+    };
+    document.addEventListener('visibilitychange', onHide);
+    return () => document.removeEventListener('visibilitychange', onHide);
+  }, [flushSaveQueue]);
 
-  const runInlinePreview = async () => {
-    if (!selectionInfo || !inlineInstruction.trim()) return;
-    setInlineLoading(true);
-    setInlineError(null);
-    try {
-      const res = await api.inlineAiEdit({
-        modelRef: defaultModelRef,
-        selectedText: selectionInfo.text,
-        instruction: inlineInstruction.trim(),
-        pageTitle: title || '无标题',
-      });
-      setInlinePreview(res.previewText);
-    } catch (err) {
-      setInlineError(err instanceof Error ? err.message : 'AI 预览生成失败');
-    } finally {
-      setInlineLoading(false);
-    }
-  };
+  const handleBlocksChange = useCallback(
+    (blocks: EditorBlocks) => {
+      blocksRef.current = blocks;
+      schedulePersist(titleValueRef.current, blocks);
+    },
+    [schedulePersist]
+  );
 
-  const applyInlineResult = (mode: 'replace' | 'insert_below') => {
-    if (!selectionInfo || !inlinePreview.trim()) return;
-    if (mode === 'replace') {
-      updateBlock(
-        selectionInfo.blockId,
-        (b) => ({
-          ...b,
-          content:
-            b.content.slice(0, selectionInfo.start) +
-            inlinePreview.trim() +
-            b.content.slice(selectionInfo.end),
-        }),
-        true
-      );
-      onNotify('已替换选区内容');
-    } else {
-      insertBlock('paragraph', selectionInfo.blockId, {}, inlinePreview.trim());
-      onNotify('已插入到当前块下方');
-    }
-    setShowInlineAiSheet(false);
-    setSelectionInfo(null);
-    setInlinePreview('');
+  const handleTitleChange = (val: string) => {
+    setTitle(val);
+    schedulePersist(val, blocksRef.current, '修改标题');
   };
 
   const handleMetaUpdate = async (patch: Parameters<typeof api.updatePageMeta>[1]) => {
@@ -627,7 +343,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       latestRevisionRef.current = updated.revision;
       setPage(updated);
       onPageMutated(updated);
-      await offlineStore.setPage(updated);
+      void offlineStore.setPage(updated);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更新失败');
     }
@@ -646,13 +362,13 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
   const restoreRevision = async (revNum: number) => {
     try {
+      editorRef.current?.flush();
       const restored = await api.restorePageRevision(pageId, revNum);
-      latestRevisionRef.current = restored.revision;
-      setPage(restored);
-      setTitle(restored.title);
-      setBlocks(restored.blocks);
+      pendingSaveRef.current = null;
+      localEditsRef.current = false;
+      applyServerPage(restored, true);
       onPageMutated(restored);
-      await offlineStore.setPage(restored);
+      void offlineStore.setPage(restored);
       setShowRevisions(false);
       onNotify(`已恢复至版本 r${revNum}`);
     } catch (err) {
@@ -661,7 +377,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   };
 
   const exportPageMarkdown = () => {
-    const md = blocksToMarkdown(title || '无标题', blocks);
+    const md = blocksToMarkdown(title || '无标题', toPageBlocks(pageId, blocksRef.current));
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -673,79 +389,64 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     onNotify('已导出 Markdown');
   };
 
+  const loadLatestFromConflict = () => {
+    if (!conflictPage) return;
+    pendingSaveRef.current = null;
+    localEditsRef.current = false;
+    applyServerPage(conflictPage, true);
+    setConflictPage(null);
+    setSaveState('idle');
+  };
+
   const resolveConflictKeepBoth = async () => {
     if (!conflictPage) return;
-    // Save local draft as a sibling copy, then load latest server page
     try {
-      const copy = await api.createPage({
-        parentId: conflictPage.parentId,
-        title: `${title || '无标题'} (冲突副本)`,
-        icon: conflictPage.icon,
-      });
+      const copyTitle = `${title || '无标题'} (冲突副本)`;
+      const copy = await api.createPage({ parentId: conflictPage.parentId, title: copyTitle, icon: conflictPage.icon });
       await api.applyPageOps(copy.id, {
-        title: `${title || '无标题'} (冲突副本)`,
+        title: copyTitle,
         operations: [
           {
             type: 'replace_all',
-            blocks: blocks.map((b) => ({
-              parentBlockId: null,
-              type: b.type,
-              content: b.content,
-              props: b.props,
-            })),
+            blocks: blocksRef.current.map((b) => ({ parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props })),
           },
         ],
       });
-      setPage(conflictPage);
-      setTitle(conflictPage.title);
-      setBlocks(conflictPage.blocks);
-      latestRevisionRef.current = conflictPage.revision;
-      setConflictPage(null);
-      setSaveState('idle');
+      loadLatestFromConflict();
       onNotify('已保留你的内容为独立副本，并加载最新版本');
     } catch {
       onNotify('创建副本失败');
     }
   };
 
-  const renderInlineMentions = (text: string) => {
-    const regex = /\[\[([a-zA-Z0-9_-]+)\|([^\]]+)\]\]/g;
-    if (!regex.test(text)) return null;
-    regex.lastIndex = 0;
-    const links: { id: string; label: string }[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(text)) !== null) {
-      links.push({ id: m[1], label: m[2] });
-    }
-    if (links.length === 0) return null;
-    return (
-      <div className="flex flex-wrap gap-2 mt-1">
-        {links.map((lk, idx) => (
-          <button
-            key={`${lk.id}-${idx}`}
-            type="button"
-            onClick={() => onOpenPage(lk.id)}
-            className="inline-flex items-center gap-1 text-[13px] text-[#2383E2] hover:underline"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>{lk.label}</span>
-          </button>
-        ))}
-      </div>
-    );
+  const createSubpage = () => {
+    editorRef.current?.flush();
+    void flushSaveQueue().then(() => onCreateSubpage(pageId));
+  };
+
+  const askPageAi = () => {
+    if (!page) return;
+    editorRef.current?.flush();
+    onOpenPageAi({ ...page, title, blocks: toPageBlocks(pageId, blocksRef.current) });
   };
 
   const activeCover = COVER_PRESETS.find((c) => c.key === page?.coverKey);
-  let numberedIndex = 0;
 
   if (loading && !page) {
     return (
-      <div className="flex-1 flex flex-col bg-[#FFFFFF] dark:bg-[#202020]">
-        <div className="h-14 px-4 flex items-center gap-2 border-b border-black/[0.06] dark:border-white/[0.06]">
-          <button type="button" onClick={onBack} aria-label="返回" className="w-10 h-10 flex items-center justify-center rounded-full">
-            <ChevronLeft className="w-5 h-5" />
-          </button>
-          <span className="text-[15px] text-[#777773] dark:text-[#ABA9A4]">加载页面中…</span>
+      <div className="flex-1 flex flex-col bg-[#FFFFFF] dark:bg-[#191919]">
+        <div className="h-14 px-4 flex items-center gap-2" style={{ paddingTop: 'var(--safe-top)' }}>
+          {!hideBack && (
+            <button type="button" onClick={onBack} aria-label="返回" className="w-10 h-10 flex items-center justify-center rounded-full">
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+          )}
+        </div>
+        <div className="max-w-[760px] w-full mx-auto px-6 sm:px-14 pt-10 space-y-4 animate-pulse">
+          <div className="h-9 w-2/3 rounded-md bg-black/[0.05] dark:bg-white/[0.06]" />
+          <div className="h-4 w-full rounded bg-black/[0.04] dark:bg-white/[0.05]" />
+          <div className="h-4 w-5/6 rounded bg-black/[0.04] dark:bg-white/[0.05]" />
+          <div className="h-4 w-3/4 rounded bg-black/[0.04] dark:bg-white/[0.05]" />
         </div>
       </div>
     );
@@ -753,12 +454,12 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
   if (loadError && !page) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-6 text-center bg-[#FFFFFF] dark:bg-[#202020]">
-        <p className="text-[15px] text-[#777773] dark:text-[#ABA9A4] mb-4">{loadError}</p>
+      <div className="flex-1 flex flex-col items-center justify-center p-6 text-center bg-[#FFFFFF] dark:bg-[#191919]">
+        <p className="text-[15px] text-[#787774] dark:text-[#9B9A97] mb-4">{loadError}</p>
         <button
           type="button"
           onClick={onBack}
-          className="h-10 px-5 rounded-xl bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] text-[14.5px]"
+          className="h-10 px-5 rounded-xl bg-[#37352F] dark:bg-[#E6E6E4] text-white dark:text-[#191919] text-[14.5px]"
         >
           返回主页
         </button>
@@ -767,77 +468,64 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   }
 
   return (
-    <div className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#202020]">
-      {/* Hidden file inputs for image & attachment blocks */}
-      <input
-        ref={imageInputRef}
-        type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void handleFileUpload(f, 'image');
-          e.target.value = '';
-        }}
-      />
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".pdf,.txt,.md,.json,image/*"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void handleFileUpload(f, 'attachment');
-          e.target.value = '';
-        }}
-      />
-
-      {/* Top Navigation Bar (PDF p.6: Back, Breadcrumb/Parent, ···, 完成 when editing) */}
+    <div className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919]">
+      {/* Top bar */}
       <header
-        className="shrink-0 z-20 px-3 sm:px-5 pb-2 flex items-center justify-between gap-2 bg-[#FFFFFF]/92 dark:bg-[#202020]/92 backdrop-blur-md border-b border-black/[0.05] dark:border-white/[0.05]"
-        style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
+        className="shrink-0 z-20 px-2 sm:px-3 pb-1.5 flex items-center justify-between gap-2 bg-[#FFFFFF]/90 dark:bg-[#191919]/90 backdrop-blur-md"
+        style={{ paddingTop: 'calc(var(--safe-top) + 6px)' }}
       >
         <div className="flex items-center gap-1 min-w-0">
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label={`返回${parentLabel}`}
-            className="notion-press h-10 px-2 rounded-xl flex items-center gap-0.5 text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] min-w-0"
-          >
-            <ChevronLeft className="w-[21px] h-[21px] shrink-0" />
-            <span className="text-[15px] truncate max-w-[160px] sm:max-w-[260px]">
-              {parentLabel}
+          {!hideBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label={`返回${parentLabel}`}
+              className="notion-press h-9 px-1.5 rounded-lg flex items-center gap-0.5 text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] min-w-0"
+            >
+              <ChevronLeft className="w-[20px] h-[20px] shrink-0" />
+              <span className="text-[14px] truncate max-w-[140px] sm:max-w-[220px]">{parentLabel}</span>
+            </button>
+          )}
+          <nav className="hidden sm:flex items-center gap-1 min-w-0 text-[14px] text-[#37352F] dark:text-[#E6E6E4]" aria-label="页面路径">
+            {!hideBack && <span className="text-[#9B9A97]">/</span>}
+            <span className="truncate max-w-[260px] px-1.5 py-0.5">
+              {page?.icon ? `${page.icon} ` : ''}
+              {title || '无标题'}
             </span>
-          </button>
+          </nav>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {saveState === 'saving' && (
-            <span className="text-[12px] text-[#777773] dark:text-[#8E8C87] px-1.5">保存中</span>
-          )}
-          {(!isOnline || saveState === 'offline') && (
-            <span className="text-[12px] text-amber-500 px-1.5">离线草稿</span>
-          )}
-
+          <span className="text-[12px] text-[#9B9A97] px-1.5 tabular-nums" aria-live="polite">
+            {saveState === 'saving' ? '保存中…' : !isOnline || saveState === 'offline' ? '离线草稿' : ''}
+          </span>
+          <button
+            type="button"
+            onClick={askPageAi}
+            aria-label="向当前页提问 AI"
+            title="针对此页问 AI"
+            className="hidden sm:flex h-8 px-2 rounded-lg items-center gap-1.5 text-[14px] text-[#37352F] dark:text-[#E6E6E4] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+          >
+            <NotionAiAvatar size={18} />
+            <span>问 AI</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowPageActions(true)}
             aria-label="页面更多操作"
-            className="w-10 h-10 rounded-full flex items-center justify-center text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            className="w-9 h-9 rounded-lg flex items-center justify-center text-[#37352F] dark:text-[#E6E6E4] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
           >
-            <MoreHorizontal className="w-[20px] h-[20px]" />
+            <MoreHorizontal className="w-[19px] h-[19px]" />
           </button>
-
           {isEditing && (
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
-                setIsEditing(false);
-                setFocusedBlockId(null);
-                setSelectionInfo(null);
                 (document.activeElement as HTMLElement | null)?.blur();
+                setIsEditing(false);
               }}
-              className="h-9 px-3 rounded-lg text-[15px] font-medium text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+              className="sm:hidden h-8 px-2.5 rounded-lg text-[15px] font-medium text-[#2383E2]"
             >
               完成
             </button>
@@ -845,603 +533,120 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       </header>
 
-      {/* Conflict Alert Banner (Never silently overwrites per PDF p.13) */}
+      {/* Conflict banner — never silently overwrites */}
       {saveState === 'conflict' && conflictPage && (
         <div className="shrink-0 px-4 py-2.5 bg-amber-500/15 border-b border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[13.5px]">
           <span className="text-amber-700 dark:text-amber-300">
-            检测到版本冲突（服务端已更新至 r{conflictPage.revision}），已暂存你的本地修改。
+            页面已在别处更新（r{conflictPage.revision}），你的修改暂存在本地。
           </span>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={resolveConflictKeepBoth}
-              className="h-8 px-3 rounded-lg bg-amber-600 text-white text-[12.5px] font-medium"
-            >
+            <button type="button" onClick={resolveConflictKeepBoth} className="h-8 px-3 rounded-lg bg-amber-600 text-white text-[12.5px] font-medium">
               保留两份内容
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPage(conflictPage);
-                setTitle(conflictPage.title);
-                setBlocks(conflictPage.blocks);
-                latestRevisionRef.current = conflictPage.revision;
-                setConflictPage(null);
-                setSaveState('idle');
-              }}
-              className="h-8 px-3 rounded-lg bg-black/10 dark:bg-white/10 text-[12.5px]"
-            >
+            <button type="button" onClick={loadLatestFromConflict} className="h-8 px-3 rounded-lg bg-black/10 dark:bg-white/10 text-[12.5px]">
               载入最新
             </button>
           </div>
         </div>
       )}
 
-      {/* Main Single-Column Document Scroll Container */}
-      <main ref={mainScrollRef} className="notion-scroll flex-1">
-        {/* Optional Cover Banner */}
+      <main className="notion-scroll flex-1">
         {activeCover && (
-          <div
-            className={`relative h-28 sm:h-36 w-full bg-gradient-to-r ${activeCover.style}`}
-          >
+          <div className={`group relative h-[30vh] max-h-[280px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
             <button
               type="button"
               onClick={() => setShowCoverPicker(true)}
-              className="absolute right-4 bottom-3 h-8 px-2.5 rounded-lg bg-black/35 text-white/90 text-[12px] backdrop-blur-sm hover:bg-black/50"
+              className="absolute right-4 bottom-3 h-7 px-2.5 rounded-md bg-white/80 dark:bg-black/50 text-[#37352F] dark:text-white/90 text-[12px] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
             >
               更换封面
             </button>
           </div>
         )}
 
-        <div className="max-w-[720px] mx-auto px-5 sm:px-8 pt-6 pb-36">
-          {/* Subtle "添加图标 / 添加封面" affordance bar (PDF p.6) */}
-          <div className="flex items-center gap-3 mb-2 text-[13px] text-[#777773] dark:text-[#7D7C78]">
-            {!page?.icon && (
+        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[40vh]">
+          <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[42px]' : 'pt-6') : 'pt-6 sm:pt-[96px]'}`}>
+            {page?.icon && (
               <button
                 type="button"
                 onClick={() => setShowIconPicker(true)}
-                className="py-1 hover:text-[#272725] dark:hover:text-[#EBEBEB] transition-colors"
+                aria-label="更换页面图标"
+                className="relative mb-2 -ml-1 w-[78px] h-[78px] rounded-lg text-[64px] leading-none flex items-center justify-center hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors"
               >
-                添加图标
+                {page.icon}
               </button>
             )}
-            {!page?.coverKey && (
-              <button
-                type="button"
-                onClick={() => setShowCoverPicker(true)}
-                className="py-1 hover:text-[#272725] dark:hover:text-[#EBEBEB] transition-colors"
-              >
-                添加封面
-              </button>
-            )}
-          </div>
 
-          {/* Page Icon */}
-          {page?.icon && (
-            <button
-              type="button"
-              onClick={() => setShowIconPicker(true)}
-              aria-label="更换页面图标"
-              className="mb-2 text-[40px] leading-none hover:opacity-80 transition-opacity"
-            >
-              {page.icon}
-            </button>
-          )}
-
-          {/* Editable Document Title (30-34px bold per PDF p.7) */}
-          <textarea
-            value={title}
-            onChange={(e) => {
-              handleTitleChange(e.target.value);
-              autoResizeTextarea(e.target);
-            }}
-            onFocus={() => setIsEditing(true)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !isComposingRef.current) {
-                e.preventDefault();
-                const firstId = blocks[0]?.id;
-                if (firstId) {
-                  setFocusedBlockId(firstId);
-                  blockInputRefs.current[firstId]?.focus();
-                } else {
-                  insertBlock('paragraph', null);
-                }
-              }
-            }}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false;
-            }}
-            rows={1}
-            placeholder="无标题"
-            aria-label="页面标题"
-            className="w-full bg-transparent resize-none overflow-hidden text-[30px] sm:text-[34px] font-bold leading-[1.2] tracking-[-0.02em] text-[#272725] dark:text-[#EBEBEB] placeholder:text-[#ABA9A4]/50 focus:outline-none mb-4"
-          />
-
-          {/* Inline Selection Floating Bar (PDF p.6: ✳ AI | 复制 | Aa | ···) */}
-          {selectionInfo && (
-            <div className="sticky top-2 z-20 mb-3 flex justify-center">
-              <div className="inline-flex items-center gap-0.5 p-1 rounded-xl bg-[#FFFFFF] dark:bg-[#2C2C2A] border border-black/[0.10] dark:border-white/[0.12] shadow-lg">
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={openInlineAi}
-                  className="h-9 px-3 rounded-lg flex items-center gap-1.5 text-[14px] font-medium text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  <span>AI</span>
+            <div className="flex items-center gap-1 h-7 -ml-1.5 mb-1 text-[14px] text-[#9B9A97] opacity-100 sm:opacity-0 sm:group-hover/title:opacity-100 transition-opacity">
+              {!page?.icon && (
+                <button type="button" onClick={() => setShowIconPicker(true)} className="h-7 px-1.5 rounded-md flex items-center gap-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
+                  <Smile className="w-4 h-4" />
+                  <span>添加图标</span>
                 </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    navigator.clipboard?.writeText(selectionInfo.text).catch(() => {});
-                    onNotify('已复制选区');
-                  }}
-                  className="h-9 px-3 rounded-lg text-[14px] text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-                >
-                  复制
+              )}
+              {!page?.coverKey && (
+                <button type="button" onClick={() => setShowCoverPicker(true)} className="h-7 px-1.5 rounded-md flex items-center gap-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]">
+                  <ImageIcon className="w-4 h-4" />
+                  <span>添加封面</span>
                 </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setShowFormatSheet(true)}
-                  className="h-9 px-3 rounded-lg text-[14px] font-medium text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-                >
-                  Aa
-                </button>
-              </div>
+              )}
             </div>
-          )}
 
-          {/* Structured Blocks List */}
-          <div className="space-y-1.5" data-testid="editor-blocks">
-            {blocks.map((block) => {
-              if (block.type === 'numbered_list') {
-                numberedIndex += 1;
-              } else {
-                numberedIndex = 0;
-              }
-              const currentNum = numberedIndex;
-              const isFocused = focusedBlockId === block.id;
-
-              const commonTextareaProps = {
-                ref: (el: HTMLTextAreaElement | null) => {
-                  if (el) {
-                    if (blockInputRefs.current[block.id] !== el) {
-                      blockInputRefs.current[block.id] = el;
-                      autoResizeTextarea(el, mainScrollRef.current);
-                    }
-                  } else {
-                    delete blockInputRefs.current[block.id];
-                  }
-                },
-                value: block.content,
-                rows: 1,
-                onFocus: () => {
-                  setFocusedBlockId(block.id);
-                  setIsEditing(true);
-                },
-                onSelect: (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
-                  handleTextareaSelect(block.id, e.currentTarget);
-                },
-                onCompositionStart: () => {
-                  isComposingRef.current = true;
-                },
-                onCompositionEnd: () => {
-                  isComposingRef.current = false;
-                },
-                onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-                  autoResizeTextarea(e.target, mainScrollRef.current);
-                  updateBlock(block.id, (b) => ({ ...b, content: e.target.value }));
-                },
-                onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-                  if (isComposingRef.current) return;
-                  if (e.key === 'Enter' && !e.shiftKey && block.type !== 'code') {
-                    e.preventDefault();
-                    const nextType: BlockType =
-                      block.type === 'bullet_list' || block.type === 'numbered_list' || block.type === 'todo'
-                        ? block.type
-                        : 'paragraph';
-                    insertBlock(nextType, block.id);
-                  } else if (e.key === 'Backspace' && block.content === '' && blocks.length > 1) {
-                    e.preventDefault();
-                    if (block.type !== 'paragraph') {
-                      updateBlock(block.id, (b) => ({ ...b, type: 'paragraph' }), true);
-                    } else {
-                      deleteBlock(block.id);
-                    }
-                  }
-                },
-              };
-
-              if (block.type === 'divider') {
-                return (
-                  <div
-                    key={block.id}
-                    onClick={() => {
-                      setFocusedBlockId(block.id);
-                      setIsEditing(true);
-                    }}
-                    className={`py-3 cursor-pointer rounded ${isFocused ? 'bg-black/[0.04] dark:bg-white/[0.05]' : ''}`}
-                  >
-                    <hr className="border-black/[0.10] dark:border-white/[0.12]" />
-                  </div>
-                );
-              }
-
-              if (block.type === 'subpage') {
-                return (
-                  <button
-                    key={block.id}
-                    type="button"
-                    onClick={() => {
-                      if (block.props.targetPageId) onOpenPage(block.props.targetPageId);
-                    }}
-                    className="notion-press w-full min-h-[44px] px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
-                  >
-                    <NotionPageIcon className="w-[18px] h-[18px] text-[#777773] dark:text-[#8E8C87] shrink-0" />
-                    <span className="text-[16.5px] text-[#272725] dark:text-[#EBEBEB] underline decoration-black/20 dark:decoration-white/20 underline-offset-4 truncate">
-                      {block.content || '无标题子页面'}
-                    </span>
-                  </button>
-                );
-              }
-
-              if (block.type === 'table') {
-                const rows = block.props.rows || [
-                  ['列 1', '列 2'],
-                  ['', ''],
-                ];
-                const updateCell = (rIdx: number, cIdx: number, val: string) => {
-                  const nextRows = rows.map((r, i) => (i === rIdx ? r.map((c, j) => (j === cIdx ? val : c)) : r));
-                  updateBlock(block.id, (b) => ({ ...b, props: { ...b.props, rows: nextRows } }));
-                };
-                const addRow = () => {
-                  const cols = rows[0]?.length || 2;
-                  const nextRows = [...rows, Array(cols).fill('')];
-                  updateBlock(block.id, (b) => ({ ...b, props: { ...b.props, rows: nextRows } }), true);
-                };
-                const addCol = () => {
-                  const nextRows = rows.map((r, i) => [...r, i === 0 ? `列 ${r.length + 1}` : '']);
-                  updateBlock(block.id, (b) => ({ ...b, props: { ...b.props, rows: nextRows } }), true);
-                };
-
-                return (
-                  <div key={block.id} className="my-3 overflow-x-auto">
-                    <table className="w-full border-collapse text-[14.5px] tabular-nums">
-                      <tbody>
-                        {rows.map((row, rIdx) => (
-                          <tr key={rIdx} className={rIdx === 0 ? 'bg-black/[0.035] dark:bg-white/[0.05]' : ''}>
-                            {row.map((cell, cIdx) => (
-                              <td
-                                key={cIdx}
-                                className="border border-black/[0.10] dark:border-white/[0.12] p-0 min-w-[96px]"
-                              >
-                                <input
-                                  type="text"
-                                  value={cell}
-                                  onFocus={() => {
-                                    setFocusedBlockId(block.id);
-                                    setIsEditing(true);
-                                  }}
-                                  onChange={(e) => updateCell(rIdx, cIdx, e.target.value)}
-                                  className={`w-full px-2.5 py-2 bg-transparent text-[14.5px] focus:outline-none focus:bg-[#2383E2]/10 ${
-                                    rIdx === 0 ? 'font-semibold' : ''
-                                  }`}
-                                />
-                              </td>
-                            ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                    <div className="flex items-center gap-2 mt-1.5">
-                      <button
-                        type="button"
-                        onClick={addRow}
-                        className="h-8 px-2.5 rounded-lg text-[12.5px] text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-                      >
-                        + 添加行
-                      </button>
-                      <button
-                        type="button"
-                        onClick={addCol}
-                        className="h-8 px-2.5 rounded-lg text-[12.5px] text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-                      >
-                        + 添加列
-                      </button>
-                    </div>
-                  </div>
-                );
-              }
-
-              if (block.type === 'image') {
-                return (
-                  <figure key={block.id} className="my-3">
-                    {block.props.url ? (
-                      <img
-                        src={block.props.url}
-                        alt={block.props.caption || '页面图片'}
-                        referrerPolicy="no-referrer"
-                        className="w-full max-h-[420px] object-contain rounded-xl border border-black/[0.08] dark:border-white/[0.08] bg-black/[0.03] dark:bg-white/[0.03]"
-                      />
-                    ) : (
-                      <div className="h-32 rounded-xl border border-black/[0.08] dark:border-white/[0.08] flex items-center justify-center text-[#777773]">
-                        图片资源不可用
-                      </div>
-                    )}
-                    <input
-                      type="text"
-                      value={block.props.caption || ''}
-                      onChange={(e) =>
-                        updateBlock(block.id, (b) => ({ ...b, props: { ...b.props, caption: e.target.value } }))
-                      }
-                      placeholder="添加图片说明…"
-                      className="w-full mt-1.5 text-[13px] text-[#777773] dark:text-[#8E8C87] bg-transparent focus:outline-none"
-                    />
-                  </figure>
-                );
-              }
-
-              if (block.type === 'attachment') {
-                const sizeKb = block.props.fileSize ? `${Math.max(1, Math.round(block.props.fileSize / 1024))} KB` : '';
-                return (
-                  <div
-                    key={block.id}
-                    className="my-2 px-3.5 py-3 rounded-xl bg-[#F4F4F3] dark:bg-[#2B2B29] border border-black/[0.07] dark:border-white/[0.08] flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Paperclip className="w-4 h-4 shrink-0 text-[#777773] dark:text-[#ABA9A4]" />
-                      <div className="min-w-0">
-                        <div className="text-[14.5px] font-medium truncate">
-                          {block.props.fileName || '附件'}
-                        </div>
-                        {sizeKb && (
-                          <div className="text-[12px] text-[#777773] dark:text-[#8E8C87] tabular-nums">
-                            {sizeKb}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    {block.props.url && (
-                      <a
-                        href={block.props.url}
-                        download={block.props.fileName}
-                        className="shrink-0 h-9 px-3 rounded-lg flex items-center gap-1.5 text-[13px] bg-black/[0.06] dark:bg-white/[0.08]"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>下载</span>
-                      </a>
-                    )}
-                  </div>
-                );
-              }
-
-              if (block.type === 'todo') {
-                return (
-                  <div key={block.id} className="flex items-start gap-2.5 py-0.5">
-                    <button
-                      type="button"
-                      role="checkbox"
-                      aria-checked={Boolean(block.props.checked)}
-                      aria-label={`勾选待办：${block.content || '空项'}`}
-                      onClick={() =>
-                        updateBlock(
-                          block.id,
-                          (b) => ({ ...b, props: { ...b.props, checked: !b.props.checked } }),
-                          true
-                        )
-                      }
-                      className={`mt-1 shrink-0 w-[19px] h-[19px] rounded-[5px] border flex items-center justify-center transition-colors ${
-                        block.props.checked
-                          ? 'bg-[#2383E2] border-[#2383E2] text-white'
-                          : 'border-black/30 dark:border-white/30 bg-transparent'
-                      }`}
-                    >
-                      {block.props.checked && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
-                    </button>
-                    <textarea
-                      {...commonTextareaProps}
-                      placeholder="待办事项"
-                      className={`flex-1 bg-transparent resize-none overflow-hidden text-[16.5px] leading-[1.55] focus:outline-none ${
-                        block.props.checked
-                          ? 'line-through text-[#777773] dark:text-[#7D7C78]'
-                          : 'text-[#272725] dark:text-[#EBEBEB]'
-                      }`}
-                    />
-                  </div>
-                );
-              }
-
-              if (block.type === 'toggle') {
-                const collapsed = Boolean(block.props.collapsed);
-                return (
-                  <div key={block.id} className="py-1">
-                    <div className="flex items-start gap-1.5">
-                      <button
-                        type="button"
-                        aria-expanded={!collapsed}
-                        aria-label={collapsed ? '展开折叠块' : '收起折叠块'}
-                        onClick={() =>
-                          updateBlock(block.id, (b) => ({
-                            ...b,
-                            props: { ...b.props, collapsed: !b.props.collapsed },
-                          }))
-                        }
-                        className="mt-0.5 shrink-0 w-7 h-7 rounded-md flex items-center justify-center text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-                      >
-                        {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                      </button>
-                      <textarea
-                        {...commonTextareaProps}
-                        placeholder="折叠标题"
-                        className="flex-1 bg-transparent resize-none overflow-hidden text-[16.5px] font-medium leading-[1.5] text-[#272725] dark:text-[#EBEBEB] focus:outline-none"
-                      />
-                    </div>
-                    {!collapsed && (
-                      <div className="pl-8 pt-1">
-                        <textarea
-                          value={block.props.details || ''}
-                          onFocus={() => {
-                            setFocusedBlockId(block.id);
-                            setIsEditing(true);
-                          }}
-                          onChange={(e) => {
-                            autoResizeTextarea(e.target);
-                            updateBlock(block.id, (b) => ({
-                              ...b,
-                              props: { ...b.props, details: e.target.value },
-                            }));
-                          }}
-                          rows={2}
-                          placeholder="在折叠块内输入补充说明…"
-                          className="w-full bg-transparent resize-none text-[15.5px] leading-[1.55] text-[#555552] dark:text-[#C5C4BF] focus:outline-none"
-                        />
-                      </div>
-                    )}
-                  </div>
-                );
-              }
-
-              if (block.type === 'callout') {
-                return (
-                  <div
-                    key={block.id}
-                    className="my-2 px-3.5 py-3 rounded-xl bg-[#F4F4F3] dark:bg-[#2B2B29] border border-black/[0.06] dark:border-white/[0.07] flex items-start gap-2.5"
-                  >
-                    <span className="shrink-0 text-[18px] leading-[1.45] select-none">
-                      {block.props.icon || '💡'}
-                    </span>
-                    <textarea
-                      {...commonTextareaProps}
-                      placeholder="输入提示内容…"
-                      className="flex-1 bg-transparent resize-none overflow-hidden text-[15.5px] leading-[1.55] text-[#272725] dark:text-[#EBEBEB] focus:outline-none"
-                    />
-                  </div>
-                );
-              }
-
-              if (block.type === 'quote') {
-                return (
-                  <div
-                    key={block.id}
-                    className="my-2 px-4 py-2.5 rounded-lg bg-black/[0.025] dark:bg-white/[0.035] border border-black/[0.06] dark:border-white/[0.06]"
-                  >
-                    <textarea
-                      {...commonTextareaProps}
-                      placeholder="引用文本…"
-                      className="w-full bg-transparent resize-none overflow-hidden text-[16px] leading-[1.55] text-[#454542] dark:text-[#D1D0CB] focus:outline-none"
-                    />
-                  </div>
-                );
-              }
-
-              if (block.type === 'code') {
-                return (
-                  <div
-                    key={block.id}
-                    className="my-2.5 rounded-xl bg-[#F4F4F3] dark:bg-[#191919] border border-black/[0.07] dark:border-white/[0.08] overflow-hidden"
-                  >
-                    <div className="px-3.5 py-1.5 border-b border-black/[0.06] dark:border-white/[0.06] flex items-center justify-between">
-                      <input
-                        type="text"
-                        value={block.props.language || 'text'}
-                        onChange={(e) =>
-                          updateBlock(block.id, (b) => ({ ...b, props: { ...b.props, language: e.target.value } }))
-                        }
-                        aria-label="代码语言"
-                        className="bg-transparent text-[12px] font-mono text-[#777773] dark:text-[#8E8C87] focus:outline-none w-28"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(block.content).catch(() => {});
-                          onNotify('已复制代码');
-                        }}
-                        className="text-[12px] text-[#777773] dark:text-[#8E8C87] hover:text-[#272725] dark:hover:text-[#EBEBEB]"
-                      >
-                        复制
-                      </button>
-                    </div>
-                    <textarea
-                      {...commonTextareaProps}
-                      placeholder="// 输入代码…"
-                      className="w-full p-3.5 bg-transparent resize-none overflow-hidden font-mono text-[14px] leading-[1.55] text-[#272725] dark:text-[#E2E2DE] focus:outline-none"
-                    />
-                  </div>
-                );
-              }
-
-              if (block.type === 'bullet_list' || block.type === 'numbered_list') {
-                return (
-                  <div key={block.id} className="flex items-start gap-2.5 py-0.5">
-                    <span className="shrink-0 w-5 text-right select-none text-[16px] leading-[1.55] text-[#777773] dark:text-[#ABA9A4] tabular-nums">
-                      {block.type === 'bullet_list' ? '•' : `${currentNum}.`}
-                    </span>
-                    <div className="flex-1 min-w-0">
-                      <textarea
-                        {...commonTextareaProps}
-                        placeholder="列表项"
-                        className="w-full bg-transparent resize-none overflow-hidden text-[16.5px] leading-[1.55] text-[#272725] dark:text-[#EBEBEB] focus:outline-none"
-                      />
-                      {renderInlineMentions(block.content)}
-                    </div>
-                  </div>
-                );
-              }
-
-              const typographyClass =
-                block.type === 'heading_1'
-                  ? 'text-[25px] font-bold leading-[1.3] mt-4 mb-1 tracking-[-0.015em]'
-                  : block.type === 'heading_2'
-                  ? 'text-[20.5px] font-semibold leading-[1.35] mt-3.5 mb-0.5 tracking-[-0.01em]'
-                  : block.type === 'heading_3'
-                  ? 'text-[18px] font-semibold leading-[1.4] mt-2.5'
-                  : 'text-[16.5px] leading-[1.58]';
-
-              return (
-                <div key={block.id} className="py-0.5">
-                  <textarea
-                    {...commonTextareaProps}
-                    placeholder={block.type === 'paragraph' ? '输入内容，或点底部 + 插入块…' : '标题'}
-                    className={`w-full bg-transparent resize-none overflow-hidden text-[#272725] dark:text-[#EBEBEB] placeholder:text-[#ABA9A4]/45 focus:outline-none ${typographyClass}`}
-                  />
-                  {renderInlineMentions(block.content)}
-                </div>
-              );
-            })}
-
-            {/* Tap empty canvas area below blocks to append & focus */}
-            <button
-              type="button"
-              onClick={() => insertBlock('paragraph', blocks[blocks.length - 1]?.id ?? null)}
-              aria-label="在末尾添加新段落"
-              className="w-full h-16 text-left text-[15px] text-transparent hover:text-[#777773]/60 transition-colors"
-            >
-              点击此处继续输入…
-            </button>
+            <textarea
+              ref={(el) => {
+                titleRef.current = el;
+                autoResizeTextarea(el);
+              }}
+              value={title}
+              onChange={(e) => {
+                handleTitleChange(e.target.value);
+                autoResizeTextarea(e.target);
+              }}
+              onFocus={() => setIsEditing(true)}
+              onBlur={() => setIsEditing(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  editorRef.current?.focus();
+                }
+              }}
+              rows={1}
+              placeholder="无标题"
+              aria-label="页面标题"
+              className="notion-title w-full bg-transparent resize-none overflow-hidden text-[32px] sm:text-[40px] font-bold leading-[1.2] text-[#37352F] dark:text-[#E6E6E4] placeholder:text-[#37352F]/20 dark:placeholder:text-white/15 focus:outline-none"
+            />
           </div>
 
-          {/* Backlinks Footer (only shown when referenced by other pages) */}
+          <div className="-mx-6 sm:-mx-[54px] mt-1">
+            {initialBlocks && (
+              <Suspense fallback={<div className="h-32" />}>
+              <NotionEditor
+                key={pageId}
+                ref={editorRef}
+                pageId={pageId}
+                pageTitle={title}
+                initialBlocks={initialBlocks}
+                onBlocksChange={handleBlocksChange}
+                onCreateSubpage={createSubpage}
+                onNotify={onNotify}
+                onFocusChange={setIsEditing}
+              />
+              </Suspense>
+            )}
+          </div>
+
           {page && page.backlinks && page.backlinks.length > 0 && (
-            <div className="mt-8 pt-4 border-t border-black/[0.07] dark:border-white/[0.08]">
-              <div className="text-[12.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-2">
-                反向链接 ({page.backlinks.length})
-              </div>
-              <div className="space-y-1">
+            <div className="mt-10 pt-4 border-t border-black/[0.07] dark:border-white/[0.08]">
+              <div className="text-[12.5px] font-medium text-[#9B9A97] mb-1.5">{page.backlinks.length} 个反向链接</div>
+              <div className="space-y-0.5">
                 {page.backlinks.map((bl) => (
                   <button
                     key={bl.pageId}
                     type="button"
                     onClick={() => onOpenPage(bl.pageId)}
-                    className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left text-[14.5px] text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                    className="w-full h-8 px-2 rounded-md flex items-center gap-2 text-left text-[14px] text-[#37352F] dark:text-[#E6E6E4] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
                   >
                     <span>{bl.icon || '📄'}</span>
-                    <span className="truncate">{bl.title}</span>
+                    <span className="truncate underline decoration-black/20 dark:decoration-white/20 underline-offset-[3px]">{bl.title}</span>
                   </button>
                 ))}
               </div>
@@ -1450,502 +655,126 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       </main>
 
-      {/* Bottom Bar: Mobile Edit Toolbar when editing (PDF p.6), OR Floating Page AI dock when reading */}
-      <AnimatePresence mode="wait" initial={false}>
-      {isEditing ? (
-        <motion.div
-          key="edit-toolbar"
-          initial={{ y: 24, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
-          exit={{ y: 24, opacity: 0 }}
-          transition={NOTION_SPRINGS.actionSheet}
-          className="shrink-0 z-30 border-t border-black/[0.08] dark:border-white/[0.09] bg-[#F8F8F7] dark:bg-[#262624] px-2 py-1.5 flex items-center gap-1 overflow-x-auto will-change-transform"
-          style={{ paddingBottom: 'calc(var(--safe-bottom) + 6px)' }}
-          role="toolbar"
-          aria-label="编辑工具栏"
-        >
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={openInlineAi}
-            aria-label="AI 编辑"
-            className="shrink-0 h-10 px-3 rounded-xl flex items-center gap-1.5 text-[14px] font-medium text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+      {/* Floating AI dock (mobile, hidden while typing — the keyboard toolbar carries the AI button then) */}
+      <AnimatePresence initial={false}>
+        {!isEditing && (
+          <motion.div
+            key="reading-dock"
+            initial={{ y: 18, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: 18, opacity: 0 }}
+            transition={NOTION_SPRINGS.dock}
+            className="sm:hidden pointer-events-none absolute inset-x-0 bottom-0 z-20 px-5 flex items-center justify-center gap-2.5"
+            style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
           >
-            <Sparkles className="w-[17px] h-[17px]" />
-            <span>AI</span>
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setShowInsertSheet(true)}
-            aria-label="插入内容块"
-            className="shrink-0 w-10 h-10 rounded-xl flex items-center justify-center text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-          >
-            <Plus className="w-[20px] h-[20px]" />
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setShowMentionSheet(true)}
-            aria-label="引用其他页面"
-            className="shrink-0 w-10 h-10 rounded-xl flex items-center justify-center text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-          >
-            <AtSign className="w-[18px] h-[18px]" />
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setShowFormatSheet(true)}
-            aria-label="格式与块类型"
-            className="shrink-0 h-10 px-2.5 rounded-xl flex items-center justify-center text-[15px] font-semibold text-[#272725] dark:text-[#EBEBEB] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-          >
-            Aa
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleUndo}
-            disabled={undoStack.length === 0}
-            aria-label="撤销"
-            className="shrink-0 w-10 h-10 rounded-xl flex items-center justify-center text-[#272725] dark:text-[#EBEBEB] disabled:opacity-35 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-          >
-            <Undo2 className="w-[18px] h-[18px]" />
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleRedo}
-            disabled={redoStack.length === 0}
-            aria-label="重做"
-            className="shrink-0 w-10 h-10 rounded-xl flex items-center justify-center text-[#272725] dark:text-[#EBEBEB] disabled:opacity-35 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-          >
-            <Redo2 className="w-[18px] h-[18px]" />
-          </button>
-
-          <div className="w-px h-5 bg-black/[0.08] dark:bg-white/[0.10] mx-0.5 shrink-0" />
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => focusedBlockId && moveBlock(focusedBlockId, -1)}
-            aria-label="上移当前块"
-            className="shrink-0 w-9 h-10 rounded-xl flex items-center justify-center text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-          >
-            <ArrowUp className="w-[17px] h-[17px]" />
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => focusedBlockId && moveBlock(focusedBlockId, 1)}
-            aria-label="下移当前块"
-            className="shrink-0 w-9 h-10 rounded-xl flex items-center justify-center text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-          >
-            <ArrowDown className="w-[17px] h-[17px]" />
-          </button>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => focusedBlockId && deleteBlock(focusedBlockId)}
-            aria-label="删除当前块"
-            className="shrink-0 w-9 h-10 rounded-xl flex items-center justify-center text-red-500 hover:bg-red-500/10"
-          >
-            <Trash2 className="w-[17px] h-[17px]" />
-          </button>
-        </motion.div>
-      ) : (
-        /* Reading mode floating Page AI + Insert dock */
-        <motion.div
-          key="reading-dock"
-          initial={{ y: 18, opacity: 0, scale: 0.97 }}
-          animate={{ y: 0, opacity: 1, scale: 1 }}
-          exit={{ y: 18, opacity: 0, scale: 0.97 }}
-          transition={NOTION_SPRINGS.dock}
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-5 sm:px-8 flex items-center justify-center gap-2.5 will-change-transform"
-          style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
-        >
-          <button
-            type="button"
-            onClick={() => setShowInsertSheet(true)}
-            aria-label="插入内容块"
-            className="pointer-events-auto notion-glass notion-press w-12 h-12 rounded-full flex items-center justify-center text-[#272725] dark:text-[#EBEBEB]"
-          >
-            <Plus className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => page && onOpenPageAi({ ...page, title, blocks })}
-            aria-label="向当前页提问 AI"
-            className="pointer-events-auto notion-glass notion-press flex-1 max-w-[320px] h-12 rounded-full px-3 flex items-center gap-2.5 text-left"
-          >
-            <NotionAiAvatar size={28} className="shrink-0" />
-            <span className="text-[15.5px] text-[#777773] dark:text-[#ABA9A4] truncate">
-              针对此页问 AI
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onCreateSubpage(pageId)}
-            aria-label="新建子页面"
-            title="新建子页面"
-            className="pointer-events-auto notion-glass notion-press w-12 h-12 rounded-full flex items-center justify-center text-[#272725] dark:text-[#EBEBEB]"
-          >
-            <FilePlus className="w-[19px] h-[19px]" />
-          </button>
-        </motion.div>
-      )}
+            <button
+              type="button"
+              onClick={() => editorRef.current?.openAi()}
+              aria-label="在此页用 AI 写作"
+              className="pointer-events-auto notion-glass notion-press w-12 h-12 rounded-full flex items-center justify-center text-[#37352F] dark:text-[#E6E6E4]"
+            >
+              <Sparkles className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={askPageAi}
+              aria-label="向当前页提问 AI"
+              className="pointer-events-auto notion-glass notion-press flex-1 max-w-[300px] h-12 rounded-full px-3 flex items-center gap-2.5 text-left"
+            >
+              <NotionAiAvatar size={28} className="shrink-0" />
+              <span className="text-[15.5px] text-[#787774] dark:text-[#9B9A97] truncate">针对此页问 AI</span>
+            </button>
+            <button
+              type="button"
+              onClick={createSubpage}
+              aria-label="新建子页面"
+              className="pointer-events-auto notion-glass notion-press w-12 h-12 rounded-full flex items-center justify-center text-[#37352F] dark:text-[#E6E6E4]"
+            >
+              <FilePlus className="w-[19px] h-[19px]" />
+            </button>
+          </motion.div>
+        )}
       </AnimatePresence>
 
-      {/* + Insert Block Sheet */}
-      <ActionSheet open={showInsertSheet} title="插入内容块" onClose={() => setShowInsertSheet(false)}>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 px-1 pb-2">
-          {BLOCK_PICKER_ITEMS.map((item) => (
-            <button
-              key={item.type}
-              type="button"
-              onClick={() => insertBlock(item.type, focusedBlockId)}
-              className="min-h-[48px] px-3 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-            >
-              <span className="w-8 h-8 rounded-lg bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center text-[#272725] dark:text-[#EBEBEB] shrink-0">
-                {item.icon}
-              </span>
-              <div className="min-w-0">
-                <div className="text-[14.5px] font-medium text-[#272725] dark:text-[#EBEBEB]">{item.label}</div>
-                <div className="text-[12px] text-[#777773] dark:text-[#8E8C87] truncate">{item.desc}</div>
-              </div>
-            </button>
-          ))}
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowInsertSheet(false);
-              imageInputRef.current?.click();
-            }}
-            className="min-h-[48px] px-3 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-          >
-            <span className="w-8 h-8 rounded-lg bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-              <ImageIcon className="w-4 h-4" />
-            </span>
-            <div>
-              <div className="text-[14.5px] font-medium">图片</div>
-              <div className="text-[12px] text-[#777773] dark:text-[#8E8C87]">上传 PNG / JPG / WebP</div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowInsertSheet(false);
-              fileInputRef.current?.click();
-            }}
-            className="min-h-[48px] px-3 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-          >
-            <span className="w-8 h-8 rounded-lg bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-              <Paperclip className="w-4 h-4" />
-            </span>
-            <div>
-              <div className="text-[14.5px] font-medium">文件附件</div>
-              <div className="text-[12px] text-[#777773] dark:text-[#8E8C87]">上传 PDF / Markdown / 文本</div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowInsertSheet(false);
-              onCreateSubpage(pageId);
-            }}
-            className="min-h-[48px] px-3 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-          >
-            <span className="w-8 h-8 rounded-lg bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-              <FilePlus className="w-4 h-4" />
-            </span>
-            <div>
-              <div className="text-[14.5px] font-medium">子页面</div>
-              <div className="text-[12px] text-[#777773] dark:text-[#8E8C87]">在当前页下新建嵌套页面</div>
-            </div>
-          </button>
-        </div>
-      </ActionSheet>
-
-      {/* Format & Turn-Into Sheet (Aa) */}
-      <ActionSheet open={showFormatSheet} title="文字格式与块转换" onClose={() => setShowFormatSheet(false)}>
-        <div className="p-2 space-y-4">
-          <div>
-            <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] mb-2 px-1">行内强调</div>
-            <div className="grid grid-cols-4 gap-2">
-              <button
-                type="button"
-                onClick={() => wrapSelectionFormat('**')}
-                className="h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#333331] font-bold text-[15px]"
-              >
-                B
-              </button>
-              <button
-                type="button"
-                onClick={() => wrapSelectionFormat('*')}
-                className="h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#333331] italic text-[15px]"
-              >
-                I
-              </button>
-              <button
-                type="button"
-                onClick={() => wrapSelectionFormat('~~')}
-                className="h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#333331] line-through text-[15px]"
-              >
-                S
-              </button>
-              <button
-                type="button"
-                onClick={() => wrapSelectionFormat('`')}
-                className="h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#333331] font-mono text-[14px]"
-              >
-                {'<>'}
-              </button>
-            </div>
-          </div>
-
-          {focusedBlockId && (
-            <div>
-              <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] mb-2 px-1">转换当前块为</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {BLOCK_PICKER_ITEMS.filter((i) => i.type !== 'table' && i.type !== 'divider').map((item) => (
-                  <button
-                    key={item.type}
-                    type="button"
-                    onClick={() => {
-                      updateBlock(focusedBlockId, (b) => ({ ...b, type: item.type }), true);
-                      setShowFormatSheet(false);
-                    }}
-                    className="h-11 px-3 rounded-xl flex items-center gap-2.5 text-[14.5px] bg-[#F4F4F3] dark:bg-[#333331] hover:bg-[#E8E8E6] dark:hover:bg-[#3D3D3A]"
-                  >
-                    {item.icon}
-                    <span>{item.label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      </ActionSheet>
-
-      {/* @ Page Mention Picker */}
-      <ActionSheet open={showMentionSheet} title="引用工作区页面" onClose={() => setShowMentionSheet(false)}>
-        <div className="space-y-0.5 px-1 pb-2">
-          {allPages
-            .filter((p) => p.id !== pageId)
-            .map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => insertPageMention(p)}
-                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-left text-[15px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-              >
-                <span>{p.icon || '📄'}</span>
-                <span className="truncate">{p.title || '无标题'}</span>
-              </button>
-            ))}
-        </div>
-      </ActionSheet>
-
-      {/* Selection AI Diff & Preview Sheet (PDF p.6: 使用 AI 编辑) */}
-      <ActionSheet
-        open={showInlineAiSheet}
-        title="使用 AI 编辑"
-        subtitle="仅作用于当前选区，不改动页面其余内容块"
-        onClose={() => setShowInlineAiSheet(false)}
-      >
-        <div className="p-2 space-y-3">
-          {selectionInfo && (
-            <div className="p-3 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] text-[13.5px] text-[#777773] dark:text-[#ABA9A4] max-h-24 overflow-y-auto">
-              {selectionInfo.text}
-            </div>
-          )}
-
-          <div className="flex flex-wrap gap-1.5">
-            {['保留原意，重新排版', '精简为更凝练的一句话', '提炼核心要点', '润色语言表达'].map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                onClick={() => setInlineInstruction(preset)}
-                className={`h-8 px-2.5 rounded-lg text-[12.5px] transition-colors ${
-                  inlineInstruction === preset
-                    ? 'bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919]'
-                    : 'bg-[#F4F4F3] dark:bg-[#333331] text-[#272725] dark:text-[#EBEBEB]'
-                }`}
-              >
-                {preset}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={inlineInstruction}
-              onChange={(e) => setInlineInstruction(e.target.value)}
-              placeholder="输入 AI 编辑要求…"
-              className="flex-1 h-11 px-3.5 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] focus:outline-none focus:border-[#2383E2]"
-            />
-            <button
-              type="button"
-              onClick={runInlinePreview}
-              disabled={inlineLoading || !inlineInstruction.trim()}
-              className="h-11 px-4 rounded-xl text-[14.5px] font-medium bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] disabled:opacity-40 whitespace-nowrap"
-            >
-              {inlineLoading ? '生成中…' : '生成预览'}
-            </button>
-          </div>
-
-          {inlineError && (
-            <div className="p-3 rounded-xl bg-red-500/10 text-red-500 text-[13.5px]">{inlineError}</div>
-          )}
-
-          {inlineLoading && (
-            <div className="p-3.5 rounded-2xl bg-[#F7F7F5] dark:bg-[#232321] border border-black/[0.06] dark:border-white/[0.07] flex items-center gap-2.5">
-              <div className="relative shrink-0 flex items-center justify-center">
-                <NotionAiAvatar size={24} mood="thinking" />
-                <span className="pointer-events-none absolute -inset-1 rounded-full border border-black/[0.08] dark:border-white/[0.12] animate-ping opacity-25" />
-              </div>
-              <span className="notion-shimmer-text text-[14px] font-medium">
-                正在结合上下文改写选区…
-              </span>
-            </div>
-          )}
-
-          {inlinePreview && !inlineLoading && (
-            <div className="space-y-3 pt-1">
-              <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87]">预览结果</div>
-              <div className="p-3.5 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] text-[15px] leading-[1.55] whitespace-pre-wrap">
-                {inlinePreview}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => applyInlineResult('replace')}
-                className="w-full h-11 rounded-xl font-medium text-[15px] bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919]"
-              >
-                替换选区
-              </button>
-
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => applyInlineResult('insert_below')}
-                  className="h-10 rounded-xl text-[13.5px] bg-[#F4F4F3] dark:bg-[#333331]"
-                >
-                  插入下方
-                </button>
-                <button
-                  type="button"
-                  onClick={runInlinePreview}
-                  className="h-10 rounded-xl text-[13.5px] bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center gap-1"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>重新生成</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowInlineAiSheet(false)}
-                  className="h-10 rounded-xl text-[13.5px] text-[#777773] dark:text-[#ABA9A4]"
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </ActionSheet>
-
-      {/* Page Actions Sheet (···) */}
+      {/* Page Actions (···) */}
       <ActionSheet open={showPageActions} title={title || '页面操作'} onClose={() => setShowPageActions(false)}>
         <div className="space-y-0.5 px-1 pb-1">
-          <button
-            type="button"
-            onClick={() => {
-              if (page) void handleMetaUpdate({ favorite: !page.favorite });
-              setShowPageActions(false);
-            }}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-          >
-            <Star className={`w-[18px] h-[18px] ${page?.favorite ? 'fill-amber-400 text-amber-400' : 'text-[#777773]'}`} />
-            <span>{page?.favorite ? '取消收藏' : '收藏页面'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowPageActions(false);
-              setShowIconPicker(true);
-            }}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-          >
-            <Sparkles className="w-[18px] h-[18px] text-[#777773]" />
-            <span>设置图标</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowPageActions(false);
-              setShowCoverPicker(true);
-            }}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-          >
-            <ImageIcon className="w-[18px] h-[18px] text-[#777773]" />
-            <span>设置封面</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={openRevisionsSheet}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-          >
-            <History className="w-[18px] h-[18px] text-[#777773]" />
-            <span>版本历史与恢复</span>
-            {page && <span className="ml-auto text-[12.5px] text-[#777773] tabular-nums">r{page.revision}</span>}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowPageActions(false);
-              setShowMovePicker(true);
-            }}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-          >
-            <FolderInput className="w-[18px] h-[18px] text-[#777773]" />
-            <span>移动到…</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={exportPageMarkdown}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-          >
-            <Download className="w-[18px] h-[18px] text-[#777773]" />
-            <span>导出 Markdown</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              navigator.clipboard?.writeText(`${window.location.origin}/page/${pageId}`).catch(() => {});
-              setShowPageActions(false);
-              onNotify('已复制页面链接');
-            }}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-          >
-            <Copy className="w-[18px] h-[18px] text-[#777773]" />
-            <span>复制页面链接</span>
-          </button>
+          {[
+            {
+              key: 'fav',
+              icon: <Star className={`w-[18px] h-[18px] ${page?.favorite ? 'fill-amber-400 text-amber-400' : 'text-[#787774]'}`} />,
+              label: page?.favorite ? '取消收藏' : '收藏页面',
+              run: () => {
+                if (page) void handleMetaUpdate({ favorite: !page.favorite });
+                setShowPageActions(false);
+              },
+            },
+            {
+              key: 'ai',
+              icon: <Sparkles className="w-[18px] h-[18px] text-[#787774]" />,
+              label: '在此页用 AI 写作',
+              run: () => {
+                setShowPageActions(false);
+                setTimeout(() => editorRef.current?.openAi(), 120);
+              },
+            },
+            {
+              key: 'icon',
+              icon: <Smile className="w-[18px] h-[18px] text-[#787774]" />,
+              label: '设置图标',
+              run: () => {
+                setShowPageActions(false);
+                setShowIconPicker(true);
+              },
+            },
+            {
+              key: 'cover',
+              icon: <ImageIcon className="w-[18px] h-[18px] text-[#787774]" />,
+              label: '设置封面',
+              run: () => {
+                setShowPageActions(false);
+                setShowCoverPicker(true);
+              },
+            },
+            {
+              key: 'history',
+              icon: <History className="w-[18px] h-[18px] text-[#787774]" />,
+              label: '版本历史与恢复',
+              extra: page ? <span className="ml-auto text-[12.5px] text-[#9B9A97] tabular-nums">r{page.revision}</span> : null,
+              run: () => void openRevisionsSheet(),
+            },
+            {
+              key: 'move',
+              icon: <FolderInput className="w-[18px] h-[18px] text-[#787774]" />,
+              label: '移动到…',
+              run: () => {
+                setShowPageActions(false);
+                setShowMovePicker(true);
+              },
+            },
+            { key: 'export', icon: <Download className="w-[18px] h-[18px] text-[#787774]" />, label: '导出 Markdown', run: exportPageMarkdown },
+            {
+              key: 'link',
+              icon: <Copy className="w-[18px] h-[18px] text-[#787774]" />,
+              label: '复制页面链接',
+              run: () => {
+                navigator.clipboard?.writeText(`${window.location.origin}/page/${pageId}`).catch(() => {});
+                setShowPageActions(false);
+                onNotify('已复制页面链接');
+              },
+            },
+          ].map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={item.run}
+              className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+            >
+              {item.icon}
+              <span>{item.label}</span>
+              {'extra' in item ? item.extra : null}
+            </button>
+          ))}
 
           <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.07]" />
 
@@ -1955,7 +784,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               setShowPageActions(false);
               onTrashPage(pageId);
             }}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] text-red-500 hover:bg-red-500/10"
+            className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] text-red-500 hover:bg-red-500/10"
           >
             <Trash2 className="w-[18px] h-[18px]" />
             <span>移入回收站</span>
@@ -1963,23 +792,20 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       </ActionSheet>
 
-      {/* Version History Sheet */}
+      {/* Version History */}
       <ActionSheet open={showRevisions} title="版本历史" subtitle="选择任意历史快照一键回滚" onClose={() => setShowRevisions(false)}>
         <div className="space-y-1.5 p-1">
           {revisions.length === 0 ? (
-            <p className="p-4 text-[14px] text-[#777773]">暂无历史版本记录。</p>
+            <p className="p-4 text-[14px] text-[#787774]">暂无历史版本记录。</p>
           ) : (
             revisions.map((rev) => (
-              <div
-                key={rev.id}
-                className="p-3 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] flex items-center justify-between gap-3"
-              >
+              <div key={rev.id} className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#202020] flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[14.5px] font-medium truncate">
                     r{rev.newRevision} · {rev.summary}
                   </div>
-                  <div className="text-[12px] text-[#777773] dark:text-[#8E8C87] mt-0.5 tabular-nums">
-                    {rev.actor === 'ai' ? 'AI Agent' : '手动编辑'} · {new Date(rev.createdAt).toLocaleString('zh-CN')} · {rev.blocksSnapshot.length} 个块
+                  <div className="text-[12px] text-[#787774] dark:text-[#9B9A97] mt-0.5 tabular-nums">
+                    {rev.actor === 'ai' ? 'AI' : '手动编辑'} · {new Date(rev.createdAt).toLocaleString('zh-CN')} · {rev.blocksSnapshot.length} 个块
                   </div>
                 </div>
                 <button

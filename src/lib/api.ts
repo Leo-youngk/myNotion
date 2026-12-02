@@ -55,6 +55,10 @@ async function requestJson<T>(
       },
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.authRequired) {
+      window.dispatchEvent(new CustomEvent('mynotion:auth-required'));
+      throw new Error('需要访问码');
+    }
     if (res.status === 409 && data.currentPage) {
       throw new ApiConflictError(data.error || '版本冲突', data.currentPage as PageWithBlocks);
     }
@@ -75,10 +79,18 @@ async function requestJson<T>(
 }
 
 export const api = {
+  authStatus: () => requestJson<{ required: boolean; authenticated: boolean }>('/api/auth/status'),
+
+  login: (code: string) =>
+    requestJson<{ ok: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+
   getBootstrap: () => requestJson<BootstrapPayload>('/api/bootstrap'),
 
-  updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string }) =>
-    requestJson<{ theme: ThemePreference; defaultModelRef: string }>('/api/settings', {
+  updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string; fastModelRef?: string }) =>
+    requestJson<{ theme: ThemePreference; defaultModelRef: string; fastModelRef: string }>('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
@@ -256,7 +268,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  testProvider: (protocol: ProviderProtocol) =>
+  testProvider: (providerId: string) =>
     requestJson<{
       ok: boolean;
       protocol: ProviderProtocol;
@@ -265,7 +277,7 @@ export const api = {
       detectedModels?: string[];
     }>('/api/providers/test', {
       method: 'POST',
-      body: JSON.stringify({ protocol }),
+      body: JSON.stringify({ providerId }),
     }),
 
   uploadAttachment: (payload: { fileName: string; mimeType: string; base64Data: string }) =>

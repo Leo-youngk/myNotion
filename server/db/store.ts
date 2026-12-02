@@ -1,6 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type {
   AttachmentRecord,
   Block,
@@ -38,49 +36,41 @@ export class RevisionConflictError extends Error {
   }
 }
 
+/** Where the workspace document lives: a JSON file on Node, Durable Object storage on Cloudflare. */
+export interface StorePersistence {
+  load(): WorkspaceDatabase | null;
+  save(db: WorkspaceDatabase): void;
+  /** Debounce window for coalescing writes (ms). */
+  delayMs?: number;
+}
+
 export class WorkspaceStore {
   private db: WorkspaceDatabase;
-  private filePath: string | null;
-  private persistSeq = 0;
+  private persistence: StorePersistence | null;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(dataFilePath: string | null = path.resolve(process.cwd(), '.data', 'workspace.json')) {
-    this.filePath = dataFilePath;
-    this.db = this.load();
-  }
-
-  private load(): WorkspaceDatabase {
-    if (!this.filePath) {
-      return createSeedDatabase();
+  constructor(persistence: StorePersistence | null = null) {
+    this.persistence = persistence;
+    const loaded = persistence?.load() ?? null;
+    if (loaded && Array.isArray(loaded.pages) && Array.isArray(loaded.blocks)) {
+      this.db = loaded;
+    } else {
+      this.db = createSeedDatabase();
+      this.writeNow();
     }
-    try {
-      if (fs.existsSync(this.filePath)) {
-        const raw = fs.readFileSync(this.filePath, 'utf-8');
-        const parsed = JSON.parse(raw) as WorkspaceDatabase;
-        if (parsed && Array.isArray(parsed.pages) && Array.isArray(parsed.blocks)) {
-          return parsed;
-        }
-      }
-    } catch (err) {
-      console.error('Failed to read workspace store, recreating seed:', err);
-    }
-    const seed = createSeedDatabase();
-    this.db = seed;
-    this.writeNow();
-    return seed;
   }
 
   private persist(): void {
-    if (!this.filePath) return;
-    // Coalesce bursts of writes (e.g. one per streamed AI token) into a single disk write.
+    if (!this.persistence) return;
+    // Coalesce bursts of writes (e.g. one per streamed AI token) into a single write.
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
       this.writeNow();
-    }, 250);
+    }, this.persistence.delayMs ?? 250);
   }
 
-  /** Writes pending state to disk immediately (call on shutdown). */
+  /** Writes pending state immediately (call on shutdown). */
   flush(): void {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
@@ -89,25 +79,19 @@ export class WorkspaceStore {
     this.writeNow();
   }
 
+  /** Replaces the whole workspace (backup restore). */
+  replaceDatabase(db: WorkspaceDatabase): void {
+    if (!db || !Array.isArray(db.pages) || !Array.isArray(db.blocks)) throw new Error('备份数据格式无效');
+    this.db = { ...createSeedDatabase(), ...db };
+    this.flush();
+  }
+
   private writeNow(): void {
-    if (!this.filePath) return;
-    let tmp = '';
+    if (!this.persistence) return;
     try {
-      const dir = path.dirname(this.filePath);
-      fs.mkdirSync(dir, { recursive: true });
-      this.persistSeq += 1;
-      tmp = `${this.filePath}.${process.pid}.${Date.now()}.${this.persistSeq}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.db), 'utf-8');
-      fs.renameSync(tmp, this.filePath);
+      this.persistence.save(this.db);
     } catch (err) {
       console.error('Failed to persist workspace store:', err);
-      if (tmp && fs.existsSync(tmp)) {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {
-          // ignore cleanup failure
-        }
-      }
     }
   }
 
