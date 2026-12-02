@@ -38,6 +38,8 @@ import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { ActionSheet } from './ActionSheet';
 import type { ModalPullHandlers } from './MobileOverlayShell';
+import { motion } from 'motion/react';
+import { NOTION_EASE, NOTION_SPRINGS } from '../lib/motion';
 
 const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMessage }) {
   const [expanded, setExpanded] = useState(false);
@@ -274,6 +276,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const sendingRef = useRef(false);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const activeThreadIdRef = useRef<string | null>(threadId);
+  /** Thread the sync effect last loaded (or handleSend minted); null so the first run always loads. */
+  const syncedThreadIdRef = useRef<string | null>(null);
   const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef });
   initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef };
   const runStartRef = useRef<number | null>(null);
@@ -338,11 +342,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
   messagesRef.current = messages;
 
-  // Sync when switching threadId from outside (ignore echo when handleSend just minted this threadId)
+  // Sync when switching threadId from outside (ignore the echo when handleSend just minted this
+  // threadId). Tracked separately from activeThreadIdRef, which starts at the prop: a panel mounted
+  // straight onto an existing thread (every pushed chat screen) must still load its messages.
   useEffect(() => {
-    if (threadId !== null && threadId === activeThreadIdRef.current) {
+    if (threadId !== null && threadId === syncedThreadIdRef.current) {
       return;
     }
+    syncedThreadIdRef.current = threadId;
 
     unsubscribeRef.current?.();
     unsubscribeRef.current = null;
@@ -531,6 +538,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       });
 
       activeThreadIdRef.current = started.threadId;
+      syncedThreadIdRef.current = started.threadId;
       setActiveThreadId(started.threadId);
       setActiveRunId(started.runId);
       activeAsstIdRef.current = started.assistantMessageId;
@@ -992,9 +1000,23 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         className="notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-6 px-3.5 sm:px-5"
         style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
       >
+        <motion.div
+          initial={false}
+          animate={{ height: composerExpanded ? 'auto' : 46, borderRadius: composerExpanded ? 22 : 23 }}
+          transition={NOTION_SPRINGS.composer}
+          data-expanded={composerExpanded ? '' : undefined}
+          data-glass-static={composerExpanded ? '' : undefined}
+          className="notion-glass notion-composer pointer-events-auto max-w-[720px] mx-auto overflow-hidden"
+        >
         {!composerExpanded ? (
           /* Compact single-row Liquid Glass Pill while reading conversation (Video 00:07, 00:11, 00:32-01:02) */
-          <div className="pointer-events-auto max-w-[720px] mx-auto notion-glass h-[46px] rounded-full px-2.5 flex items-center gap-2">
+          <motion.div
+            key="pill"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 0.16, ease: NOTION_EASE }}
+            className="h-[46px] px-2.5 flex items-center gap-2"
+          >
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -1015,9 +1037,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 type="button"
                 onClick={handleStop}
                 aria-label="停止生成"
-                className="notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2] text-white flex items-center justify-center"
+                className="notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2]/[0.14] text-[#2383E2] flex items-center justify-center"
               >
-                <Square className="w-3 h-3 fill-current" />
+                <Square className="w-[11px] h-[11px] fill-current rounded-[2px]" strokeWidth={0} />
               </button>
             ) : (
               <button
@@ -1029,10 +1051,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 {selectedModel ? selectedModel.label : '自动'}
               </button>
             )}
-          </div>
+          </motion.div>
         ) : (
-          /* Expanded Native Notion 2-Row White Card Composer (Video 00:17-00:31) */
-          <div className="pointer-events-auto max-w-[720px] mx-auto rounded-[20px] bg-[#FFFFFF] dark:bg-[#252524] border border-black/[0.09] dark:border-white/[0.11] shadow-[0_6px_28px_rgba(0,0,0,0.085)] dark:shadow-[0_8px_30px_rgba(0,0,0,0.42)] px-3.5 pt-3 pb-2.5 min-h-[86px] flex flex-col justify-between gap-1.5">
+          /* Expanded 2-row card: the pill grows into it (Video 00:17-00:31) */
+          <motion.div
+            key="card"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 0.2, ease: NOTION_EASE, delay: 0.04 }}
+            className="px-3.5 pt-3 pb-2.5 min-h-[86px] flex flex-col justify-between gap-1.5"
+          >
             {/* Removable Context Scope & Attachments Row */}
             {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0) && (
               <div className="flex flex-wrap items-center gap-1.5 pb-1">
@@ -1171,9 +1199,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     type="button"
                     onClick={handleStop}
                     aria-label="停止生成"
-                    className="notion-press w-8 h-8 rounded-full bg-[#2383E2] text-white flex items-center justify-center"
+                    className="notion-press w-8 h-8 rounded-full bg-[#2383E2]/[0.14] text-[#2383E2] flex items-center justify-center"
                   >
-                    <Square className="w-3 h-3 fill-current" />
+                    <Square className="w-[11px] h-[11px] fill-current rounded-[2px]" strokeWidth={0} />
                   </button>
                 ) : (
                   <button
@@ -1189,8 +1217,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 )}
               </div>
             </div>
-          </div>
+          </motion.div>
         )}
+        </motion.div>
       </div>
 
       {/* Chat Overflow Menu (···) */}

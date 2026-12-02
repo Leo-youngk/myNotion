@@ -149,33 +149,13 @@ export const HomeView = memo(function HomeView({
                 ? 'bg-black/[0.055] dark:bg-white/[0.08]'
                 : 'hover:bg-black/[0.038] dark:hover:bg-white/[0.045]'
             }`}
-            style={{ paddingLeft: `${depth * 18 + 6}px` }}
+            style={{ paddingLeft: `${depth * 18}px` }}
             onTouchStart={() => startLongPress(page)}
             onTouchEnd={cancelLongPress}
             onTouchMove={cancelLongPress}
             onTouchCancel={cancelLongPress}
           >
-            {hasChildren ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleExpand(page.id);
-                }}
-                aria-label={`${isExpanded ? '折叠' : '展开'}「${page.title}」`}
-                aria-expanded={isExpanded}
-                className="shrink-0 w-6 h-8 flex items-center justify-center rounded-md text-[#8F8E8A] dark:text-[#8E8C87] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-              >
-                <ChevronRight
-                  className={`w-[14px] h-[14px] transition-transform duration-200 ease-out ${
-                    isExpanded ? 'rotate-90' : 'rotate-0'
-                  }`}
-                />
-              </button>
-            ) : (
-              <span className="w-6 shrink-0" aria-hidden="true" />
-            )}
-
+            {/* Same icon column as the Recent rows: Notion iOS lists private pages flush (Video 00:00, 01:04). */}
             <button
               type="button"
               onClick={tap(() => onOpenPage(page.id))}
@@ -183,7 +163,7 @@ export const HomeView = memo(function HomeView({
                 e.preventDefault();
                 setActionPage(page);
               }}
-              className="notion-row flex-1 min-w-0 min-h-[42px] md:min-h-[36px] py-1.5 pr-2 flex items-center gap-2.5 text-left rounded-lg"
+              className="notion-row flex-1 min-w-0 min-h-[42px] md:min-h-[36px] pl-2.5 py-1.5 pr-2 flex items-center gap-2.5 text-left rounded-lg"
             >
               <span className="shrink-0 w-[21px] h-[21px] flex items-center justify-center text-[17px] text-[#8F8E8A] dark:text-[#8E8C87]">
                 {page.icon ? page.icon : <NotionPageIcon className="w-[18px] h-[18px]" />}
@@ -192,6 +172,25 @@ export const HomeView = memo(function HomeView({
                 {page.title || '无标题'}
               </span>
             </button>
+
+            {hasChildren && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleExpand(page.id);
+                }}
+                aria-label={`${isExpanded ? '折叠' : '展开'}「${page.title}」`}
+                aria-expanded={isExpanded}
+                className="shrink-0 w-9 h-9 mr-0.5 flex items-center justify-center rounded-lg text-[#B4B3AF] dark:text-[#6F6E6A] hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+              >
+                <ChevronRight
+                  className={`w-[15px] h-[15px] transition-transform duration-200 ease-out ${
+                    isExpanded ? 'rotate-90' : 'rotate-0'
+                  }`}
+                />
+              </button>
+            )}
 
             <button
               type="button"

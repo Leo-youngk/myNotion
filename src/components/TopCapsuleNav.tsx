@@ -74,7 +74,7 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         type="button"
         onClick={onOpenSettings}
         aria-label="打开设置"
-        className="pointer-events-auto notion-capsule notion-press shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[15px] font-medium text-[#787774] dark:text-[#9B9A97]"
+        className="pointer-events-auto notion-glass-ring notion-press shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[15px] font-medium text-[#787774] dark:text-[#9B9A97]"
       >
         {userInitial}
       </button>
