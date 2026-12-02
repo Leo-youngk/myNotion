@@ -62,6 +62,13 @@ export const NOTION_SPRINGS = {
     damping: 35,
     mass: 0.74,
   },
+  /** AI composer pill growing into the 2-row card and back: quick, with a hint of overshoot. */
+  composer: {
+    type: 'spring' as const,
+    stiffness: 460,
+    damping: 34,
+    mass: 0.82,
+  },
   /** Collapsible tree & disclosure chevron */
   disclosure: {
     duration: 0.19,

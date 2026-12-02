@@ -113,7 +113,7 @@ export const ChatsView = memo(function ChatsView({
           <button
             type="button"
             onClick={() => onStartNewChat(defaultAgent?.id)}
-            className="notion-row w-full min-h-[42px] md:min-h-[36px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[40px] md:min-h-[36px] px-2.5 py-1 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
           >
             <NotionAiAvatar size={23} className="shrink-0" />
             <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate">
@@ -124,7 +124,7 @@ export const ChatsView = memo(function ChatsView({
           <button
             type="button"
             onClick={() => setShowAllAgents(true)}
-            className="notion-row w-full min-h-[42px] md:min-h-[36px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[40px] md:min-h-[36px] px-2.5 py-1 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
           >
             <span className="w-[23px] h-[23px] flex items-center justify-center text-[#8F8E8A] dark:text-[#ABA9A4]">
               <NotionAllAgentsIcon className="w-[18px] h-[18px]" />
@@ -151,7 +151,7 @@ export const ChatsView = memo(function ChatsView({
                 return (
                   <div
                     key={thread.id}
-                    className={`group flex items-center min-h-[42px] rounded-[10px] transition-colors ${
+                    className={`group flex items-center min-h-[40px] md:min-h-[36px] rounded-[10px] transition-colors ${
                       isSelected
                         ? 'bg-black/[0.055] dark:bg-white/[0.08]'
                         : 'hover:bg-black/[0.038] dark:hover:bg-white/[0.045]'
@@ -174,7 +174,7 @@ export const ChatsView = memo(function ChatsView({
                         e.preventDefault();
                         setActionThread(thread);
                       }}
-                      className="notion-row flex-1 min-w-0 min-h-[42px] px-2.5 py-1.5 flex items-center gap-2 text-left rounded-lg"
+                      className="notion-row flex-1 min-w-0 min-h-[40px] md:min-h-[36px] px-2.5 py-1 flex items-center gap-2 text-left rounded-lg"
                     >
                       {thread.pinned && (
                         <Pin className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A] dark:text-[#ABA9A4]" />

@@ -542,6 +542,9 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           onChange={handleChange}
           formattingToolbar={false}
           slashMenu={false}
+          // Notion iOS shows no drag handle beside blocks; on touch, blocks move with the toolbar's up/down buttons.
+          sideMenu={!isMobile}
+          tableHandles={!isMobile}
           data-mynotion-editor=""
         >
           <FormattingToolbarController formattingToolbar={aiSession || isMobile ? HiddenToolbar : formattingToolbar} />

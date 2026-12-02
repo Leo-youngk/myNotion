@@ -120,6 +120,25 @@ function defaultModalOrigin(): RectLike {
   return { x: side, y: vh - 34 - 12 - 46, width: Math.max(120, vw - side * 2), height: 46 };
 }
 
+/** Corner radius of the resting AI sheet's top edge (Video 00:18: ~38 px at the recording's scale). */
+const SHEET_RADIUS = 34;
+/** Space between the sheet's top edge and its header (Video 00:18: header capsule ~18 pt below). */
+const SHEET_CONTENT_INSET = 8;
+
+/**
+ * Where the sheet's top edge rests: 6 px into the status-bar inset (Notion's card sits just under
+ * the Dynamic Island), at least 12 px when there is no inset (Safari tab, desktop emulation).
+ */
+function measureSheetTop(): number {
+  const probe = document.createElement('div');
+  probe.style.cssText =
+    'position:fixed;left:0;width:0;height:0;visibility:hidden;pointer-events:none;top:max(12px, calc(env(safe-area-inset-top, 0px) - 6px))';
+  document.body.appendChild(probe);
+  const top = probe.getBoundingClientRect().top;
+  probe.remove();
+  return Number.isFinite(top) && top > 0 ? top : 12;
+}
+
 /**
  * Native iOS navigation layer.
  * - 'push': slides in from the right; 1:1 left-edge swipe-back with live parallax of the layer below.
@@ -148,16 +167,20 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   onGestureDismissedRef.current = onGestureDismissed;
 
   // Zoom geometry is captured once per layer; the viewport doesn't change mid-transition.
-  const geometryRef = useRef<{ vw: number; vh: number; ox: number; oy: number; s0: number } | null>(null);
+  // The card rests as an iOS sheet: just under the status bar, the dimmed layer showing above it
+  // (Video 00:16-00:18, 02:01).
+  const geometryRef = useRef<{ vw: number; vh: number; top: number; ox: number; oy: number; s0: number } | null>(null);
   if (!geometryRef.current) {
     const vw = window.innerWidth || 390;
     const vh = window.innerHeight || 844;
+    const top = presentation === 'modal' ? measureSheetTop() : 0;
     const o = origin || defaultModalOrigin();
     geometryRef.current = {
       vw,
       vh,
+      top,
       ox: o.x + o.width / 2 - vw / 2,
-      oy: o.y + o.height / 2 - vh / 2,
+      oy: o.y + o.height / 2 - (top + (vh - top) / 2),
       s0: clamp(o.width / vw, 0.22, 0.92),
     };
   }
@@ -213,10 +236,11 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     ([p, k]: number[]) => (g.s0 + (1 - g.s0) * p) * (1 - k * p)
   );
   const modalOpacity = useTransform(progress, (p) => clamp(p / 0.28, 0, 1));
-  const modalRadius = useTransform(
-    [progress, dragShrink],
-    ([p, k]: number[]) => `${clamp((1 - p) * 5 + k * 10, 0, 1) * 42}px`
-  );
+  const modalRadius = useTransform([progress, dragShrink], ([p, k]: number[]) => {
+    const r = clamp((1 - p) * 5 + k * 10, 0, 1) * 42;
+    const t = Math.max(SHEET_RADIUS, r);
+    return `${t}px ${t}px ${r}px ${r}px`;
+  });
 
   // ---- push: left-edge swipe-back ----
   const edgeRef = useRef<{ startX: number; startY: number; active: boolean; lockedOut: boolean } | null>(null);
@@ -350,14 +374,17 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         inert={!isTop}
         style={{
           zIndex,
-          height: 'var(--app-height, 100dvh)',
+          top: g.top,
+          height: `calc(var(--app-height, 100dvh) - ${g.top}px)`,
           x: modalX,
           y: modalY,
           scale: modalScale,
           opacity: modalOpacity,
           borderRadius: modalRadius,
+          // Content inside the sheet starts below its own rounded top, not below the status bar.
+          ['--safe-top' as string]: `${SHEET_CONTENT_INSET}px`,
         }}
-        className="fixed inset-x-0 top-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] shadow-[0_24px_64px_rgba(0,0,0,0.20)] will-change-transform"
+        className="fixed inset-x-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] shadow-[0_24px_64px_rgba(0,0,0,0.20)] will-change-transform"
       >
         {content}
         {scrim}
