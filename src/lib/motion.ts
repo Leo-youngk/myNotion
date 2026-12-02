@@ -9,37 +9,44 @@ export const NOTION_SPRINGS = {
   /** Dynamic top capsule & pill width/position transitions */
   capsule: {
     type: 'spring' as const,
-    stiffness: 460,
-    damping: 36,
-    mass: 0.78,
+    stiffness: 480,
+    damping: 38,
+    mass: 0.76,
   },
-  /** iOS Navigation Stack horizontal push / pop for pages, search, settings */
+  /** iOS Navigation Stack horizontal push / pop for pages, threads, search, settings */
   iosPush: {
     type: 'spring' as const,
-    stiffness: 420,
-    damping: 38,
-    mass: 0.85,
+    stiffness: 430,
+    damping: 40,
+    mass: 0.84,
   },
-  /** Full-screen iOS modal sheet for AI Composer */
+  /** Interactive swipe-back settle spring */
+  iosSnapBack: {
+    type: 'spring' as const,
+    stiffness: 460,
+    damping: 38,
+    mass: 0.78,
+  },
+  /** Full-screen iOS modal card expand/collapse for Ask AI */
   iosSheet: {
     type: 'spring' as const,
-    stiffness: 380,
-    damping: 35,
-    mass: 0.88,
+    stiffness: 390,
+    damping: 36,
+    mass: 0.86,
   },
   /** Bottom ActionSheet & keyboard toolbar reveal */
   actionSheet: {
     type: 'spring' as const,
-    stiffness: 440,
-    damping: 37,
-    mass: 0.82,
+    stiffness: 450,
+    damping: 38,
+    mass: 0.8,
   },
   /** Floating Liquid Glass dock show/hide */
   dock: {
     type: 'spring' as const,
-    stiffness: 420,
-    damping: 34,
-    mass: 0.75,
+    stiffness: 440,
+    damping: 35,
+    mass: 0.74,
   },
   /** Collapsible tree & disclosure chevron */
   disclosure: {

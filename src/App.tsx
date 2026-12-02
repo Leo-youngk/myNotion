@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion, MotionConfig } from 'motion/react';
+import { AnimatePresence, motion, MotionConfig, useMotionValue, useTransform } from 'motion/react';
 import type {
   BootstrapPayload,
   ChatThread,
@@ -24,6 +24,7 @@ import { SettingsView } from './components/SettingsView';
 import { NotionAiAvatar } from './components/NotionIcons';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
+import { MobileOverlayShell, type ModalPullHandlers } from './components/MobileOverlayShell';
 import { setRegisteredPages } from './editor/pagesRegistry';
 
 type OverlayRoute =
@@ -109,11 +110,21 @@ export default function App() {
     return 'home';
   });
   const [overlay, setOverlay] = useState<OverlayRoute>(() => parseLocationToRoute(window.location.pathname).overlay);
+  const [overlayPresentation, setOverlayPresentation] = useState<'push' | 'modal'>('push');
   const [previousOverlay, setPreviousOverlay] = useState<OverlayRoute>({ kind: 'none' });
   const [searchQuery, setSearchQuery] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
+  const [tabSwipeProgress, setTabSwipeProgress] = useState<number>(() => (activeTab === 'chats' ? 1 : 0));
   const toastTimer = useRef<number | null>(null);
+  const pagerRef = useRef<HTMLDivElement | null>(null);
+  const pagerRafRef = useRef<number | null>(null);
+  const pagerSettleTimerRef = useRef<number | null>(null);
+
+  // Drives real-time underlying shell parallax (-24% -> 0%) and dimming scrim on mobile overlays
+  const overlayProgress = useMotionValue(0);
+  const baseParallaxX = useTransform(overlayProgress, [0, 1], ['0%', '-24%']);
+  const baseScrimOpacity = useTransform(overlayProgress, [0, 1], [0, 0.14]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -226,12 +237,86 @@ export default function App() {
     }
   };
 
+  // Sync horizontal pager position on initial mount when starting on 'chats'
+  useEffect(() => {
+    const pager = pagerRef.current;
+    if (!pager) return;
+    if (activeTab === 'chats' && pager.clientWidth > 0) {
+      pager.scrollTo({ left: pager.clientWidth, behavior: 'instant' });
+      setTabSwipeProgress(1);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Listen to native scrollsnapchange (with scroll-settle fallback for Safari) to sync Home <-> Chats swipe
+  useEffect(() => {
+    const pager = pagerRef.current;
+    if (!pager) return;
+
+    const commitTab = (idx: number) => {
+      const nextTab: MainTab = idx >= 1 ? 'chats' : 'home';
+      setActiveTab((prev) => {
+        if (prev === nextTab) return prev;
+        try {
+          localStorage.setItem('notion_last_tab', nextTab);
+        } catch {
+          // ignore
+        }
+        if (overlay.kind === 'none') {
+          window.history.replaceState({}, '', nextTab === 'home' ? '/' : '/chats');
+        }
+        return nextTab;
+      });
+      setTabSwipeProgress(idx >= 1 ? 1 : 0);
+    };
+
+    const onScroll = () => {
+      if (pagerRafRef.current === null) {
+        pagerRafRef.current = window.requestAnimationFrame(() => {
+          pagerRafRef.current = null;
+          const w = pager.clientWidth;
+          if (w > 0) {
+            setTabSwipeProgress(Math.max(0, Math.min(1, pager.scrollLeft / w)));
+          }
+        });
+      }
+      if (!('onscrollsnapchange' in HTMLElement.prototype)) {
+        if (pagerSettleTimerRef.current !== null) window.clearTimeout(pagerSettleTimerRef.current);
+        pagerSettleTimerRef.current = window.setTimeout(() => {
+          const w = pager.clientWidth;
+          if (w > 0) commitTab(Math.round(pager.scrollLeft / w));
+        }, 120);
+      }
+    };
+
+    const onSnapChange = () => {
+      const w = pager.clientWidth;
+      if (w > 0) commitTab(Math.round(pager.scrollLeft / w));
+    };
+
+    pager.addEventListener('scroll', onScroll, { passive: true });
+    pager.addEventListener('scrollsnapchange', onSnapChange as EventListener);
+    return () => {
+      pager.removeEventListener('scroll', onScroll);
+      pager.removeEventListener('scrollsnapchange', onSnapChange as EventListener);
+      if (pagerRafRef.current !== null) window.cancelAnimationFrame(pagerRafRef.current);
+      if (pagerSettleTimerRef.current !== null) window.clearTimeout(pagerSettleTimerRef.current);
+    };
+  }, [overlay.kind]);
+
   const handleSelectTab = (tab: MainTab) => {
     setActiveTab(tab);
     try {
       localStorage.setItem('notion_last_tab', tab);
     } catch {
       // ignore
+    }
+    const pager = pagerRef.current;
+    if (pager && pager.clientWidth > 0) {
+      // behavior: 'auto' defers to CSS @media (prefers-reduced-motion: no-preference) smooth scroll
+      pager.scrollTo({ left: tab === 'chats' ? pager.clientWidth : 0, behavior: 'auto' });
+    } else {
+      setTabSwipeProgress(tab === 'chats' ? 1 : 0);
     }
     if (window.innerWidth < 768) {
       setOverlay({ kind: 'none' });
@@ -241,12 +326,14 @@ export default function App() {
 
   const handleOpenPage = (pageId: string) => {
     setPreviousOverlay(overlay);
+    setOverlayPresentation('push');
     setOverlay({ kind: 'page', pageId });
     pushPath(`/page/${encodeURIComponent(pageId)}`);
   };
 
   const handleOpenThread = (threadId: string) => {
     setPreviousOverlay(overlay);
+    setOverlayPresentation('push');
     const defaultAgentId = data?.agents[0]?.id || 'agent-personal';
     setOverlay({
       kind: 'chat',
@@ -260,8 +347,10 @@ export default function App() {
   const handleOpenBlankAi = (options?: {
     scope?: ContextScope;
     agentId?: string;
+    presentation?: 'push' | 'modal';
   }) => {
     setPreviousOverlay(overlay);
+    setOverlayPresentation(options?.presentation ?? 'modal');
     const defaultAgentId = options?.agentId || data?.agents[0]?.id || 'agent-personal';
     setOverlay({
       kind: 'chat',
@@ -274,12 +363,14 @@ export default function App() {
 
   const handleOpenSearch = () => {
     setPreviousOverlay(overlay);
+    setOverlayPresentation('push');
     setOverlay({ kind: 'search' });
     pushPath('/search');
   };
 
   const handleOpenSettings = () => {
     setPreviousOverlay(overlay);
+    setOverlayPresentation('push');
     setOverlay({ kind: 'settings' });
     pushPath('/settings');
   };
@@ -495,7 +586,7 @@ export default function App() {
     );
   };
 
-  const renderDetailPane = () => {
+  const renderDetailPane = (modalPullHandlers?: ModalPullHandlers) => {
     if (overlay.kind === 'page') {
       return (
         <PageEditorView
@@ -527,6 +618,8 @@ export default function App() {
           pages={pages}
           agents={agents}
           providers={providers}
+          isModal={!isDesktop && overlayPresentation === 'modal'}
+          modalPullHandlers={!isDesktop && overlayPresentation === 'modal' ? modalPullHandlers : undefined}
           onClose={handleCloseOverlay}
           onOpenHistory={() => {
             setActiveTab('chats');
@@ -534,7 +627,7 @@ export default function App() {
             pushPath('/chats');
           }}
           onOpenPage={handleOpenPage}
-          onNewChat={() => handleOpenBlankAi({ agentId: overlay.agentId })}
+          onNewChat={() => handleOpenBlankAi({ agentId: overlay.agentId, presentation: overlayPresentation })}
           onThreadChanged={(newTid) => {
             setOverlay((prev) =>
               prev.kind === 'chat' ? { ...prev, threadId: newTid } : prev
@@ -635,31 +728,28 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
         <div
-          className="relative w-full flex overflow-hidden bg-[#FFFFFF] dark:bg-[#202020] text-[#272725] dark:text-[#EBEBEB]"
+          className="relative w-full flex overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]"
           style={{ height: 'var(--app-height, 100dvh)' }}
         >
-          {/* Left Column (Full-screen primary shell on iPhone/mobile; 390px Notion iOS rail on desktop >= md) */}
-          <div className="relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col bg-[#FFFFFF] dark:bg-[#202020] md:border-r md:border-black/[0.07] dark:md:border-white/[0.07]">
+          {/* Left Column (Full-screen primary shell on iPhone/mobile with live parallax under pushed views; 390px rail on desktop >= md) */}
+          <motion.div
+            style={!isDesktop && overlayPresentation === 'push' ? { x: baseParallaxX } : undefined}
+            className="relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col bg-[#FFFFFF] dark:bg-[#191919] md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] will-change-transform"
+          >
             <TopCapsuleNav
               activeTab={activeTab}
+              swipeProgress={tabSwipeProgress}
               userInitial={data?.user.initial || 'L'}
               onSelectTab={handleSelectTab}
               onOpenSettings={handleOpenSettings}
             />
 
-            {/* Keep Home & Chats warmly mounted to eliminate unmount flash, preserve scroll & tree expand state */}
-            <div className="relative flex-1 min-h-0 overflow-hidden">
-              <motion.div
-                initial={false}
-                animate={{
-                  opacity: activeTab === 'home' ? 1 : 0,
-                  x: activeTab === 'home' ? 0 : -12,
-                }}
-                transition={NOTION_SPRINGS.tabSwitch}
+            {/* Native horizontal scroll-snap pager: swipe left/right between Home & Chats (Video 00:03-00:05, 01:53-01:54) */}
+            <div ref={pagerRef} className="notion-tab-pager relative flex-1 min-h-0">
+              <div
+                className="notion-tab-pane"
                 aria-hidden={activeTab !== 'home'}
-                className={`absolute inset-0 flex flex-col will-change-transform ${
-                  activeTab === 'home' ? 'pointer-events-auto z-10' : 'pointer-events-none z-0'
-                }`}
+                inert={activeTab !== 'home'}
               >
                 <HomeView
                   pages={pages}
@@ -674,26 +764,19 @@ export default function App() {
                   onTrashPage={(pid) => void handleTrashPage(pid)}
                   onNotify={notify}
                 />
-              </motion.div>
+              </div>
 
-              <motion.div
-                initial={false}
-                animate={{
-                  opacity: activeTab === 'chats' ? 1 : 0,
-                  x: activeTab === 'chats' ? 0 : 12,
-                }}
-                transition={NOTION_SPRINGS.tabSwitch}
+              <div
+                className="notion-tab-pane"
                 aria-hidden={activeTab !== 'chats'}
-                className={`absolute inset-0 flex flex-col will-change-transform ${
-                  activeTab === 'chats' ? 'pointer-events-auto z-10' : 'pointer-events-none z-0'
-                }`}
+                inert={activeTab !== 'chats'}
               >
                 <ChatsView
                   threads={threads}
                   agents={agents}
                   activeThreadId={activeThreadId}
                   onOpenThread={handleOpenThread}
-                  onStartNewChat={(agentId) => handleOpenBlankAi({ agentId })}
+                  onStartNewChat={(agentId) => handleOpenBlankAi({ agentId, presentation: 'modal' })}
                   onOpenLinkedPage={handleOpenPage}
                   onRenameThread={(tid, title) => void handleRenameThread(tid, title)}
                   onTogglePinThread={(t) => void handleTogglePinThread(t)}
@@ -709,24 +792,33 @@ export default function App() {
                     notify('已删除代理');
                   }}
                 />
-              </motion.div>
+              </div>
             </div>
 
-            {/* Floating 3-piece Liquid Glass Dock (smooth spring hide/show when keyboard toggles) */}
+            {/* Floating 3-piece Liquid Glass Dock */}
             <FloatingDock
               visible={!viewport.isKeyboardOpen}
               composeLabel={activeTab === 'home' ? '新建页面' : '新建对话'}
               onSearch={handleOpenSearch}
-              onAskAi={() => handleOpenBlankAi()}
+              onAskAi={() => handleOpenBlankAi({ presentation: 'modal' })}
               onCompose={() => {
                 if (activeTab === 'home') {
                   void handleCreatePage(null);
                 } else {
-                  handleOpenBlankAi();
+                  handleOpenBlankAi({ presentation: 'modal' });
                 }
               }}
             />
-          </div>
+
+            {/* Real-time dimming scrim behind pushed/modal mobile overlays */}
+            {!isDesktop && overlay.kind !== 'none' && (
+              <motion.div
+                aria-hidden="true"
+                style={{ opacity: baseScrimOpacity }}
+                className="pointer-events-none absolute inset-0 z-35 bg-black"
+              />
+            )}
+          </motion.div>
 
           {/* Desktop Right Workspace Pane (>= md) */}
           {isDesktop && (
@@ -740,24 +832,21 @@ export default function App() {
             </div>
           )}
 
-          {/* Mobile Full-Screen Overlays (< md): True iOS Sheet for AI Chat, iOS Navigation Push for Page/Search/Settings */}
+          {/* Mobile Full-Screen Overlays (< md): Interactive edge swipe-back push OR pull-down card shrink modal */}
           <AnimatePresence>
             {!isDesktop && overlay.kind !== 'none' && (
-              <motion.div
-                key={`mobile-overlay-${overlay.kind}-${overlay.kind === 'page' ? overlay.pageId : 'view'}`}
-                initial={overlay.kind === 'chat' ? { y: '100%' } : { x: '100%' }}
-                animate={{ x: 0, y: 0 }}
-                exit={overlay.kind === 'chat' ? { y: '100%' } : { x: '100%' }}
-                transition={
-                  overlay.kind === 'chat' ? NOTION_SPRINGS.iosSheet : NOTION_SPRINGS.iosPush
-                }
-                className="fixed inset-0 z-40 flex flex-col bg-[#FFFFFF] dark:bg-[#202020] shadow-[-12px_0_32px_rgba(0,0,0,0.28)] will-change-transform"
-                style={{ height: 'var(--app-height, 100dvh)' }}
+              <MobileOverlayShell
+                key={`mobile-overlay-${overlay.kind}-${overlay.kind === 'page' ? overlay.pageId : overlay.kind === 'chat' ? (overlay.threadId || 'new') : 'view'}`}
+                presentation={overlayPresentation}
+                overlayProgress={overlayProgress}
+                onDismiss={handleCloseOverlay}
               >
-                <ErrorBoundary fallbackTitle="页面视图出现异常" onReset={handleCloseOverlay}>
-                  {renderDetailPane()}
-                </ErrorBoundary>
-              </motion.div>
+                {(modalPullHandlers) => (
+                  <ErrorBoundary fallbackTitle="页面视图出现异常" onReset={handleCloseOverlay}>
+                    {renderDetailPane(modalPullHandlers)}
+                  </ErrorBoundary>
+                )}
+              </MobileOverlayShell>
             )}
           </AnimatePresence>
 

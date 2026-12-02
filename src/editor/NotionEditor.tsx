@@ -17,19 +17,30 @@ import { FilePlus, MessageSquareQuote, Sparkles } from 'lucide-react';
 import type { Block } from '../types/workspace';
 import { api } from '../lib/api';
 import { AiInlinePanel, type AiSession, type AiTarget } from './AiInlinePanel';
+import { MobileEditorToolbar } from './MobileEditorToolbar';
 import { blockNoteToBlocks, blocksToBlockNote, fingerprintBlocks } from './convert';
 import { getRegisteredPages, INSERT_MARKDOWN_EVENT } from './pagesRegistry';
 import { notionSchema, type NotionBlock, type NotionEditor as Editor } from './schema';
 
 export type EditorBlocks = ReturnType<typeof blockNoteToBlocks>;
 
+export interface OutlineHeading {
+  id: string;
+  level: number;
+  text: string;
+}
+
 export interface NotionEditorHandle {
   /** Replace the whole document (e.g. after an AI agent edited the page on the server). */
   replaceContent: (blocks: Block[]) => void;
   /** Emit pending debounced changes immediately. */
   flush: () => void;
-  openAi: () => void;
+  openAi: (autoPrompt?: string) => void;
   focus: () => void;
+  undo: () => void;
+  redo: () => void;
+  scrollToBlock: (blockId: string) => void;
+  getHeadings: () => OutlineHeading[];
   getBlocks: () => EditorBlocks;
 }
 
@@ -114,6 +125,7 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
     const onBlocksChangeRef = useRef(onBlocksChange);
     onBlocksChangeRef.current = onBlocksChange;
     const [aiSession, setAiSession] = useState<AiSession | null>(null);
+    const [isFocused, setIsFocused] = useState(false);
     const sessionCounter = useRef(0);
     const focusOnCloseRef = useRef(true);
 
@@ -222,8 +234,21 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
       [editor]
     );
 
+    const extractBlockText = useCallback((blk: NotionBlock): string => {
+      if (!Array.isArray(blk.content)) return '';
+      return blk.content
+        .map((part) => {
+          if (typeof part === 'string') return part;
+          if ('text' in part && typeof part.text === 'string') return part.text;
+          if ('props' in part && part.props && 'title' in part.props) return String(part.props.title || '');
+          return '';
+        })
+        .join('')
+        .trim();
+    }, []);
+
     const openAi = useCallback(
-      (forceWrite = false, restoreFocus = true) => {
+      (forceWrite = false, restoreFocus = true, autoPrompt?: string) => {
         focusOnCloseRef.current = restoreFocus;
         const view = editor.prosemirrorView;
         if (!view) return;
@@ -256,11 +281,14 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
           const first = blocks[0].id;
           const last = blocks[blocks.length - 1].id;
           const ctx = contextAround(first, last, false);
+          const snippet = target.text.replace(/\s+/g, ' ').trim().slice(0, 42);
           session = {
             id,
             mode: 'edit',
             target,
             top: anchorTop(editor.getSelectionBoundingBox() || blockRect(last)),
+            blockSnippet: snippet || undefined,
+            autoPrompt,
             ...ctx,
           };
           setSelectionHighlight(range);
@@ -270,18 +298,21 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
             cursorBlock.content.length === 0 &&
             (cursorBlock.type === 'paragraph' || cursorBlock.type === 'heading');
           const ctx = contextAround(cursorBlock.id, cursorBlock.id, !isEmpty);
+          const snippet = extractBlockText(cursorBlock as NotionBlock).replace(/\s+/g, ' ').slice(0, 42);
           session = {
             id,
             mode: 'write',
             target: { kind: 'cursor', blockId: cursorBlock.id, replaceEmpty: isEmpty },
             top: anchorTop(blockRect(cursorBlock.id)),
+            blockSnippet: snippet || undefined,
+            autoPrompt,
             ...ctx,
           };
           setSelectionHighlight(null);
         }
         setAiSession(session);
       },
-      [editor, contextAround, anchorTop, blockRect]
+      [editor, contextAround, anchorTop, blockRect, extractBlockText]
     );
 
     const closeAi = useCallback(() => {
@@ -303,19 +334,61 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
         flush: () => {
           if (changeTimerRef.current) emitChange();
         },
-        openAi: () => {
+        openAi: (autoPrompt?: string) => {
           const wasFocused = editor.isFocused();
           if (!wasFocused) {
             // Reading mode: put the cursor at the end of the document so AI writes there.
             const last = editor.document[editor.document.length - 1];
             if (last) editor.setTextCursorPosition(last, 'end');
           }
-          openAi(false, wasFocused);
+          openAi(false, wasFocused, autoPrompt);
         },
         focus: () => editor.focus(),
+        undo: () => {
+          try {
+            editor.undo();
+          } catch {
+            // ignore
+          }
+        },
+        redo: () => {
+          try {
+            editor.redo();
+          } catch {
+            // ignore
+          }
+        },
+        scrollToBlock: (blockId: string) => {
+          const el = editor.domElement?.querySelector(
+            `[data-node-type="blockContainer"][data-id="${CSS.escape(blockId)}"]`
+          ) as HTMLElement | null;
+          el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        },
+        getHeadings: (): OutlineHeading[] => {
+          const out: OutlineHeading[] = [];
+          const walk = (list: NotionBlock[]) => {
+            for (const b of list) {
+              if (b.type === 'heading') {
+                const text = extractBlockText(b);
+                if (text) {
+                  out.push({
+                    id: b.id,
+                    level: Number((b.props as { level?: number }).level || 1),
+                    text,
+                  });
+                }
+              }
+              if (Array.isArray(b.children) && b.children.length > 0) {
+                walk(b.children as NotionBlock[]);
+              }
+            }
+          };
+          walk(editor.document as NotionBlock[]);
+          return out;
+        },
         getBlocks: () => blockNoteToBlocks(editor.document as NotionBlock[]),
       }),
-      [editor, emitChange, openAi]
+      [editor, emitChange, openAi, extractBlockText]
     );
 
     // "Insert into page" from the AI chat: drop parsed markdown after the cursor block (or at the end).
@@ -451,9 +524,15 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
         ref={wrapperRef}
         className="notion-editor relative"
         onKeyDownCapture={onKeyDownCapture}
-        onFocusCapture={() => onFocusChange?.(true)}
+        onFocusCapture={() => {
+          setIsFocused(true);
+          onFocusChange?.(true);
+        }}
         onBlurCapture={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onFocusChange?.(false);
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setIsFocused(false);
+            onFocusChange?.(false);
+          }
         }}
       >
         <BlockNoteView
@@ -464,10 +543,23 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
           slashMenu={false}
           data-mynotion-editor=""
         >
-          <FormattingToolbarController formattingToolbar={aiSession ? HiddenToolbar : formattingToolbar} />
+          <FormattingToolbarController formattingToolbar={aiSession || isMobile ? HiddenToolbar : formattingToolbar} />
           <SuggestionMenuController triggerCharacter="/" getItems={getSlashItems} />
           <SuggestionMenuController triggerCharacter="@" getItems={getMentionItems} />
         </BlockNoteView>
+
+        {isMobile && isFocused && !aiSession && (
+          <MobileEditorToolbar
+            editor={editor}
+            onOpenAi={(autoPrompt) => openAi(false, true, autoPrompt)}
+            onCreateSubpage={onCreateSubpage}
+            onDismissKeyboard={() => {
+              (document.activeElement as HTMLElement | null)?.blur();
+              setIsFocused(false);
+              onFocusChange?.(false);
+            }}
+          />
+        )}
 
         {aiSession && (
           <AiInlinePanel

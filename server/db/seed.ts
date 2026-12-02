@@ -989,7 +989,7 @@ export function createSeedDatabase(): WorkspaceDatabase {
   ];
 
   return {
-    theme: 'dark',
+    theme: 'system',
     defaultModelRef: 'gemini:gemini-4-hydrogen',
     pages,
     blocks,

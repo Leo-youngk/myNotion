@@ -5,28 +5,41 @@ export type MainTab = 'home' | 'chats';
 
 interface TopCapsuleNavProps {
   activeTab: MainTab;
+  /** Continuous horizontal swipe progress: 0 = home, 1 = chats */
+  swipeProgress?: number;
   userInitial: string;
   onSelectTab: (tab: MainTab) => void;
   onOpenSettings: () => void;
 }
 
 /**
- * Authentic Notion iOS Top Dynamic Expanding Capsules.
- * Uses pure CSS flex-grow + fixed-width transition on Apple's ease curve (220ms)
- * so text NEVER stretches or distorts during rapid tab switching.
+ * Native Notion iOS Top Floating Liquid Glass Capsules (Video 00:00-00:05, 01:52-01:55).
+ * Floats cleanly above scrolling content with subtle top fade and tracks horizontal
+ * Home <-> Chats swipe gestures in real time.
  */
 export const TopCapsuleNav: React.FC<TopCapsuleNavProps> = ({
   activeTab,
+  swipeProgress,
   userInitial,
   onSelectTab,
   onOpenSettings,
 }) => {
-  const homeActive = activeTab === 'home';
-  const chatsActive = activeTab === 'chats';
+  const progress = swipeProgress ?? (activeTab === 'chats' ? 1 : 0);
+  const clamped = Math.max(0, Math.min(1, progress));
+  const homeWeight = 1 - clamped;
+  const chatsWeight = clamped;
+  const homeActive = clamped < 0.5;
+  const chatsActive = !homeActive;
+
+  // Smooth pixel interpolation: 42px circle -> 104px labeled pill
+  const homeWidth = Math.round(42 + homeWeight * 62);
+  const chatsWidth = Math.round(42 + chatsWeight * 62);
+  const homeLabelOpacity = Math.max(0, (homeWeight - 0.38) / 0.62);
+  const chatsLabelOpacity = Math.max(0, (chatsWeight - 0.38) / 0.62);
 
   return (
     <header
-      className="shrink-0 z-20 px-4 sm:px-5 pb-2.5 flex items-center gap-2 bg-[#FFFFFF]/92 dark:bg-[#202020]/92 backdrop-blur-md"
+      className="notion-top-fade pointer-events-none absolute inset-x-0 top-0 z-20 px-4 sm:px-5 pb-4 flex items-center gap-2"
       style={{ paddingTop: 'calc(var(--safe-top) + 10px)' }}
     >
       {/* Avatar circle -> enters /settings */}
@@ -34,16 +47,16 @@ export const TopCapsuleNav: React.FC<TopCapsuleNavProps> = ({
         type="button"
         onClick={onOpenSettings}
         aria-label="打开设置"
-        className="notion-press shrink-0 w-11 h-11 rounded-full flex items-center justify-center text-[17px] font-medium bg-[#F4F4F3] dark:bg-[#2B2B29] text-[#272725] dark:text-[#ABA9A4] border border-black/[0.06] dark:border-white/[0.08] hover:bg-[#E8E8E6] dark:hover:bg-[#353533] focus-visible:outline-2 focus-visible:outline-[#2383E2]"
+        className="pointer-events-auto notion-glass-subtle notion-press shrink-0 w-[42px] h-[42px] rounded-full flex items-center justify-center text-[15.5px] font-medium text-[#787774] dark:text-[#ABA9A4] hover:bg-[#EAEAE8] dark:hover:bg-[#353533]"
       >
         {userInitial}
       </button>
 
-      {/* Dynamic expanding capsules: Home & Chats only (trailing breathing room preserved) */}
+      {/* Dynamic expanding Liquid Glass capsules: Home & Chats */}
       <nav
         aria-label="主导航"
         role="tablist"
-        className="flex items-center gap-2 flex-1 max-w-[270px]"
+        className="pointer-events-auto flex items-center gap-2"
       >
         <button
           type="button"
@@ -52,28 +65,26 @@ export const TopCapsuleNav: React.FC<TopCapsuleNavProps> = ({
           aria-label="主页"
           onClick={() => onSelectTab('home')}
           style={{
-            flexGrow: homeActive ? 1 : 0,
-            flexBasis: homeActive ? '0px' : '50px',
-            transition:
-              'flex-grow 240ms cubic-bezier(0.22, 1, 0.36, 1), flex-basis 240ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease, border-color 180ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1)',
+            width: `${homeWidth}px`,
+            transition: swipeProgress === undefined
+              ? 'width 240ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1)'
+              : 'background-color 160ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1)',
           }}
-          className={`notion-press h-11 min-w-[50px] rounded-full flex items-center justify-center whitespace-nowrap overflow-hidden border focus-visible:outline-2 focus-visible:outline-[#2383E2] ${
+          className={`notion-press h-[42px] rounded-full flex items-center justify-center whitespace-nowrap overflow-hidden border backdrop-blur-xl ${
             homeActive
-              ? 'px-4 bg-[#E8E8E6] dark:bg-[#373735] text-[#272725] dark:text-[#EBEBEB] border-black/[0.07] dark:border-white/[0.10] font-medium'
-              : 'px-0 bg-[#F4F4F3] dark:bg-[#2B2B29] text-[#777773] dark:text-[#ABA9A4] border-black/[0.05] dark:border-white/[0.07] hover:bg-[#E8E8E6] dark:hover:bg-[#333331]'
+              ? 'bg-[#EAEAE8]/92 dark:bg-[#353533]/92 text-[#191919] dark:text-[#EBEBEB] border-black/[0.06] dark:border-white/[0.10] shadow-[0_2px_10px_rgba(0,0,0,0.05),inset_0_0.5px_0_rgba(255,255,255,0.85)] font-medium'
+              : 'bg-[#F5F5F4]/86 dark:bg-[#282826]/86 text-[#787774] dark:text-[#9B9A97] border-black/[0.05] dark:border-white/[0.07] hover:bg-[#EAEAE8] dark:hover:bg-[#323230]'
           }`}
         >
           <NotionHomeIcon filled={homeActive} className="w-[18px] h-[18px] shrink-0" />
           <span
             aria-hidden={!homeActive}
             style={{
-              maxWidth: homeActive ? '64px' : '0px',
-              marginLeft: homeActive ? '8px' : '0px',
-              opacity: homeActive ? 1 : 0,
-              transition:
-                'max-width 240ms cubic-bezier(0.22, 1, 0.36, 1), margin-left 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease',
+              maxWidth: `${Math.round(homeWeight * 48)}px`,
+              marginLeft: `${Math.round(homeWeight * 7)}px`,
+              opacity: homeLabelOpacity,
             }}
-            className="text-[15.5px] leading-none tracking-[-0.01em] overflow-hidden inline-block"
+            className="text-[15px] leading-none tracking-[-0.01em] overflow-hidden inline-block"
           >
             主页
           </span>
@@ -86,28 +97,26 @@ export const TopCapsuleNav: React.FC<TopCapsuleNavProps> = ({
           aria-label="对话"
           onClick={() => onSelectTab('chats')}
           style={{
-            flexGrow: chatsActive ? 1 : 0,
-            flexBasis: chatsActive ? '0px' : '50px',
-            transition:
-              'flex-grow 240ms cubic-bezier(0.22, 1, 0.36, 1), flex-basis 240ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease, border-color 180ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1)',
+            width: `${chatsWidth}px`,
+            transition: swipeProgress === undefined
+              ? 'width 240ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1)'
+              : 'background-color 160ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1)',
           }}
-          className={`notion-press h-11 min-w-[50px] rounded-full flex items-center justify-center whitespace-nowrap overflow-hidden border focus-visible:outline-2 focus-visible:outline-[#2383E2] ${
+          className={`notion-press h-[42px] rounded-full flex items-center justify-center whitespace-nowrap overflow-hidden border backdrop-blur-xl ${
             chatsActive
-              ? 'px-4 bg-[#E8E8E6] dark:bg-[#373735] text-[#272725] dark:text-[#EBEBEB] border-black/[0.07] dark:border-white/[0.10] font-medium'
-              : 'px-0 bg-[#F4F4F3] dark:bg-[#2B2B29] text-[#777773] dark:text-[#ABA9A4] border-black/[0.05] dark:border-white/[0.07] hover:bg-[#E8E8E6] dark:hover:bg-[#333331]'
+              ? 'bg-[#EAEAE8]/92 dark:bg-[#353533]/92 text-[#191919] dark:text-[#EBEBEB] border-black/[0.06] dark:border-white/[0.10] shadow-[0_2px_10px_rgba(0,0,0,0.05),inset_0_0.5px_0_rgba(255,255,255,0.85)] font-medium'
+              : 'bg-[#F5F5F4]/86 dark:bg-[#282826]/86 text-[#787774] dark:text-[#9B9A97] border-black/[0.05] dark:border-white/[0.07] hover:bg-[#EAEAE8] dark:hover:bg-[#323230]'
           }`}
         >
           <NotionChatBubbleIcon filled={chatsActive} className="w-[18px] h-[18px] shrink-0" />
           <span
             aria-hidden={!chatsActive}
             style={{
-              maxWidth: chatsActive ? '64px' : '0px',
-              marginLeft: chatsActive ? '8px' : '0px',
-              opacity: chatsActive ? 1 : 0,
-              transition:
-                'max-width 240ms cubic-bezier(0.22, 1, 0.36, 1), margin-left 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease',
+              maxWidth: `${Math.round(chatsWeight * 48)}px`,
+              marginLeft: `${Math.round(chatsWeight * 7)}px`,
+              opacity: chatsLabelOpacity,
             }}
-            className="text-[15.5px] leading-none tracking-[-0.01em] overflow-hidden inline-block"
+            className="text-[15px] leading-none tracking-[-0.01em] overflow-hidden inline-block"
           >
             对话
           </span>

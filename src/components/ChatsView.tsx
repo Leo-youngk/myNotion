@@ -113,47 +113,48 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
           // ignore
         }
       }}
-      className="notion-scroll flex-1 px-3 sm:px-4 pt-2 pb-28"
+      className="notion-scroll flex-1 px-3 sm:px-4 pb-28"
+      style={{ paddingTop: 'calc(var(--safe-top) + 64px)' }}
     >
-      {/* Agents section — strictly Personal AI + All Personal Agents (no team directory) */}
-      <section aria-label="代理" className="mb-5">
-        <div className="px-2.5 py-1.5 text-[13.5px] font-medium text-[#777773] dark:text-[#8F8D88]">
+      {/* Agents section — strictly Personal AI + All Personal Agents (Video 00:01) */}
+      <section aria-label="代理" className="mb-4">
+        <div className="px-2.5 py-1 text-[13px] font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
           代理
         </div>
         <div className="space-y-0.5">
           <button
             type="button"
             onClick={() => onStartNewChat(defaultAgent?.id)}
-            className="notion-row w-full min-h-[45px] px-2.5 py-2 rounded-[10px] flex items-center gap-3 text-left hover:bg-black/[0.04] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
           >
-            <NotionAiAvatar size={24} className="shrink-0" />
-            <span className="text-[16.5px] text-[#272725] dark:text-[#EBEBEB] truncate">
-              {defaultAgent?.name || '个人 AI'}
+            <NotionAiAvatar size={23} className="shrink-0" />
+            <span className="text-[16px] font-normal text-[#191919] dark:text-[#EBEBEB] truncate">
+              {defaultAgent?.name || 'Notion AI'}
             </span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowAllAgents(true)}
-            className="notion-press w-full min-h-[45px] px-2.5 py-2 rounded-[10px] flex items-center gap-3 text-left hover:bg-black/[0.04] dark:hover:bg-white/[0.045]"
+            className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[10px] flex items-center gap-2.5 text-left hover:bg-black/[0.038] dark:hover:bg-white/[0.045]"
           >
-            <span className="w-6 h-6 flex items-center justify-center text-[#777773] dark:text-[#ABA9A4]">
-              <NotionAllAgentsIcon className="w-[19px] h-[19px]" />
+            <span className="w-[23px] h-[23px] flex items-center justify-center text-[#8F8E8A] dark:text-[#ABA9A4]">
+              <NotionAllAgentsIcon className="w-[18px] h-[18px]" />
             </span>
-            <span className="text-[16.5px] text-[#272725] dark:text-[#EBEBEB]">所有代理</span>
+            <span className="text-[16px] font-normal text-[#191919] dark:text-[#EBEBEB]">所有代理</span>
           </button>
         </div>
       </section>
 
-      {/* Date-grouped conversation history (clean list rows, NO cards) */}
+      {/* Date-grouped conversation history (clean list rows, NO cards - Video 00:01, 01:55) */}
       {grouped.length === 0 ? (
-        <p className="px-3 py-8 text-[14.5px] text-[#777773] dark:text-[#8F8D88]">
+        <p className="px-3 py-8 text-[14.5px] text-[#8F8E8A] dark:text-[#8F8D88]">
           还没有对话记录，点击下方“万事问 AI”开始新会话。
         </p>
       ) : (
         grouped.map((group) => (
           <section key={group.key} aria-label={group.label} className="mb-4">
-            <div className="px-2.5 py-1.5 text-[13.5px] font-medium text-[#777773] dark:text-[#8F8D88]">
+            <div className="px-2.5 py-1 text-[13px] font-medium text-[#8F8E8A] dark:text-[#8F8D88]">
               {group.label}
             </div>
             <div className="space-y-0.5">
@@ -162,10 +163,10 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
                 return (
                   <div
                     key={thread.id}
-                    className={`group flex items-center min-h-[45px] rounded-[10px] transition-colors ${
+                    className={`group flex items-center min-h-[42px] rounded-[10px] transition-colors ${
                       isSelected
-                        ? 'bg-black/[0.06] dark:bg-white/[0.08]'
-                        : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.045]'
+                        ? 'bg-black/[0.055] dark:bg-white/[0.08]'
+                        : 'hover:bg-black/[0.038] dark:hover:bg-white/[0.045]'
                     }`}
                     onTouchStart={() => startLongPress(thread)}
                     onTouchEnd={cancelLongPress}
@@ -178,12 +179,12 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
                         e.preventDefault();
                         setActionThread(thread);
                       }}
-                      className="notion-press flex-1 min-w-0 min-h-[44px] px-2.5 py-2 flex items-center gap-2 text-left rounded-lg focus-visible:outline-2 focus-visible:outline-[#2383E2]"
+                      className="notion-row flex-1 min-w-0 min-h-[42px] px-2.5 py-1.5 flex items-center gap-2 text-left rounded-lg"
                     >
                       {thread.pinned && (
-                        <Pin className="w-3.5 h-3.5 shrink-0 text-[#777773] dark:text-[#ABA9A4]" />
+                        <Pin className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A] dark:text-[#ABA9A4]" />
                       )}
-                      <span className="text-[16.5px] leading-[1.35] text-[#272725] dark:text-[#EBEBEB] truncate">
+                      <span className="text-[16px] leading-[1.35] font-normal text-[#191919] dark:text-[#EBEBEB] truncate">
                         {thread.title}
                       </span>
                     </button>
@@ -195,9 +196,9 @@ export const ChatsView: React.FC<ChatsViewProps> = ({
                         setActionThread(thread);
                       }}
                       aria-label={`更多操作：${thread.title}`}
-                      className="shrink-0 w-9 h-9 mr-1 rounded-lg flex items-center justify-center text-[#777773] dark:text-[#8E8C87] opacity-20 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
+                      className="hidden sm:flex shrink-0 w-8 h-8 mr-1 rounded-lg items-center justify-center text-[#8F8E8A] dark:text-[#8E8C87] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
                     >
-                      <MoreHorizontal className="w-[17px] h-[17px]" />
+                      <MoreHorizontal className="w-[16px] h-[16px]" />
                     </button>
                   </div>
                 );

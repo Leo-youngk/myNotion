@@ -99,7 +99,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#202020]">
+    <div className="flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#191919]">
       {/* Header matching PDF p.6 Global Search */}
       <header
         className="shrink-0 px-3 sm:px-5 pb-3 border-b border-black/[0.06] dark:border-white/[0.07]"

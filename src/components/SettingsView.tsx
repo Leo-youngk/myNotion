@@ -121,7 +121,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#202020] text-[#272725] dark:text-[#EBEBEB]">
+    <div className="flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]">
       <input
         ref={fileInputRef}
         type="file"

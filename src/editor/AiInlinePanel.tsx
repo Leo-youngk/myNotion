@@ -1,7 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TextSelection } from '@tiptap/pm/state';
-import { ArrowUp, Check, CornerDownLeft, RefreshCw, Square, Trash2, ArrowDownToLine } from 'lucide-react';
+import { motion } from 'motion/react';
+import {
+  ArrowDownToLine,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  CornerDownLeft,
+  FileText,
+  Pilcrow,
+  Plus,
+  RefreshCw,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { streamInlineAi } from '../lib/aiStream';
+import { NOTION_SPRINGS } from '../lib/motion';
 import { Markdown } from '../components/Markdown';
 import { NotionAiAvatar } from '../components/NotionIcons';
 import { EDIT_ACTIONS, WRITE_ACTIONS, type AiAction } from './aiActions';
@@ -17,10 +32,14 @@ export interface AiSession {
   id: number;
   mode: 'edit' | 'write';
   target: AiTarget;
-  /** Vertical offset (px) inside the editor wrapper where the panel should appear. */
+  /** Vertical offset (px) inside the editor wrapper where the panel should appear on desktop. */
   top: number;
   before: string;
   after: string;
+  /** Short snippet of the focused block/selection shown as a removable context chip (Video 01:26-01:35) */
+  blockSnippet?: string;
+  /** Optional immediate prompt (e.g. from "文字整理" button) */
+  autoPrompt?: string;
 }
 
 interface AiInlinePanelProps {
@@ -82,6 +101,11 @@ function applyResult(editor: NotionEditor, target: AiTarget, text: string, mode:
   return true;
 }
 
+/**
+ * Native Notion Inline AI Composer Card (Video 01:26-01:38).
+ * Floats cleanly above the mobile keyboard with removable page + paragraph context chips
+ * while keeping the page above scrollable.
+ */
 export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   session,
   editor,
@@ -98,6 +122,9 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   const [activeIndex, setActiveIndex] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [prefer, setPrefer] = useState<'replace' | 'below'>('replace');
+  const [includePageChip, setIncludePageChip] = useState(true);
+  const [includeBlockChip, setIncludeBlockChip] = useState(Boolean(session.blockSnippet));
+  const [showPresetsOnMobile, setShowPresetsOnMobile] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -107,19 +134,11 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   const pendingTextRef = useRef('');
   const rafRef = useRef<number | null>(null);
   const startedAtRef = useRef(0);
+  const autoRanRef = useRef(false);
 
   const isEdit = session.mode === 'edit';
   const inlineOnly = session.target.kind === 'inline';
   const selectionText = session.target.kind === 'cursor' ? '' : session.target.text;
-
-  useEffect(() => {
-    inputRef.current?.focus({ preventScroll: true });
-    requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
-    return () => {
-      abortRef.current?.();
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    };
-  }, []);
 
   const run = useCallback(
     (instruction: string, history: { role: 'user' | 'assistant'; content: string }[]) => {
@@ -136,11 +155,11 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         {
           mode: session.mode,
           instruction,
-          selection: selectionText || undefined,
+          selection: (includeBlockChip ? selectionText || session.blockSnippet : selectionText) || undefined,
           inlineOnly,
-          pageTitle,
-          before: session.before,
-          after: session.after,
+          pageTitle: includePageChip ? pageTitle : '',
+          before: includePageChip ? session.before : '',
+          after: includePageChip ? session.after : '',
           history,
           sessionId: `inline-${sessionKey}`,
         },
@@ -174,10 +193,27 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         }
       );
     },
-    [session, selectionText, inlineOnly, pageTitle, sessionKey]
+    [session, selectionText, inlineOnly, pageTitle, sessionKey, includePageChip, includeBlockChip]
   );
 
+  useEffect(() => {
+    inputRef.current?.focus({ preventScroll: true });
+    if (!isMobile) {
+      requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+    }
+    if (session.autoPrompt && !autoRanRef.current) {
+      autoRanRef.current = true;
+      run(session.autoPrompt, []);
+    }
+    return () => {
+      abortRef.current?.();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const startAction = (action: AiAction) => {
+    setShowPresetsOnMobile(false);
     if (action.needsInput) {
       setInput(action.label);
       requestAnimationFrame(() => {
@@ -197,13 +233,12 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   const submitInput = () => {
     const text = input.trim();
     if (!text) return;
+    setShowPresetsOnMobile(false);
     if (phase === 'result' && result) {
-      // Follow-up refinement on the current draft.
       setInput('');
       run(instructionRef.current, [...historyRef.current, { role: 'assistant', content: result }, { role: 'user', content: text }]);
       return;
     }
-    // Free-form instruction; expand "头脑风暴：xxx" style prefills into the full prompt.
     const prefill = WRITE_ACTIONS.find((a) => a.needsInput && text.startsWith(a.label));
     const instruction = prefill ? `${prefill.prompt}${text.slice(prefill.label.length).trim()}` : text;
     setPrefer('replace');
@@ -244,7 +279,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         const belowItem: MenuItem = { key: 'below', label: '插入到下方', icon: <ArrowDownToLine className="w-4 h-4" />, run: () => accept('below') };
         items.push(...(primaryBelow ? [{ ...belowItem, hint: '↵' }, { ...replaceItem, hint: undefined }] : [replaceItem, belowItem]));
       } else {
-        items.push({ key: 'insert', label: '完成', icon: <Check className="w-4 h-4" />, hint: '↵', run: () => accept('replace') });
+        items.push({ key: 'insert', label: '完成并插入', icon: <Check className="w-4 h-4" />, hint: '↵', run: () => accept('replace') });
       }
       items.push({ key: 'retry', label: '重试', icon: <RefreshCw className="w-4 h-4" />, run: retry });
       items.push({ key: 'discard', label: '丢弃', icon: <Trash2 className="w-4 h-4" />, run: onClose, danger: true });
@@ -267,7 +302,8 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   }, [phase, input]);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    // IME-safe Enter check (including Safari keyCode === 229 fallback)
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       if (phase === 'streaming') stop();
@@ -294,7 +330,6 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
     }
   };
 
-  // Close on outside click only while nothing has been generated yet.
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       if (phase !== 'prompt' && phase !== 'error') return;
@@ -320,7 +355,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   }, [phase, menu, suggestions]);
 
   const placeholder =
-    phase === 'result' ? '告诉 AI 接下来怎么改…' : isEdit ? '让 AI 编辑选中内容…' : '让 AI 写点什么…（Esc 关闭）';
+    phase === 'result' ? '告诉 AI 接下来怎么改…' : '万事问 AI';
 
   const renderItem = (item: MenuItem, index: number) => (
     <button
@@ -329,9 +364,9 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
       onMouseDown={(e) => e.preventDefault()}
       onMouseEnter={() => setActiveIndex(index)}
       onClick={item.run}
-      className={`w-full h-8 px-2 rounded-md flex items-center gap-2.5 text-left text-[14px] transition-colors ${
-        index === activeIndex ? 'bg-black/[0.05] dark:bg-white/[0.07]' : ''
-      } ${item.danger ? 'text-[#EB5757]' : 'text-[#37352F] dark:text-[#E6E6E4]'}`}
+      className={`w-full h-9 px-2.5 rounded-lg flex items-center gap-2.5 text-left text-[14px] transition-colors ${
+        index === activeIndex ? 'bg-black/[0.05] dark:bg-white/[0.08]' : ''
+      } ${item.danger ? 'text-[#EB5757]' : 'text-[#191919] dark:text-[#EBEBEB]'}`}
     >
       <span className={`shrink-0 flex items-center justify-center ${item.danger ? '' : 'text-[#787774] dark:text-[#9B9A97]'}`}>
         {item.icon}
@@ -343,22 +378,48 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
     </button>
   );
 
+  const showMenu = menu.length > 0 && (!isMobile || phase === 'result' || showPresetsOnMobile || Boolean(input.trim()));
+
   return (
-    <div
+    <motion.div
       ref={panelRef}
-      className={`notion-ai-panel z-40 ${isMobile
-          ? 'fixed inset-x-2 p-1.5 rounded-2xl bg-[#F7F7F5] dark:bg-[#1F1F1F] border border-black/[0.08] dark:border-white/[0.08] shadow-[0_-8px_40px_rgba(0,0,0,0.25)] max-h-[70vh] overflow-y-auto'
-          : 'absolute left-0 right-0'}`}
+      initial={{ opacity: 0, y: 12, scale: 0.98 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={NOTION_SPRINGS.actionSheet}
+      className={`notion-ai-panel z-40 ${
+        isMobile
+          ? 'fixed inset-x-0 px-2.5 pt-2 pb-2 rounded-t-[20px] bg-white/96 dark:bg-[#232321]/96 backdrop-blur-2xl border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-8px_36px_rgba(0,0,0,0.14)] max-h-[62vh] flex flex-col'
+          : 'absolute left-0 right-0'
+      }`}
       style={
         isMobile
-          ? { bottom: 'calc(var(--keyboard-offset, 0px) + var(--safe-bottom) + 8px)' }
+          ? { bottom: 'calc(var(--keyboard-offset, 0px) + var(--safe-bottom))' }
           : { top: session.top }
       }
       onMouseDown={(e) => e.stopPropagation()}
     >
+      {/* Mobile Native Notion AI Header (Video 01:26-01:38): [ (Nosy) Notion AI v ] ... [ X ] */}
+      {isMobile && (
+        <div className="flex items-center justify-between px-1 pb-2">
+          <div className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full bg-[#F4F4F3] dark:bg-[#2E2E2C] text-[14px] font-medium text-[#191919] dark:text-[#EBEBEB]">
+            <NotionAiAvatar size={19} mood={phase === 'streaming' ? 'writing' : 'idle'} />
+            <span>Notion AI</span>
+            <ChevronDown className="w-3.5 h-3.5 text-[#8F8E8A]" />
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭 AI 浮层"
+            className="w-8 h-8 rounded-full bg-[#F4F4F3] dark:bg-[#2E2E2C] flex items-center justify-center text-[#787774] dark:text-[#ABA9A4]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Streaming / result preview */}
       {(phase === 'streaming' || phase === 'result') && (
-        <div className="notion-ai-preview mb-1.5 rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#252525] shadow-[0_8px_30px_rgba(15,15,15,0.12)] px-4 py-3 max-h-[46vh] overflow-y-auto">
+        <div className="notion-ai-preview mb-2 rounded-2xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#262624] shadow-[0_6px_24px_rgba(15,15,15,0.08)] px-3.5 py-2.5 max-h-[34vh] overflow-y-auto">
           {result ? (
             inlineOnly ? (
               <p className="text-[15.5px] leading-[1.6] whitespace-pre-wrap">{result}</p>
@@ -366,17 +427,57 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
               <Markdown text={result} className="text-[15px]" />
             )
           ) : (
-            <span className="notion-shimmer-text text-[14px]">AI 正在思考…</span>
+            <span className="notion-shimmer-text text-[14px]">正在思考…</span>
           )}
           {phase === 'streaming' && result && <span className="notion-stream-caret" aria-hidden="true" />}
         </div>
       )}
 
-      <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#252525] shadow-[0_8px_30px_rgba(15,15,15,0.14)] overflow-hidden">
-        <div className="flex items-center gap-2 px-3 h-11">
-          <NotionAiAvatar size={22} mood={phase === 'streaming' ? 'writing' : 'idle'} className="shrink-0" />
+      {/* Composer Card with Context Chips (Video 01:26-01:38) */}
+      <div className="rounded-[18px] border border-black/[0.09] dark:border-white/[0.10] bg-white dark:bg-[#262624] shadow-[0_4px_20px_rgba(15,15,15,0.08)] overflow-hidden">
+        {/* Removable Context Chips: Page + Current Paragraph */}
+        {(includePageChip || (includeBlockChip && session.blockSnippet)) && (
+          <div className="flex items-center gap-1.5 px-3 pt-2.5 pb-0.5 overflow-x-auto no-scrollbar">
+            {includePageChip && (
+              <span className="shrink-0 inline-flex items-center gap-1 max-w-[156px] h-7 px-2 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#37352F] dark:text-[#E3E3E0]">
+                <FileText className="w-3 h-3 shrink-0 text-[#8F8E8A]" />
+                <span className="truncate">{pageTitle || '无标题'}</span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setIncludePageChip(false)}
+                  aria-label="移除页面上下文"
+                  className="text-[#8F8E8A] hover:text-inherit ml-0.5"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+            {includeBlockChip && session.blockSnippet && (
+              <span className="shrink-0 inline-flex items-center gap-1 max-w-[170px] h-7 px-2 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#37352F] dark:text-[#E3E3E0]">
+                <Pilcrow className="w-3 h-3 shrink-0 text-[#8F8E8A]" />
+                <span className="truncate">{session.blockSnippet}</span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setIncludeBlockChip(false)}
+                  aria-label="移除段落上下文"
+                  className="text-[#8F8E8A] hover:text-inherit ml-0.5"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Input Row */}
+        <div className="flex items-center gap-2 px-3 py-2.5">
+          {!isMobile && (
+            <NotionAiAvatar size={22} mood={phase === 'streaming' ? 'writing' : 'idle'} className="shrink-0" />
+          )}
           {phase === 'streaming' ? (
-            <span className="flex-1 notion-shimmer-text text-[14.5px] font-medium">AI 正在写作…</span>
+            <span className="flex-1 notion-shimmer-text text-[15px] font-medium">正在思考并生成…</span>
           ) : (
             <input
               ref={inputRef}
@@ -385,37 +486,65 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
               onKeyDown={onKeyDown}
               placeholder={placeholder}
               aria-label="AI 指令"
-              className="flex-1 min-w-0 bg-transparent text-[16px] text-[#37352F] dark:text-[#E6E6E4] placeholder:text-[#9B9A97] focus:outline-none"
+              className="flex-1 min-w-0 bg-transparent text-[16px] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] focus:outline-none"
             />
-          )}
-          {phase === 'result' && elapsedMs > 0 && !input && (
-            <span className="text-[12px] text-[#9B9A97] tabular-nums shrink-0">{(elapsedMs / 1000).toFixed(1)}s</span>
-          )}
-          {phase === 'streaming' ? (
-            <button
-              type="button"
-              onClick={stop}
-              aria-label="停止生成"
-              className="shrink-0 w-7 h-7 rounded-full bg-[#37352F] dark:bg-[#E6E6E4] text-white dark:text-[#191919] flex items-center justify-center"
-            >
-              <Square className="w-3 h-3 fill-current" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={submitInput}
-              disabled={!input.trim()}
-              aria-label="发送 AI 指令"
-              className="shrink-0 w-7 h-7 rounded-full bg-[#2383E2] text-white disabled:bg-black/10 dark:disabled:bg-white/10 disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
-            >
-              <ArrowUp className="w-4 h-4" strokeWidth={2.4} />
-            </button>
           )}
         </div>
 
+        {/* Bottom Controls Row (Video 01:26-01:36): [ + ] ... [ 自动 ] [ ↑ Blue ] */}
+        <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
+          <div className="flex items-center gap-1">
+            {isMobile && phase === 'prompt' && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setShowPresetsOnMobile((v) => !v)}
+                aria-label="快捷写作指令"
+                className={`h-7 px-2 rounded-full inline-flex items-center gap-1 text-[12.5px] transition-colors ${
+                  showPresetsOnMobile
+                    ? 'bg-black/[0.08] dark:bg-white/[0.12] text-[#191919] dark:text-[#EBEBEB]'
+                    : 'text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]'
+                }`}
+              >
+                <Plus className="w-4 h-4" />
+                <span>指令</span>
+              </button>
+            )}
+            {phase === 'result' && elapsedMs > 0 && (
+              <span className="px-1.5 text-[12px] text-[#9B9A97] tabular-nums">
+                耗时 {(elapsedMs / 1000).toFixed(1)}s
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-[12.5px] text-[#8F8E8A] dark:text-[#8E8C87] select-none">自动</span>
+            {phase === 'streaming' ? (
+              <button
+                type="button"
+                onClick={stop}
+                aria-label="停止生成"
+                className="shrink-0 w-7 h-7 rounded-full bg-[#191919] dark:bg-[#EBEBEB] text-white dark:text-[#191919] flex items-center justify-center"
+              >
+                <Square className="w-3 h-3 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={submitInput}
+                disabled={!input.trim()}
+                aria-label="发送 AI 指令"
+                className="shrink-0 w-7 h-7 rounded-full bg-[#2383E2] text-white disabled:bg-black/[0.09] dark:disabled:bg-white/[0.10] disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
+              >
+                <ArrowUp className="w-4 h-4" strokeWidth={2.4} />
+              </button>
+            )}
+          </div>
+        </div>
+
         {error && phase === 'error' && (
-          <div className="mx-3 mb-2 px-3 py-2 rounded-lg bg-[#EB5757]/10 text-[#EB5757] text-[13px] flex items-center justify-between gap-2">
+          <div className="mx-3 mb-2.5 px-3 py-2 rounded-lg bg-[#EB5757]/10 text-[#EB5757] text-[13px] flex items-center justify-between gap-2">
             <span className="min-w-0 break-words">{error}</span>
             <button
               type="button"
@@ -428,18 +557,19 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         )}
       </div>
 
-      {menu.length > 0 && (
-        <div className="mt-1.5 w-full sm:w-[300px] rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#252525] shadow-[0_8px_30px_rgba(15,15,15,0.14)] p-1 max-h-[300px] overflow-y-auto">
+      {/* Action Menu / Presets */}
+      {showMenu && (
+        <div className="mt-1.5 w-full sm:w-[300px] rounded-2xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#252524] shadow-[0_8px_30px_rgba(15,15,15,0.12)] p-1 max-h-[220px] overflow-y-auto">
           {groups
             ? groups.map((g) => (
                 <div key={g.group || 'default'} className="pb-1">
-                  {g.group && <div className="px-2 pt-1.5 pb-1 text-[12px] font-medium text-[#9B9A97]">{g.group}</div>}
+                  {g.group && <div className="px-2.5 pt-1.5 pb-1 text-[12px] font-medium text-[#9B9A97]">{g.group}</div>}
                   {g.items.map(({ item, index }) => renderItem(item, index))}
                 </div>
               ))
             : menu.map((item, index) => renderItem(item, index))}
         </div>
       )}
-    </div>
+    </motion.div>
   );
 };
