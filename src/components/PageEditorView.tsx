@@ -422,7 +422,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
-          <span className="w-12 text-right text-[11px] text-[#9B9A97] px-1 tabular-nums" aria-live="polite">
+          <span className="w-12 text-right text-[11px] text-[#9B9A97] px-1 tabular-nums" aria-live="polite" aria-label={saveState === 'synced' ? '已同步到云端' : undefined}>
             {saveState === 'saving' ? '同步中' : saveState === 'local' ? '已存本机' : !isOnline || saveState === 'offline' ? '离线' : ''}
           </span>
 

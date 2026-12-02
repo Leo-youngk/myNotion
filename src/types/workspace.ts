@@ -321,6 +321,7 @@ export interface AiRunSnapshot {
   startedAt: string;
   updatedAt: string;
   continuationOf?: string;
+  timeZone?: string;
   scope?: ContextScope;
   agentId?: string;
 }

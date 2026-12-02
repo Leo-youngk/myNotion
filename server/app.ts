@@ -373,14 +373,14 @@ export function createApiApp(deps: AppDeps): Hono {
     try {
       const body = await c.req.json<{
         requestId?: string; threadId?: string | null; prompt: string; modelRef?: string; agentId?: string;
-        scope?: ContextScope; attachments?: MessageAttachment[]; continuationOf?: string;
+        scope?: ContextScope; attachments?: MessageAttachment[]; continuationOf?: string; timeZone?: string;
       }>();
       const started = orchestrator.startRun({
         requestId: body.requestId || crypto.randomUUID(),
         threadId: body.threadId, prompt: body.prompt,
         modelRef: body.modelRef ?? pickEffectiveModelRef(store.getDefaultModelRef()),
         agentId: body.agentId || 'agent-personal', scope: body.scope || { mode: 'workspace', pageIds: [] },
-        attachments: body.attachments, continuationOf: body.continuationOf,
+        attachments: body.attachments, continuationOf: body.continuationOf, timeZone: typeof body.timeZone === 'string' ? body.timeZone.slice(0, 80) : undefined,
       });
       await deps.scheduleWork();
       return c.json(started, 201);

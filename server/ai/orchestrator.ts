@@ -24,6 +24,7 @@ interface RunInput {
   scope: ContextScope;
   attachments?: MessageAttachment[];
   continuationOf?: string;
+  timeZone?: string;
 }
 
 const active = (run: AiRunSnapshot) => run.state === 'queued' || run.state === 'running';
@@ -80,7 +81,7 @@ export class AgentOrchestrator {
         runId: 'run-' + crypto.randomUUID(), requestId: input.requestId, threadId: thread.id,
         userMessageId: userMessage.id, assistantMessageId: assistantMessage.id,
         modelRef: input.modelRef, state: 'queued', seq: 0, text: '', receipts: [], startedAt: now, updatedAt: now,
-        continuationOf: prior?.runId, scope, agentId: input.agentId,
+        continuationOf: prior?.runId, scope, agentId: input.agentId, timeZone: input.timeZone,
       };
       this.store.saveRun(run);
       return this.identifiers(run);
@@ -190,7 +191,7 @@ export class AgentOrchestrator {
         store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, overrides, systemInstruction: system, history,
         userInstruction: original?.content || latest.content, scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
-        resumeFrom: previous?.runId, attachments: this.attachments,
+        resumeFrom: previous?.runId, attachments: this.attachments, timeZone: snapshot.timeZone,
         callbacks: {
           onDelta: (delta) => {
             snapshot.text += delta;
@@ -233,10 +234,10 @@ export class AgentOrchestrator {
   }
 
   private finalize(run: AiRunSnapshot, state: AiRunSnapshot['state'], error?: string) {
-    if (!this.store.getThread(run.threadId)) return;
     run.state = state;
     run.error = error;
     run.updatedAt = new Date().toISOString();
+    if (!this.store.getThread(run.threadId)) return;
     this.store.atomic(() => {
       this.store.updateMessage(run.assistantMessageId, {
         content: run.text, status: state === 'completed' ? 'complete' : state === 'error' ? 'error' : 'interrupted',

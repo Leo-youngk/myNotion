@@ -619,7 +619,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     stickToBottomRef.current = true;
     setErrorBanner(null);
     const pendingAttachments = attachments.slice();
-    const payload = { threadId: activeThreadId, prompt, modelRef, agentId, scope, attachments: pendingAttachments, continuationOf };
+    const payload = { threadId: activeThreadId, prompt, modelRef, agentId, scope, attachments: pendingAttachments, continuationOf, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
     const fingerprint = JSON.stringify(payload);
     const requestId = pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : crypto.randomUUID();
     pendingRequest.current = { fingerprint, id: requestId };

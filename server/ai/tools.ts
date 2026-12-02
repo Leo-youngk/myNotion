@@ -18,6 +18,7 @@ interface ToolContext {
   resumeFrom?: string;
   attachments?: AttachmentService;
   signal?: AbortSignal;
+  timeZone?: string;
   backup?: WorkspaceDatabase;
   source?: 'user' | 'ai';
 }
@@ -72,7 +73,7 @@ function declare(name: string, description: string, schema: Specification, write
 export const workspaceTools = [
   declare('search_workspace', '在标题、正文和对话中搜索，返回含块 ID 的命中。', object({ query: string('搜索词'), kind: { type: 'string', enum: ['page', 'thread', 'all'] }, limit }, ['query'])),
   declare('list_pages', '分页枚举全部页面、根页面或指定页面的子页面。', object({ parent_id: id, roots_only: boolean('仅根页面'), offset, limit })),
-  declare('get_page', '用结构化块阅读页面，返回 total 和 next_offset。必须读到 next_offset 为 null 才能说已读完全。', object({ page_id: id, block_id: id, offset, limit }, ['page_id'])),
+  declare('get_page', '用结构化块阅读页面，返回 total 和 next_offset。必须读到 next_offset 为 null 才能说已读完全。', object({ page_id: id, block_id: id, heading_id: id, offset, limit }, ['page_id'])),
   declare('batch_get_pages', '一次读取多个页面，可继续按每个页面的 next_offset 分页。', object({ page_ids: array(id), offset, limit }, ['page_ids'])),
   declare('list_children', '列出子页面。', object({ page_id: id }, ['page_id'])),
   declare('find_duplicate_pages', '查找正文完全一致的页面，用于整理重复笔记。', object({ offset, limit })),
@@ -208,7 +209,14 @@ function requirePage(store: WorkspaceStore, pageId: string, includeTrash = false
 
 function pageData(page: PageWithBlocks, args: Arguments) {
   const { blocks, ...meta } = page;
-  const selected = args.block_id ? blocks.filter((item) => item.id === args.block_id) : blocks;
+  let selected = args.block_id ? blocks.filter((item) => item.id === args.block_id) : blocks;
+  if (typeof args.heading_id === 'string') {
+    const start = blocks.findIndex((entry) => entry.id === args.heading_id && entry.type.startsWith('heading_'));
+    if (start < 0) throw new Error('未找到指定章节标题');
+    const depth = Number(blocks[start].type.slice(-1));
+    const end = blocks.findIndex((entry, index) => index > start && entry.type.startsWith('heading_') && Number(entry.type.slice(-1)) <= depth);
+    selected = blocks.slice(start, end === -1 ? undefined : end);
+  }
   if (args.block_id && !selected.length) throw new Error('未找到指定内容块');
   return { ...meta, blocks: pagination(selected, args, 80, 180) };
 }
@@ -383,9 +391,20 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     }
     case 'delete_threads': {
       const threadIds = ids(args.thread_ids);
+      const prompt = context.userInstruction;
+      let timeZone = context.timeZone || 'Asia/Shanghai';
+      try { Intl.DateTimeFormat('zh-CN', { timeZone }); } catch { timeZone = 'Asia/Shanghai'; }
+      const format = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+      const yesterday = /昨天|昨日|yesterday/i.test(prompt);
+      const today = /今天|今日|today/i.test(prompt);
+      const targetDate = today || yesterday ? format.format(new Date(Date.now() - (yesterday ? 86_400_000 : 0))) : undefined;
       for (const id of threadIds) {
         const thread = store.getThread(id);
-        if (!thread || id === context.threadId || !matchNamedTarget(context.userInstruction, thread.title, id, /昨天|今天|最近|这些|全部|所有|yesterday|today|these|\ball\b/i)) throw new Error('对话不是用户指定的目标，或仍在运行当前任务');
+        if (!thread) throw new Error('对话不存在');
+        const explicitCurrent = id === context.threadId && /(?:当前|这条|这个|本次).{0,6}(对话|聊天)|(?:this|current) (chat|thread|conversation)/i.test(prompt);
+        const authorized = explicitCurrent || matchNamedTarget(prompt, thread.title, id, /这些|全部|所有|these|\ball\b/i);
+        const onDate = targetDate && format.format(new Date(thread.createdAt)) === targetDate;
+        if (targetDate ? !onDate : !authorized) throw new Error('对话与用户指定的删除范围不匹配');
       }
       threadIds.forEach((id) => store.deleteThread(id));
       return success('已删除 ' + threadIds.length + ' 条对话', { thread_ids: threadIds });

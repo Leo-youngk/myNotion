@@ -16,8 +16,7 @@
   :root {
     color-scheme: light;
     --surface-canvas: #FFFFFF;
-    /* Home / Chats root screens sit on Notion's warm sidebar gray (Video 00:00 vs 01:04) */
-    --surface-home: #F7F6F5;
+    --surface-home: #FFFFFF;
     --surface-ai: #FFFFFF;
     --surface-capsule-active: rgba(55, 53, 47, 0.085);
     --surface-capsule-idle: rgba(55, 53, 47, 0.052);

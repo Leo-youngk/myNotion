@@ -243,6 +243,7 @@ export const api = {
   startAiRun: (payload: {
     requestId: string;
     continuationOf?: string;
+    timeZone?: string;
     threadId?: string | null;
     prompt: string;
     modelRef: string;

@@ -360,6 +360,7 @@ export interface RunAgentTurnParams {
   toolRoundBudget?: number;
   resumeFrom?: string;
   attachments?: AttachmentService;
+  timeZone?: string;
 }
 
 type Json = Record<string, unknown>;
@@ -437,10 +438,12 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       params.callbacks.onToolStart(call.name);
       const output = await executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
-        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal,
+        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal, timeZone: params.timeZone,
       });
       receipts.push(output.receipt);
       params.callbacks.onToolResult(output.receipt);
+      if (output.receipt.status === 'success' && call.name === 'delete_threads' && Array.isArray(output.modelOutput.thread_ids)
+        && output.modelOutput.thread_ids.includes(params.threadId)) return { fullText, receipts, usage };
       results.push(output.modelOutput);
     }
     result.appendResults(results);

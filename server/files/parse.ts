@@ -131,9 +131,8 @@ export async function parseAttachment(data: Uint8Array, mimeType: string): Promi
     const doc = await getDocumentProxy(new Uint8Array(data), { useSystemFonts: false });
     try {
       const { text } = await extractText(doc, { mergePages: false });
-      const pages = text.map((page, index) => page.trim() ? '## 第 ' + (index + 1) + ' 页\n\n' + page.trim() : '');
-      if (!pages.some(Boolean)) throw new Error('PDF 没有文本层，扫描页需要 OCR');
-      return pages.filter(Boolean).join('\n\n');
+      if (!text.some((entry) => entry.trim())) throw new Error('PDF 没有文本层，扫描页需要 OCR');
+      return text.map((page, index) => '## 第 ' + (index + 1) + ' 页\n\n' + (page.trim() || '（本页无可提取文本）')).join('\n\n');
     } finally { await doc.cleanup(); }
   }
   if (mimeType === typeByExtension.epub) return epub(data);
