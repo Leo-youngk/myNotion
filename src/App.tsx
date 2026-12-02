@@ -1,0 +1,711 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion, MotionConfig } from 'motion/react';
+import type {
+  BootstrapPayload,
+  ChatThread,
+  ContextScope,
+  Page,
+  PageWithBlocks,
+  ThemePreference,
+} from './types/workspace';
+import { api } from './lib/api';
+import { offlineStore } from './lib/offlineStore';
+import { useVisualViewport } from './lib/viewport';
+import { NOTION_SPRINGS } from './lib/motion';
+import { useOnlineStatus } from './hooks/usePWAInstall';
+import { TopCapsuleNav, type MainTab } from './components/TopCapsuleNav';
+import { HomeView } from './components/HomeView';
+import { ChatsView } from './components/ChatsView';
+import { FloatingDock } from './components/FloatingDock';
+import { PageEditorView } from './components/PageEditorView';
+import { AiChatPanel } from './components/AiChatPanel';
+import { SearchView } from './components/SearchView';
+import { SettingsView } from './components/SettingsView';
+import { NotionAiAvatar } from './components/NotionIcons';
+import { ErrorBoundary } from './components/ErrorBoundary';
+
+type OverlayRoute =
+  | { kind: 'none' }
+  | { kind: 'page'; pageId: string }
+  | { kind: 'chat'; threadId: string | null; scope: ContextScope; agentId: string }
+  | { kind: 'search' }
+  | { kind: 'settings' };
+
+function parseLocationToRoute(pathname: string): { tab?: MainTab; overlay: OverlayRoute } {
+  if (pathname === '/chats') return { tab: 'chats', overlay: { kind: 'none' } };
+  if (pathname === '/search') return { overlay: { kind: 'search' } };
+  if (pathname === '/settings') return { overlay: { kind: 'settings' } };
+  if (pathname.startsWith('/page/')) {
+    const pageId = decodeURIComponent(pathname.slice(6));
+    if (pageId) return { overlay: { kind: 'page', pageId } };
+  }
+  if (pathname.startsWith('/chat/')) {
+    const rawId = decodeURIComponent(pathname.slice(6));
+    return {
+      overlay: {
+        kind: 'chat',
+        threadId: rawId === 'new' ? null : rawId,
+        scope: { mode: 'workspace', pageIds: [] },
+        agentId: 'agent-personal',
+      },
+    };
+  }
+  return { tab: 'home', overlay: { kind: 'none' } };
+}
+
+function applyThemeToDocument(theme: ThemePreference) {
+  const isDark =
+    theme === 'dark' ||
+    (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.classList.toggle('dark', isDark);
+  try {
+    localStorage.setItem('notion_pwa_theme', theme);
+  } catch {
+    // ignore
+  }
+}
+
+export default function App() {
+  const viewport = useVisualViewport();
+  const isOnline = useOnlineStatus();
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : false
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const [data, setData] = useState<BootstrapPayload | null>(null);
+  const [activeTab, setActiveTab] = useState<MainTab>(() => {
+    const parsed = parseLocationToRoute(window.location.pathname);
+    if (parsed.tab) return parsed.tab;
+    try {
+      const saved = localStorage.getItem('notion_last_tab');
+      if (saved === 'chats') return 'chats';
+    } catch {
+      // ignore
+    }
+    return 'home';
+  });
+  const [overlay, setOverlay] = useState<OverlayRoute>(() => parseLocationToRoute(window.location.pathname).overlay);
+  const [previousOverlay, setPreviousOverlay] = useState<OverlayRoute>({ kind: 'none' });
+  const [searchQuery, setSearchQuery] = useState('');
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2400);
+  }, []);
+
+  const refreshBootstrap = useCallback(async () => {
+    try {
+      const fresh = await api.getBootstrap();
+      setData(fresh);
+      applyThemeToDocument(fresh.theme);
+      await offlineStore.setBootstrap(fresh);
+    } catch {
+      // keep cached bootstrap when offline
+    }
+  }, []);
+
+  // Load cached bootstrap immediately (≤200ms target), then sync fresh server state
+  useEffect(() => {
+    let cancelled = false;
+    const init = async () => {
+      const cached = await offlineStore.getBootstrap();
+      if (!cancelled && cached) {
+        setData(cached);
+        applyThemeToDocument(cached.theme);
+      }
+      await refreshBootstrap();
+    };
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshBootstrap]);
+
+  // Replay queued offline page operations when connectivity returns
+  useEffect(() => {
+    if (!isOnline) return;
+    const replayQueue = async () => {
+      const queued = await offlineStore.listQueuedOps();
+      if (queued.length === 0) return;
+      let synced = 0;
+      for (const item of queued) {
+        try {
+          await api.applyPageOps(item.pageId, {
+            baseRevision: item.baseRevision,
+            title: item.title,
+            operations: item.operations,
+            opId: item.opId,
+            summary: '离线草稿自动同步',
+          });
+          await offlineStore.removeQueuedOp(item.id);
+          synced += 1;
+        } catch {
+          // Stop on conflict/error so user can inspect cleanly
+          break;
+        }
+      }
+      if (synced > 0) {
+        notify(`已同步 ${synced} 条离线草稿`);
+        await refreshBootstrap();
+      }
+    };
+    void replayQueue();
+  }, [isOnline, notify, refreshBootstrap]);
+
+  // Listen to browser back / forward
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseLocationToRoute(window.location.pathname);
+      if (parsed.tab) setActiveTab(parsed.tab);
+      setOverlay(parsed.overlay);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Listen to OS color scheme changes when theme === 'system'
+  useEffect(() => {
+    if (data?.theme !== 'system') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handler = () => applyThemeToDocument('system');
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, [data?.theme]);
+
+  const pushPath = (path: string) => {
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+  };
+
+  const handleSelectTab = (tab: MainTab) => {
+    setActiveTab(tab);
+    try {
+      localStorage.setItem('notion_last_tab', tab);
+    } catch {
+      // ignore
+    }
+    if (window.innerWidth < 768) {
+      setOverlay({ kind: 'none' });
+    }
+    pushPath(tab === 'home' ? '/' : '/chats');
+  };
+
+  const handleOpenPage = (pageId: string) => {
+    setPreviousOverlay(overlay);
+    setOverlay({ kind: 'page', pageId });
+    pushPath(`/page/${encodeURIComponent(pageId)}`);
+  };
+
+  const handleOpenThread = (threadId: string) => {
+    setPreviousOverlay(overlay);
+    const defaultAgentId = data?.agents[0]?.id || 'agent-personal';
+    setOverlay({
+      kind: 'chat',
+      threadId,
+      scope: { mode: 'workspace', pageIds: [] },
+      agentId: defaultAgentId,
+    });
+    pushPath(`/chat/${encodeURIComponent(threadId)}`);
+  };
+
+  const handleOpenBlankAi = (options?: {
+    scope?: ContextScope;
+    agentId?: string;
+  }) => {
+    setPreviousOverlay(overlay);
+    const defaultAgentId = options?.agentId || data?.agents[0]?.id || 'agent-personal';
+    setOverlay({
+      kind: 'chat',
+      threadId: null,
+      scope: options?.scope || { mode: 'workspace', pageIds: [] },
+      agentId: defaultAgentId,
+    });
+    pushPath('/chat/new');
+  };
+
+  const handleOpenSearch = () => {
+    setPreviousOverlay(overlay);
+    setOverlay({ kind: 'search' });
+    pushPath('/search');
+  };
+
+  const handleOpenSettings = () => {
+    setPreviousOverlay(overlay);
+    setOverlay({ kind: 'settings' });
+    pushPath('/settings');
+  };
+
+  const handleCloseOverlay = () => {
+    if (overlay.kind === 'chat' && previousOverlay.kind === 'page') {
+      setOverlay(previousOverlay);
+      pushPath(`/page/${encodeURIComponent(previousOverlay.pageId)}`);
+      return;
+    }
+    setOverlay({ kind: 'none' });
+    pushPath(activeTab === 'home' ? '/' : '/chats');
+  };
+
+  const handleCreatePage = async (parentId: string | null) => {
+    try {
+      const created = await api.createPage({ parentId, title: '' });
+      await refreshBootstrap();
+      handleOpenPage(created.id);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '新建页面失败');
+    }
+  };
+
+  const handleToggleFavorite = async (page: Page) => {
+    try {
+      await api.updatePageMeta(page.id, { favorite: !page.favorite });
+      await refreshBootstrap();
+      notify(page.favorite ? '已取消收藏' : '已加入收藏');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '操作失败');
+    }
+  };
+
+  const handleMovePage = async (pageId: string, newParentId: string | null) => {
+    try {
+      await api.updatePageMeta(pageId, { parentId: newParentId });
+      await refreshBootstrap();
+      notify('已移动页面');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '移动失败');
+    }
+  };
+
+  const handleTrashPage = async (pageId: string) => {
+    try {
+      await api.trashPage(pageId);
+      if (overlay.kind === 'page' && overlay.pageId === pageId) {
+        setOverlay({ kind: 'none' });
+        pushPath('/');
+      }
+      await refreshBootstrap();
+      notify('已移入回收站，可在设置中恢复');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const handleRestorePage = async (pageId: string) => {
+    try {
+      await api.restorePage(pageId);
+      await refreshBootstrap();
+      notify('已恢复页面');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '恢复失败');
+    }
+  };
+
+  const handlePermanentDeletePage = async (pageId: string) => {
+    try {
+      await api.permanentlyDeletePage(pageId);
+      await refreshBootstrap();
+      notify('已彻底删除页面');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const handlePageMutated = (updated: PageWithBlocks) => {
+    setData((prev) => {
+      if (!prev) return prev;
+      const pages = prev.pages.map((p) =>
+        p.id === updated.id
+          ? {
+              ...p,
+              title: updated.title,
+              icon: updated.icon,
+              coverKey: updated.coverKey,
+              favorite: updated.favorite,
+              parentId: updated.parentId,
+              revision: updated.revision,
+              updatedAt: updated.updatedAt,
+            }
+          : p
+      );
+      const recent = prev.recent.map((r) =>
+        r.kind === 'page' && r.targetId === updated.id
+          ? { ...r, title: updated.title || '无标题', icon: updated.icon }
+          : r
+      );
+      return { ...prev, pages, recent };
+    });
+  };
+
+  const handleRenameThread = async (threadId: string, title: string) => {
+    try {
+      await api.updateThread(threadId, { title });
+      await refreshBootstrap();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重命名失败');
+    }
+  };
+
+  const handleTogglePinThread = async (thread: ChatThread) => {
+    try {
+      await api.updateThread(thread.id, { pinned: !thread.pinned });
+      await refreshBootstrap();
+      notify(thread.pinned ? '已取消置顶' : '已置顶对话');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '操作失败');
+    }
+  };
+
+  const handleDeleteThread = async (threadId: string) => {
+    try {
+      await api.deleteThread(threadId);
+      if (overlay.kind === 'chat' && overlay.threadId === threadId) {
+        setOverlay({ kind: 'none' });
+        pushPath('/chats');
+      }
+      await refreshBootstrap();
+      notify('已删除对话');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const handleChangeTheme = async (theme: ThemePreference) => {
+    applyThemeToDocument(theme);
+    setData((prev) => (prev ? { ...prev, theme } : prev));
+    try {
+      await api.updateSettings({ theme });
+    } catch {
+      // local preference already applied
+    }
+  };
+
+  const handleChangeDefaultModel = async (defaultModelRef: string) => {
+    setData((prev) => (prev ? { ...prev, defaultModelRef } : prev));
+    try {
+      await api.updateSettings({ defaultModelRef });
+      notify('已更新默认模型');
+    } catch {
+      notify('更新默认模型失败');
+    }
+  };
+
+  const pages = data?.pages || [];
+  const trashedPages = data?.trashedPages || [];
+  const threads = data?.threads || [];
+  const recent = data?.recent || [];
+  const agents = data?.agents || [];
+  const providers = data?.providers || [];
+  const defaultModelRef = data?.defaultModelRef || 'gemini:gemini-4-hydrogen';
+
+  const activePageId = overlay.kind === 'page' ? overlay.pageId : null;
+  const activeThreadId = overlay.kind === 'chat' ? overlay.threadId : null;
+
+  const renderDetailPane = () => {
+    if (overlay.kind === 'page') {
+      return (
+        <PageEditorView
+          key={overlay.pageId}
+          pageId={overlay.pageId}
+          allPages={pages}
+          defaultModelRef={defaultModelRef}
+          isOnline={isOnline}
+          onBack={handleCloseOverlay}
+          onOpenPage={handleOpenPage}
+          onOpenPageAi={(pageObj, selection) =>
+            handleOpenBlankAi({
+              scope: {
+                mode: 'page',
+                pageIds: [pageObj.id],
+                selection: selection
+                  ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text }
+                  : undefined,
+              },
+            })
+          }
+          onCreateSubpage={(pid) => void handleCreatePage(pid)}
+          onPageMutated={handlePageMutated}
+          onTrashPage={(pid) => void handleTrashPage(pid)}
+          onNotify={notify}
+        />
+      );
+    }
+
+    if (overlay.kind === 'chat') {
+      return (
+        <AiChatPanel
+          key="ai-chat-panel"
+          threadId={overlay.threadId}
+          initialScope={overlay.scope}
+          initialAgentId={overlay.agentId}
+          defaultModelRef={defaultModelRef}
+          pages={pages}
+          agents={agents}
+          providers={providers}
+          onClose={handleCloseOverlay}
+          onOpenHistory={() => {
+            setActiveTab('chats');
+            setOverlay({ kind: 'none' });
+            pushPath('/chats');
+          }}
+          onOpenPage={handleOpenPage}
+          onNewChat={() => handleOpenBlankAi({ agentId: overlay.agentId })}
+          onThreadChanged={(newTid) => {
+            setOverlay((prev) =>
+              prev.kind === 'chat' ? { ...prev, threadId: newTid } : prev
+            );
+            pushPath(`/chat/${encodeURIComponent(newTid)}`);
+          }}
+          onWorkspaceMutated={() => void refreshBootstrap()}
+          onNotify={notify}
+        />
+      );
+    }
+
+    if (overlay.kind === 'search') {
+      return (
+        <SearchView
+          initialQuery={searchQuery}
+          recent={recent}
+          onQueryChange={setSearchQuery}
+          onClose={handleCloseOverlay}
+          onOpenPage={handleOpenPage}
+          onOpenThread={handleOpenThread}
+        />
+      );
+    }
+
+    if (overlay.kind === 'settings') {
+      return (
+        <SettingsView
+          theme={data?.theme || 'dark'}
+          defaultModelRef={defaultModelRef}
+          providers={providers}
+          trashedPages={trashedPages}
+          onClose={handleCloseOverlay}
+          onChangeTheme={(t) => void handleChangeTheme(t)}
+          onChangeDefaultModel={(m) => void handleChangeDefaultModel(m)}
+          onRestorePage={(pid) => void handleRestorePage(pid)}
+          onPermanentDeletePage={(pid) => void handlePermanentDeletePage(pid)}
+          onImportCommitted={() => void refreshBootstrap()}
+          onNotify={notify}
+        />
+      );
+    }
+
+    // Desktop default right workspace pane when no page/chat is selected:
+    // Directly show the most recently opened page so desktop 1440px is immediately productive!
+    const fallbackPage =
+      pages.find((p) => p.id === 'page-4000-weeks') || pages[0] || null;
+    if (fallbackPage) {
+      return (
+        <PageEditorView
+          key={`desktop-${fallbackPage.id}`}
+          pageId={fallbackPage.id}
+          allPages={pages}
+          defaultModelRef={defaultModelRef}
+          isOnline={isOnline}
+          onBack={() => {}}
+          onOpenPage={handleOpenPage}
+          onOpenPageAi={(pageObj, selection) =>
+            handleOpenBlankAi({
+              scope: {
+                mode: 'page',
+                pageIds: [pageObj.id],
+                selection: selection
+                  ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text }
+                  : undefined,
+              },
+            })
+          }
+          onCreateSubpage={(pid) => void handleCreatePage(pid)}
+          onPageMutated={handlePageMutated}
+          onTrashPage={(pid) => void handleTrashPage(pid)}
+          onNotify={notify}
+          trackRecent={false}
+        />
+      );
+    }
+
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-[#777773] dark:text-[#8E8C87]">
+        <NotionAiAvatar size={44} className="mb-3 opacity-85" />
+        <p className="text-[15px]">从左侧选择一篇文档或对话，或点击“万事问 AI”开始创作。</p>
+      </div>
+    );
+  };
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
+        <div
+          className="relative w-full flex overflow-hidden bg-[#FFFFFF] dark:bg-[#202020] text-[#272725] dark:text-[#EBEBEB]"
+          style={{ height: 'var(--app-height, 100dvh)' }}
+        >
+          {/* Left Column (Full-screen primary shell on iPhone/mobile; 390px Notion iOS rail on desktop >= md) */}
+          <div className="relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col bg-[#FFFFFF] dark:bg-[#202020] md:border-r md:border-black/[0.07] dark:md:border-white/[0.07]">
+            <TopCapsuleNav
+              activeTab={activeTab}
+              userInitial={data?.user.initial || 'L'}
+              onSelectTab={handleSelectTab}
+              onOpenSettings={handleOpenSettings}
+            />
+
+            {/* Keep Home & Chats warmly mounted to eliminate unmount flash, preserve scroll & tree expand state */}
+            <div className="relative flex-1 min-h-0 overflow-hidden">
+              <motion.div
+                initial={false}
+                animate={{
+                  opacity: activeTab === 'home' ? 1 : 0,
+                  x: activeTab === 'home' ? 0 : -12,
+                }}
+                transition={NOTION_SPRINGS.tabSwitch}
+                aria-hidden={activeTab !== 'home'}
+                className={`absolute inset-0 flex flex-col will-change-transform ${
+                  activeTab === 'home' ? 'pointer-events-auto z-10' : 'pointer-events-none z-0'
+                }`}
+              >
+                <HomeView
+                  pages={pages}
+                  recent={recent}
+                  activePageId={activePageId}
+                  isBootstrapping={!data}
+                  onOpenPage={handleOpenPage}
+                  onOpenThread={handleOpenThread}
+                  onCreatePage={(pid) => void handleCreatePage(pid)}
+                  onToggleFavorite={(p) => void handleToggleFavorite(p)}
+                  onMovePage={(pid, newParent) => void handleMovePage(pid, newParent)}
+                  onTrashPage={(pid) => void handleTrashPage(pid)}
+                  onNotify={notify}
+                />
+              </motion.div>
+
+              <motion.div
+                initial={false}
+                animate={{
+                  opacity: activeTab === 'chats' ? 1 : 0,
+                  x: activeTab === 'chats' ? 0 : 12,
+                }}
+                transition={NOTION_SPRINGS.tabSwitch}
+                aria-hidden={activeTab !== 'chats'}
+                className={`absolute inset-0 flex flex-col will-change-transform ${
+                  activeTab === 'chats' ? 'pointer-events-auto z-10' : 'pointer-events-none z-0'
+                }`}
+              >
+                <ChatsView
+                  threads={threads}
+                  agents={agents}
+                  activeThreadId={activeThreadId}
+                  onOpenThread={handleOpenThread}
+                  onStartNewChat={(agentId) => handleOpenBlankAi({ agentId })}
+                  onOpenLinkedPage={handleOpenPage}
+                  onRenameThread={(tid, title) => void handleRenameThread(tid, title)}
+                  onTogglePinThread={(t) => void handleTogglePinThread(t)}
+                  onDeleteThread={(tid) => void handleDeleteThread(tid)}
+                  onSaveAgent={async (agent) => {
+                    await api.saveAgent(agent);
+                    await refreshBootstrap();
+                    notify('已保存个人代理');
+                  }}
+                  onDeleteAgent={async (agentId) => {
+                    await api.deleteAgent(agentId);
+                    await refreshBootstrap();
+                    notify('已删除代理');
+                  }}
+                />
+              </motion.div>
+            </div>
+
+            {/* Floating 3-piece Liquid Glass Dock (smooth spring hide/show when keyboard toggles) */}
+            <FloatingDock
+              visible={!viewport.isKeyboardOpen}
+              composeLabel={activeTab === 'home' ? '新建页面' : '新建对话'}
+              onSearch={handleOpenSearch}
+              onAskAi={() => handleOpenBlankAi()}
+              onCompose={() => {
+                if (activeTab === 'home') {
+                  void handleCreatePage(null);
+                } else {
+                  handleOpenBlankAi();
+                }
+              }}
+            />
+          </div>
+
+          {/* Desktop Right Workspace Pane (>= md) */}
+          {isDesktop && (
+            <div className="flex flex-1 min-w-0 h-full flex-col bg-[#FFFFFF] dark:bg-[#202020]">
+              <ErrorBoundary fallbackTitle="详情视图出现异常" onReset={handleCloseOverlay}>
+                {renderDetailPane()}
+              </ErrorBoundary>
+            </div>
+          )}
+
+          {/* Mobile Full-Screen Overlays (< md): True iOS Sheet for AI Chat, iOS Navigation Push for Page/Search/Settings */}
+          <AnimatePresence>
+            {!isDesktop && overlay.kind !== 'none' && (
+              <motion.div
+                key={`mobile-overlay-${overlay.kind}-${overlay.kind === 'page' ? overlay.pageId : 'view'}`}
+                initial={overlay.kind === 'chat' ? { y: '100%' } : { x: '100%' }}
+                animate={{ x: 0, y: 0 }}
+                exit={overlay.kind === 'chat' ? { y: '100%' } : { x: '100%' }}
+                transition={
+                  overlay.kind === 'chat' ? NOTION_SPRINGS.iosSheet : NOTION_SPRINGS.iosPush
+                }
+                className="fixed inset-0 z-40 flex flex-col bg-[#FFFFFF] dark:bg-[#202020] shadow-[-12px_0_32px_rgba(0,0,0,0.28)] will-change-transform"
+                style={{ height: 'var(--app-height, 100dvh)' }}
+              >
+                <ErrorBoundary fallbackTitle="页面视图出现异常" onReset={handleCloseOverlay}>
+                  {renderDetailPane()}
+                </ErrorBoundary>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Subtle Offline Banner (Only when actually offline) */}
+          <AnimatePresence>
+            {!isOnline && (
+              <motion.div
+                initial={{ opacity: 0, y: -12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -12 }}
+                transition={NOTION_SPRINGS.dock}
+                role="status"
+                className="fixed top-3 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full bg-amber-600 text-white text-[12.5px] font-medium shadow-lg"
+              >
+                离线模式 · 已启用本地缓存，联网后自动同步
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Subtle Toast Feedback */}
+          <AnimatePresence>
+            {toast && (
+              <motion.div
+                initial={{ opacity: 0, y: 14, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 10, scale: 0.97 }}
+                transition={NOTION_SPRINGS.dock}
+                role="status"
+                aria-live="polite"
+                className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
+              >
+                {toast}
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      </ErrorBoundary>
+    </MotionConfig>
+  );
+}

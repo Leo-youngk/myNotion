@@ -1,0 +1,612 @@
+import type {
+  Block,
+  BlockOperation,
+  BlockType,
+  ChatThread,
+  ImportPreviewItem,
+  Page,
+} from '../types/workspace';
+
+// Simplified <-> Traditional common mapping for Chinese search normalization
+const TRAD_TO_SIMP: Record<string, string> = {
+  書: '书', 讀: '读', 記: '记', 筆: '笔', 學: '学', 習: '习', 計: '计', 劃: '划',
+  實: '实', 驗: '验', 財: '财', 運: '运', 營: '营', 觀: '观', 點: '点', 講: '讲',
+  解: '解', 總: '总', 結: '结', 創: '创', 時: '时', 間: '间', 問: '问', 題: '题',
+  頁: '页', 面: '面', 話: '话', 歷: '历', 語: '语', 設: '设', 置: '置', 刪: '删',
+  還: '还', 復: '复', 傳: '传', 導: '导', 搜: '搜', 檢: '检', 聯: '联', 網: '网',
+  訪: '访', 談: '谈', 播: '播', 誌: '志', 專: '专', 業: '业', 構: '构', 體: '体',
+  係: '系', 統: '统', 資: '资', 訊: '讯', 檔: '档', 案: '案', 夾: '夹', 編: '编',
+  輯: '辑', 排: '排', 版: '版', 選: '选', 區: '区', 塊: '块', 表: '表', 格: '格',
+  圖: '图', 標: '标', 鏈: '链', 接: '接', 節: '节', 進: '进', 數: '数', 據: '据',
+  庫: '库', 模: '模', 型: '型', 協: '协', 議: '议', 萬: '万', 週: '周', 歲: '岁',
+  與: '与', 為: '为', 關: '关', 於: '于', 這: '这', 個: '个', 們: '们', 麼: '么',
+  對: '对', 應: '应', 無: '无', 產: '产', 經: '经', 濟: '济', 場: '场', 週期: '周期',
+  思: '思', 維: '维', 術: '术', 義: '义', 寫: '写', 閱: '阅', 藏: '藏', 隱: '隐',
+  折: '折', 疊: '叠', 提: '提', 示: '示', 碼: '码', 附: '附', 件: '件', 轉: '转',
+};
+
+export function normalizeSearchText(input: string): string {
+  let out = '';
+  for (const ch of input) {
+    // Only normalize full-width ASCII letters/digits (1-to-1), never expand single chars like '…' into '...'
+    const code = ch.charCodeAt(0);
+    let mapped = ch;
+    if (code >= 0xff01 && code <= 0xff5e) {
+      mapped = String.fromCharCode(code - 0xfee0);
+    }
+    mapped = mapped.toLowerCase();
+    out += TRAD_TO_SIMP[mapped] ?? mapped;
+  }
+  return out;
+}
+
+export function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/\[\[[a-zA-Z0-9_-]+\|([^\]]+)\]\]/g, '$1')
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/~~(.*?)~~/g, '$1')
+    .replace(/`([^`]+)`/g, '$1');
+}
+
+export function extractSnippet(text: string, query: string, radius = 26): string {
+  const clean = stripInlineMarkdown(text);
+  const normText = normalizeSearchText(clean);
+  const normQuery = normalizeSearchText(query).trim();
+  if (!normQuery) return clean.slice(0, radius * 2);
+  const idx = normText.indexOf(normQuery);
+  if (idx === -1) return clean.slice(0, radius * 2);
+  const start = Math.max(0, idx - radius);
+  const end = Math.min(clean.length, idx + normQuery.length + radius);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < clean.length ? '…' : '';
+  return `${prefix}${clean.slice(start, end)}${suffix}`;
+}
+
+export function splitHighlightSegments(text: string, query: string): { text: string; match: boolean }[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [{ text, match: false }];
+  const normText = normalizeSearchText(text);
+  const normQuery = normalizeSearchText(trimmed);
+  if (!normQuery) return [{ text, match: false }];
+
+  const segments: { text: string; match: boolean }[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const idx = normText.indexOf(normQuery, cursor);
+    if (idx === -1) {
+      segments.push({ text: text.slice(cursor), match: false });
+      break;
+    }
+    if (idx > cursor) {
+      segments.push({ text: text.slice(cursor, idx), match: false });
+    }
+    segments.push({ text: text.slice(idx, idx + normQuery.length), match: true });
+    cursor = idx + normQuery.length;
+  }
+  return segments;
+}
+
+/**
+ * Checks whether setting `newParentId` on `pageId` would introduce a parent-child cycle.
+ */
+export function wouldCreateCycle(
+  pages: Pick<Page, 'id' | 'parentId'>[],
+  pageId: string,
+  newParentId: string | null
+): boolean {
+  if (!newParentId) return false;
+  if (newParentId === pageId) return true;
+  const byId = new Map(pages.map((p) => [p.id, p]));
+  const visited = new Set<string>([pageId]);
+  let curr: string | null = newParentId;
+  while (curr) {
+    if (visited.has(curr)) return true;
+    visited.add(curr);
+    const parent = byId.get(curr);
+    curr = parent ? parent.parentId : null;
+  }
+  return false;
+}
+
+export function getPageAncestors(
+  pages: Page[],
+  pageId: string
+): Page[] {
+  const byId = new Map(pages.map((p) => [p.id, p]));
+  const ancestors: Page[] = [];
+  const visited = new Set<string>([pageId]);
+  let curr = byId.get(pageId)?.parentId ?? null;
+  while (curr && !visited.has(curr)) {
+    visited.add(curr);
+    const page = byId.get(curr);
+    if (!page) break;
+    ancestors.unshift(page);
+    curr = page.parentId;
+  }
+  return ancestors;
+}
+
+export function applyBlockOperations(
+  existingBlocks: Block[],
+  pageId: string,
+  operations: BlockOperation[],
+  nowIso: string,
+  generateId: () => string
+): Block[] {
+  let list = existingBlocks
+    .slice()
+    .sort((a, b) => a.orderKey - b.orderKey)
+    .map((b) => ({ ...b, props: { ...b.props } }));
+
+  for (const op of operations) {
+    if (op.type === 'replace_all') {
+      list = op.blocks.map((b, idx) => ({
+        id: b.id || generateId(),
+        pageId,
+        parentBlockId: b.parentBlockId ?? null,
+        orderKey: (idx + 1) * 1000,
+        type: b.type,
+        content: b.content ?? '',
+        props: b.props ? { ...b.props } : {},
+        updatedAt: nowIso,
+      }));
+    } else if (op.type === 'insert') {
+      const newBlock: Block = {
+        id: op.block.id || generateId(),
+        pageId,
+        parentBlockId: op.block.parentBlockId ?? null,
+        orderKey: 0,
+        type: op.block.type,
+        content: op.block.content ?? '',
+        props: op.block.props ? { ...op.block.props } : {},
+        updatedAt: nowIso,
+      };
+      if (op.afterBlockId === null) {
+        list.unshift(newBlock);
+      } else if (op.afterBlockId) {
+        const idx = list.findIndex((b) => b.id === op.afterBlockId);
+        if (idx >= 0) {
+          list.splice(idx + 1, 0, newBlock);
+        } else {
+          list.push(newBlock);
+        }
+      } else {
+        list.push(newBlock);
+      }
+    } else if (op.type === 'update') {
+      const target = list.find((b) => b.id === op.blockId);
+      if (target) {
+        if (op.content !== undefined) target.content = op.content;
+        if (op.blockType !== undefined) target.type = op.blockType;
+        if (op.props !== undefined) target.props = { ...target.props, ...op.props };
+        target.updatedAt = nowIso;
+      }
+    } else if (op.type === 'delete') {
+      list = list.filter((b) => b.id !== op.blockId);
+    } else if (op.type === 'reorder') {
+      const map = new Map(list.map((b) => [b.id, b]));
+      const reordered: Block[] = [];
+      for (const id of op.blockIds) {
+        const item = map.get(id);
+        if (item) {
+          reordered.push(item);
+          map.delete(id);
+        }
+      }
+      for (const remaining of map.values()) {
+        reordered.push(remaining);
+      }
+      list = reordered;
+    }
+  }
+
+  return list.map((b, idx) => ({
+    ...b,
+    orderKey: (idx + 1) * 1000,
+  }));
+}
+
+export interface ThreadDateGroup {
+  key: string;
+  label: string;
+  threads: ChatThread[];
+}
+
+const CN_MONTHS = [
+  '一月', '二月', '三月', '四月', '五月', '六月',
+  '七月', '八月', '九月', '十月', '十一月', '十二月',
+];
+
+export function groupThreadsByDate(
+  threads: ChatThread[],
+  now: Date = new Date()
+): ThreadDateGroup[] {
+  const pinned = threads.filter((t) => t.pinned).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const unpinned = threads.filter((t) => !t.pinned).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const startOfYesterday = startOfToday - dayMs;
+  const startOfThisWeek = startOfToday - ((now.getDay() + 6) % 7) * dayMs;
+  const startOfLastWeek = startOfThisWeek - 7 * dayMs;
+
+  const groups: ThreadDateGroup[] = [];
+  if (pinned.length > 0) {
+    groups.push({ key: 'pinned', label: '置顶', threads: pinned });
+  }
+
+  const bucketMap = new Map<string, ThreadDateGroup>();
+  const ensureBucket = (key: string, label: string): ThreadDateGroup => {
+    let bucket = bucketMap.get(key);
+    if (!bucket) {
+      bucket = { key, label, threads: [] };
+      bucketMap.set(key, bucket);
+      groups.push(bucket);
+    }
+    return bucket;
+  };
+
+  for (const thread of unpinned) {
+    const dt = new Date(thread.updatedAt);
+    const ts = dt.getTime();
+    if (ts >= startOfToday) {
+      ensureBucket('today', '今天').threads.push(thread);
+    } else if (ts >= startOfYesterday) {
+      ensureBucket('yesterday', '昨天').threads.push(thread);
+    } else if (ts >= startOfThisWeek) {
+      ensureBucket('this_week', '本周').threads.push(thread);
+    } else if (ts >= startOfLastWeek) {
+      ensureBucket('last_week', '上周').threads.push(thread);
+    } else {
+      const year = dt.getFullYear();
+      const month = dt.getMonth();
+      const key = `${year}-${String(month + 1).padStart(2, '0')}`;
+      const label = `${CN_MONTHS[month]} ${year}`;
+      ensureBucket(key, label).threads.push(thread);
+    }
+  }
+
+  return groups;
+}
+
+export function extractBlockPlainText(block: Block): string {
+  const parts: string[] = [];
+  if (block.content) parts.push(block.content);
+  if (block.props.details) parts.push(block.props.details);
+  if (block.props.caption) parts.push(block.props.caption);
+  if (block.props.fileName) parts.push(block.props.fileName);
+  if (block.props.rows) {
+    for (const row of block.props.rows) {
+      parts.push(row.join(' '));
+    }
+  }
+  return parts.join(' ').trim();
+}
+
+export function extractBacklinkIds(blocks: Block[]): string[] {
+  const ids = new Set<string>();
+  const linkRegex = /\[\[([a-zA-Z0-9_-]+)(?:\|[^\]]+)?\]\]/g;
+  for (const b of blocks) {
+    if (b.type === 'subpage' && b.props.targetPageId) {
+      ids.add(b.props.targetPageId);
+    }
+    let m: RegExpExecArray | null;
+    while ((m = linkRegex.exec(b.content)) !== null) {
+      ids.add(m[1]);
+    }
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Parses Markdown into structured Notion blocks cleanly, stripping unsafe raw HTML/scripts.
+ */
+export function parseMarkdownToBlocks(
+  markdown: string,
+  generateId: () => string
+): { title: string; blocks: Omit<Block, 'pageId' | 'orderKey' | 'updatedAt'>[]; warnings: string[] } {
+  const warnings: string[] = [];
+  const sanitized = markdown
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
+    .replace(/javascript:/gi, '')
+    .replace(/\r\n/g, '\n');
+
+  const lines = sanitized.split('\n');
+  let title = '';
+  const blocks: Omit<Block, 'pageId' | 'orderKey' | 'updatedAt'>[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith('```')) {
+      const lang = trimmed.slice(3).trim() || 'text';
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      i++; // skip closing fence
+      blocks.push({
+        id: generateId(),
+        parentBlockId: null,
+        type: 'code',
+        content: codeLines.join('\n'),
+        props: { language: lang },
+      });
+      continue;
+    }
+
+    // Markdown table
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && i + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())) {
+      const rows: string[][] = [];
+      const parseRow = (rowLine: string) =>
+        rowLine
+          .trim()
+          .slice(1, -1)
+          .split('|')
+          .map((c) => c.trim());
+      rows.push(parseRow(lines[i]));
+      i += 2; // skip separator row
+      while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+        rows.push(parseRow(lines[i]));
+        i++;
+      }
+      blocks.push({
+        id: generateId(),
+        parentBlockId: null,
+        type: 'table',
+        content: '',
+        props: { rows },
+      });
+      continue;
+    }
+
+    // Headings
+    if (trimmed.startsWith('# ')) {
+      const headingText = trimmed.slice(2).trim();
+      if (!title && blocks.length === 0) {
+        title = headingText;
+      } else {
+        blocks.push({ id: generateId(), parentBlockId: null, type: 'heading_1', content: headingText, props: {} });
+      }
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('## ')) {
+      blocks.push({ id: generateId(), parentBlockId: null, type: 'heading_2', content: trimmed.slice(3).trim(), props: {} });
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('### ')) {
+      blocks.push({ id: generateId(), parentBlockId: null, type: 'heading_3', content: trimmed.slice(4).trim(), props: {} });
+      i++;
+      continue;
+    }
+
+    // Divider
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ id: generateId(), parentBlockId: null, type: 'divider', content: '', props: {} });
+      i++;
+      continue;
+    }
+
+    // Todo
+    const todoMatch = /^[-*]\s+\[([ xX])\]\s+(.*)$/.exec(trimmed);
+    if (todoMatch) {
+      blocks.push({
+        id: generateId(),
+        parentBlockId: null,
+        type: 'todo',
+        content: todoMatch[2],
+        props: { checked: todoMatch[1].toLowerCase() === 'x' },
+      });
+      i++;
+      continue;
+    }
+
+    // Bullet list
+    const bulletMatch = /^[-*+]\s+(.*)$/.exec(trimmed);
+    if (bulletMatch) {
+      blocks.push({ id: generateId(), parentBlockId: null, type: 'bullet_list', content: bulletMatch[1], props: {} });
+      i++;
+      continue;
+    }
+
+    // Numbered list
+    const numMatch = /^\d+\.\s+(.*)$/.exec(trimmed);
+    if (numMatch) {
+      blocks.push({ id: generateId(), parentBlockId: null, type: 'numbered_list', content: numMatch[1], props: {} });
+      i++;
+      continue;
+    }
+
+    // Quote
+    if (trimmed.startsWith('> ')) {
+      blocks.push({ id: generateId(), parentBlockId: null, type: 'quote', content: trimmed.slice(2).trim(), props: {} });
+      i++;
+      continue;
+    }
+
+    // Default paragraph
+    blocks.push({ id: generateId(), parentBlockId: null, type: 'paragraph', content: trimmed, props: {} });
+    i++;
+  }
+
+  if (/<(table|div|span|section)/i.test(markdown)) {
+    warnings.push('已清理原始 HTML 标签并转换为安全文本块');
+  }
+
+  return { title: title || '导入页面', blocks, warnings };
+}
+
+export function blocksToMarkdown(title: string, blocks: Block[]): string {
+  const lines: string[] = [`# ${title}`, ''];
+  let numCounter = 0;
+
+  for (const b of blocks.slice().sort((a, b2) => a.orderKey - b2.orderKey)) {
+    if (b.type !== 'numbered_list') numCounter = 0;
+    switch (b.type) {
+      case 'heading_1':
+        lines.push(`# ${b.content}`, '');
+        break;
+      case 'heading_2':
+        lines.push(`## ${b.content}`, '');
+        break;
+      case 'heading_3':
+        lines.push(`### ${b.content}`, '');
+        break;
+      case 'bullet_list':
+        lines.push(`- ${b.content}`);
+        break;
+      case 'numbered_list':
+        numCounter += 1;
+        lines.push(`${numCounter}. ${b.content}`);
+        break;
+      case 'todo':
+        lines.push(`- [${b.props.checked ? 'x' : ' '}] ${b.content}`);
+        break;
+      case 'toggle':
+        lines.push(`<details><summary>${b.content}</summary>\n\n${b.props.details || ''}\n</details>`, '');
+        break;
+      case 'quote':
+        lines.push(`> ${b.content}`, '');
+        break;
+      case 'callout':
+        lines.push(`> ${b.props.icon || '💡'} ${b.content}`, '');
+        break;
+      case 'code':
+        lines.push(`\`\`\`${b.props.language || ''}`, b.content, '```', '');
+        break;
+      case 'table': {
+        const rows = b.props.rows || [];
+        if (rows.length > 0) {
+          lines.push(`| ${rows[0].join(' | ')} |`);
+          lines.push(`| ${rows[0].map(() => '---').join(' | ')} |`);
+          for (let r = 1; r < rows.length; r++) {
+            lines.push(`| ${rows[r].join(' | ')} |`);
+          }
+          lines.push('');
+        }
+        break;
+      }
+      case 'divider':
+        lines.push('---', '');
+        break;
+      case 'image':
+        lines.push(`![${b.props.caption || 'image'}](${b.props.url || ''})`, '');
+        break;
+      case 'attachment':
+        lines.push(`[📎 ${b.props.fileName || '附件'}](${b.props.url || ''})`, '');
+        break;
+      case 'subpage':
+        lines.push(`- 📄 ${b.content}`, '');
+        break;
+      default:
+        lines.push(b.content, '');
+        break;
+    }
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+export function buildImportPreview(
+  files: { name: string; content: string }[],
+  generateId: () => string
+): ImportPreviewItem[] {
+  return files.map((file) => {
+    const fallbackTitle = file.name.replace(/\.(md|markdown|txt|html)$/i, '');
+    const parsed = parseMarkdownToBlocks(file.content, generateId);
+    const title = parsed.title === '导入页面' && fallbackTitle ? fallbackTitle : parsed.title;
+    return {
+      tempId: generateId(),
+      title,
+      icon: '📄',
+      blockCount: parsed.blocks.length,
+      parentTempId: null,
+      blocks: parsed.blocks,
+      warnings: parsed.warnings,
+    };
+  });
+}
+
+/**
+ * Validates external LLM provider URLs against SSRF (blocks private, loopback, link-local, metadata hosts).
+ */
+export function validateSafeExternalUrl(rawUrl: string): { ok: boolean; reason?: string; normalized?: string } {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { ok: false, reason: '仅支持 http/https 协议' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === 'metadata.google.internal'
+    ) {
+      return { ok: false, reason: '禁止访问本地或内网地址' };
+    }
+    // IPv4 private/loopback/link-local ranges
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+      if (
+        a === 10 ||
+        a === 127 ||
+        a === 0 ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 100 && b >= 64 && b <= 127)
+      ) {
+        return { ok: false, reason: '禁止访问私有网段或云元数据 IP' };
+      }
+    }
+    // IPv6 unique local / link-local
+    if (host.startsWith('[fc') || host.startsWith('[fd') || host.startsWith('[fe80')) {
+      return { ok: false, reason: '禁止访问 IPv6 内网地址' };
+    }
+    return { ok: true, normalized: parsed.toString().replace(/\/$/, '') };
+  } catch {
+    return { ok: false, reason: 'URL 格式无效' };
+  }
+}
+
+export function sanitizeHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/') || trimmed.startsWith('#')) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'mailto:') {
+      return u.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidBlockType(t: string): t is BlockType {
+  return [
+    'paragraph', 'heading_1', 'heading_2', 'heading_3',
+    'bullet_list', 'numbered_list', 'todo', 'toggle',
+    'quote', 'callout', 'table', 'code',
+    'image', 'attachment', 'subpage', 'divider',
+  ].includes(t);
+}

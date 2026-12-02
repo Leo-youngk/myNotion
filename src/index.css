@@ -1,0 +1,254 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --surface-canvas: #FFFFFF;
+    --surface-ai: #FFFFFF;
+    --surface-capsule-active: #E8E8E6;
+    --surface-capsule-idle: #F4F4F3;
+    --surface-composer: #F4F4F3;
+    --surface-elevated: #FFFFFF;
+    --surface-hover: rgba(0, 0, 0, 0.04);
+    --text-primary: #272725;
+    --text-secondary: #777773;
+    --text-tertiary: #9B9A97;
+    --border-hairline: rgba(0, 0, 0, 0.08);
+    --glass-bg: rgba(244, 244, 243, 0.86);
+    --glass-border: rgba(0, 0, 0, 0.08);
+    --glass-shadow: 0 8px 28px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --app-height: 100dvh;
+    --keyboard-offset: 0px;
+  }
+
+  .dark {
+    --surface-canvas: #202020;
+    --surface-ai: #191919;
+    --surface-capsule-active: #373735;
+    --surface-capsule-idle: #2B2B29;
+    --surface-composer: #262624;
+    --surface-elevated: #282826;
+    --surface-hover: rgba(255, 255, 255, 0.055);
+    --text-primary: #EBEBEB;
+    --text-secondary: #ABA9A4;
+    --text-tertiary: #7A7975;
+    --border-hairline: rgba(255, 255, 255, 0.08);
+    --glass-bg: rgba(48, 48, 46, 0.84);
+    --glass-border: rgba(255, 255, 255, 0.11);
+    --glass-shadow: 0 10px 30px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    height: var(--app-height, 100dvh);
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Helvetica Neue", sans-serif;
+    background-color: var(--surface-canvas);
+    color: var(--text-primary);
+  }
+
+  /* Prevent iOS auto-zoom on form focus & eliminate 300ms tap jitter */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+
+  button,
+  a,
+  [role="button"],
+  [role="tab"] {
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+.notion-glass {
+  background-color: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  backdrop-filter: blur(22px) saturate(165%);
+  transform: translateZ(0);
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .notion-glass {
+    background-color: var(--surface-capsule-active);
+  }
+}
+
+.notion-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  contain: layout style;
+}
+
+.notion-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.notion-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.24);
+  border-radius: 999px;
+}
+
+.notion-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.notion-press {
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 140ms ease,
+    opacity 140ms ease;
+  backface-visibility: hidden;
+}
+
+.notion-press:active {
+  transform: scale(0.965);
+}
+
+.notion-row {
+  contain: layout style;
+  transition: background-color 130ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.notion-row:active {
+  transform: scale(0.985);
+}
+
+/* Notion AI & Vercel/LobeChat-inspired sweeping light-band text shimmer (zero layout shift) */
+@keyframes notion-shimmer-sweep {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -180% 0;
+  }
+}
+
+.notion-shimmer-text {
+  background-image: linear-gradient(
+    110deg,
+    #777773 0%,
+    #777773 36%,
+    #191919 50%,
+    #777773 64%,
+    #777773 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: notion-shimmer-sweep 2.1s linear infinite;
+}
+
+.dark .notion-shimmer-text {
+  background-image: linear-gradient(
+    110deg,
+    #8E8C87 0%,
+    #8E8C87 36%,
+    #FFFFFF 50%,
+    #8E8C87 64%,
+    #8E8C87 100%
+  );
+}
+
+/* Animated Notion AI face ("Nosy") micro-expressions while thinking / searching */
+@keyframes notion-eyes-glance {
+  0%, 100% { transform: translate(0px, 0px); }
+  22% { transform: translate(-1.35px, -0.75px); }
+  50% { transform: translate(1.35px, -0.55px); }
+  78% { transform: translate(0.4px, 0.35px); }
+}
+
+@keyframes notion-eyes-scan {
+  0%, 100% { transform: translate(-1.5px, 0px); }
+  50% { transform: translate(1.5px, 0px); }
+}
+
+@keyframes notion-brow-lift {
+  0%, 100% { transform: translateY(0px); }
+  35% { transform: translateY(-1.25px); }
+  70% { transform: translateY(-0.5px); }
+}
+
+@keyframes notion-avatar-breathe {
+  0%, 100% { transform: scale(1) rotate(0deg); }
+  50% { transform: scale(1.04) rotate(-2.2deg); }
+}
+
+@keyframes notion-caret-pulse {
+  0%, 100% { opacity: 0.9; transform: scale(1); }
+  50% { opacity: 0.25; transform: scale(0.75); }
+}
+
+.notion-ai-thinking {
+  animation: notion-avatar-breathe 2.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+.notion-ai-thinking .notion-ai-eyes {
+  animation: notion-eyes-glance 2.6s ease-in-out infinite;
+}
+
+.notion-ai-thinking .notion-ai-brows {
+  animation: notion-brow-lift 2.6s ease-in-out infinite;
+}
+
+.notion-ai-searching {
+  animation: notion-avatar-breathe 1.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+.notion-ai-searching .notion-ai-eyes {
+  animation: notion-eyes-scan 1.4s ease-in-out infinite;
+}
+
+.notion-ai-searching .notion-ai-brows {
+  animation: notion-brow-lift 1.4s ease-in-out infinite;
+}
+
+.notion-ai-writing {
+  animation: notion-avatar-breathe 2s ease-in-out infinite;
+}
+
+.notion-stream-caret {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  border-radius: 999px;
+  vertical-align: middle;
+  background-color: currentColor;
+  animation: notion-caret-pulse 1.05s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
