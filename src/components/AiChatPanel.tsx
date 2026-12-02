@@ -144,11 +144,15 @@ const AssistantMessage = memo(function AssistantMessage({
       {msg.content && (
         <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
           {isMsgStreaming ? (
-            <StreamingMarkdown text={msg.content} onOpenPage={onOpenPage} onInsert={canInsert ? onInsert : undefined} />
+            <StreamingMarkdown
+              text={msg.content}
+              className={activeToolName ? undefined : 'notion-md-streaming'}
+              onOpenPage={onOpenPage}
+              onInsert={canInsert ? onInsert : undefined}
+            />
           ) : (
             <Markdown text={msg.content} onOpenPage={onOpenPage} onInsert={canInsert ? onInsert : undefined} />
           )}
-          {isMsgStreaming && <span className="notion-stream-caret" aria-hidden="true" />}
         </div>
       )}
 
@@ -778,6 +782,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (!retryPrompt) {
         setInput('');
         setAttachments([]);
+        setComposerFocused(false);
+        if (document.activeElement === textareaRef.current) textareaRef.current?.blur();
         void offlineStore.write(draftKey, { text: '', attachments: [] }).catch(() => {});
       }
       onThreadChanged(started.threadId);

@@ -17,10 +17,10 @@ export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEv
       if (current && current.revision > page.revision) continue;
       if (page.deletedAt) {
         next.pages = next.pages.filter((item) => item.id !== page.id);
-        next.trashedPages = upsert(next.trashedPages, page);
+        next.trashedPages = upsert(next.trashedPages, page).sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''));
         next.recent = next.recent.filter((item) => item.kind !== 'page' || item.targetId !== page.id);
       } else {
-        next.pages = upsert(next.pages, page);
+        next.pages = upsert(next.pages, page).sort((a, b) => a.orderKey - b.orderKey || a.createdAt.localeCompare(b.createdAt));
         if (event.type === 'page.restored') next.trashedPages = next.trashedPages.filter((item) => item.id !== page.id);
         if (current && (current.title !== page.title || current.icon !== page.icon)) {
           next.recent = next.recent.map((item) => item.kind === 'page' && item.targetId === page.id ? { ...item, title: page.title || '无标题', icon: page.icon } : item);
@@ -31,7 +31,9 @@ export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEv
       next.trashedPages = next.trashedPages.filter((page) => page.id !== event.entityId);
       next.recent = next.recent.filter((item) => item.kind !== 'page' || item.targetId !== event.entityId);
     } else if (event.type === 'thread.updated') {
-      next.threads = upsert(next.threads, event.thread);
+      next.threads = upsert(next.threads, event.thread).sort(
+        (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt)
+      );
       next.recent = next.recent.map((item) => item.kind === 'thread' && item.targetId === event.entityId ? { ...item, title: event.thread.title } : item);
     } else if (event.type === 'thread.deleted') {
       next.threads = next.threads.filter((item) => item.id !== event.entityId);

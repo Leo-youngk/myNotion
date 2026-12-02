@@ -84,6 +84,7 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     await Promise.all([this.orchestrator.processQueue(), this.attachments.process()]);
+    await this.ctx.storage.sync();
     if (this.attachments.hasPending() || this.orchestrator.hasQueued()) await this.scheduleWork();
   }
 

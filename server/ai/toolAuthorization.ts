@@ -3,7 +3,7 @@ import type { ContextScope, Page } from '../../src/types/workspace';
 export type ToolIntent = 'write' | 'trash' | 'permanent' | 'empty_trash' | 'restore' | 'delete_thread' | 'delete_agent' | 'delete_attachment' | 'settings' | 'navigate' | 'export' | 'restore_backup';
 
 const instructions: Record<ToolIntent, RegExp> = {
-  write: /创建|新建|建个|加上|添加|插入|更新|改写|修改|改成|替换|删掉|删除|移除|整理|整合|保存|存成|存为|写成|写入|记录|沉淀|汇总成|做成.{0,6}(笔记|页面|文档)|生成.{0,6}(笔记|页面|文档)|调整|合并|复制|搬到|转到|移动|重命名|改名|重排|导入|收藏|置顶|撤销|取消收藏|取消置顶|排版|归档|\b(create|add|insert|edit|rewrite|replace|update|write|make|organize|organise|duplicate|merge|move|rename|remove|delete|import|pin|undo|favorite|format|save|record|compile|capture)\b/i,
+  write: /创建|新建|建个|建一个|补建|补上|加上|加到|放到|添加|插入|更新|改写|修改|改一下|改成|替换|删掉|删除|移除|整理|整合|保存|存成|存为|存到|存下来|写成|写入|写进|写到|记录|记一下|记到|记在|备忘|沉淀|汇总成|起草|润色|扩写|优化|修复|清理|勾选|打勾|同步|做成.{0,6}(笔记|页面|文档)|生成.{0,6}(笔记|页面|文档)|调整|合并|复制|搬到|转到|移动|重命名|改名|重排|导入|收藏|置顶|撤销|取消收藏|取消置顶|排版|归档|\b(create|add|insert|edit|rewrite|replace|update|write|draft|polish|expand|fix|clean|check|sync|make|organize|organise|duplicate|merge|move|rename|remove|delete|import|pin|undo|favorite|format|save|record|note|compile|capture)\b/i,
   trash: /删除|删掉|删这|删它|删了|删去|删一下|移入回收站|放进回收站|丢进回收站|清理|合并|\b(trash|delete|remove|merge)\b/i,
   permanent: /永久.{0,10}(删除|清除|移除|删掉)|彻底.{0,10}(删除|清除|删掉)|不可恢复.{0,10}(删除|删掉)|\b(permanently delete|delete permanently|permanent deletion|purge)\b/i,
   empty_trash: /清空.{0,6}回收站|回收站.{0,6}清空|清除回收站(里的)?所有|\b(empty|clear|purge) (the )?(trash|recycle bin)\b/i,

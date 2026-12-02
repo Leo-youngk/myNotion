@@ -419,8 +419,6 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
     }
     if (!result.calls.length) {
       if (!result.text.trim()) throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
-      const lastTool = receipts.at(-1);
-      if (lastTool?.status === 'error') throw new ProviderStreamError('最后一项工具操作未成功：' + lastTool.summary, true);
       return { fullText, receipts, usage };
     }
     if (result.text && !result.text.endsWith('\n')) {
@@ -526,26 +524,29 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       const choice = event.choices?.[0];
       if (choice?.finish_reason) stop = choice.finish_reason;
       if (choice?.delta?.content) { text += choice.delta.content; opts.onDelta(choice.delta.content); }
-      if (choice?.delta?.reasoning_content) reasoning += choice.delta.reasoning_content;
+      const reasoningChunk = choice?.delta?.reasoning_content ?? (choice?.delta as { reasoning?: string } | undefined)?.reasoning;
+      if (reasoningChunk) reasoning += reasoningChunk;
       for (const fragment of choice?.delta?.tool_calls || []) {
-        const call = calls.get(fragment.index) || { id: 'call_' + fragment.index, name: '', raw: '' };
+        const idx = typeof fragment.index === 'number' ? fragment.index : 0;
+        const call = calls.get(idx) || { id: 'call_' + idx, name: '', raw: '' };
         if (fragment.id) call.id = fragment.id;
         if (fragment.function?.name) call.name += fragment.function.name;
         if (fragment.function?.arguments) call.raw += fragment.function.arguments;
-        calls.set(fragment.index, call);
+        calls.set(idx, call);
       }
     }
     opts.signal.throwIfAborted();
     if (stop === 'length') throw new ProviderStreamError('已达到模型输出长度上限，可继续生成', true);
     if (stop && stop !== 'stop' && stop !== 'tool_calls' && stop !== 'function_call') throw new ProviderStreamError('模型提前结束（' + stop + '）', Boolean(text));
-    if ((!stop && !done) || (calls.size && stop !== 'tool_calls' && stop !== 'function_call')) throw new ProviderStreamError('模型流在收到完成标记前断开', Boolean(text));
+    if (!stop && !done) throw new ProviderStreamError('模型流在收到完成标记前断开', Boolean(text));
     if (!calls.size && (stop === 'tool_calls' || stop === 'function_call')) throw new ProviderStreamError('模型未返回有效的工具请求', Boolean(text));
     const toolCalls = [...calls.values()];
+    if (toolCalls.some((call) => !call.name.trim())) throw new ProviderStreamError('模型返回了不完整的工具名称', Boolean(text));
     return {
-      text, usage, calls: toolCalls.map((call) => ({ id: call.id, name: call.name, args: parseToolArguments(call.raw) })),
+      text, usage, calls: toolCalls.map((call) => ({ id: call.id, name: call.name.trim(), args: parseToolArguments(call.raw) })),
       appendResults(outputs) {
         messages.push({ role: 'assistant', content: text || null, ...(reasoning ? { reasoning_content: reasoning } : {}),
-          tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.raw || '{}' } })) });
+          tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name.trim(), arguments: call.raw.trim() || '{}' } })) });
         messages.push(...outputs.map((output, index) => ({ role: 'tool', tool_call_id: toolCalls[index].id, content: JSON.stringify(output) })));
       },
     };

@@ -151,8 +151,8 @@ describe('computeKeyboardState', () => {
 });
 
 describe('computeDockBottomPx', () => {
-  it('keeps the whole dock outside the 34px iPhone bottom inset', () => {
-    assert.equal(computeDockBottomPx(34, false), 34);
+  it('seats the dock snugly above the Home Indicator on 34px Face ID iPhones', () => {
+    assert.equal(computeDockBottomPx(34, false), 14);
   });
 
   it('uses 10px floor on devices without bottom safe area and 6px when keyboard is open', () => {

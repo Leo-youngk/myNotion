@@ -90,11 +90,12 @@ export function computeKeyboardState(params: {
 }
 
 /**
- * Floating controls clear the full native inset when the keyboard is closed.
+ * Floating controls sit snugly above the 13px Home Indicator when the keyboard is closed.
+ * Matches CSS `--dock-bottom: max(10px, calc(var(--safe-bottom) - 20px))`.
  */
 export function computeDockBottomPx(safeBottom: number, isKeyboardOpen: boolean): number {
   if (isKeyboardOpen) return 6;
-  return Math.max(10, Math.round(safeBottom));
+  return Math.max(10, Math.round(safeBottom) - 20);
 }
 
 export function useKeyboardOpen(): boolean {

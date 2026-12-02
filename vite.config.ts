@@ -11,7 +11,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'prompt',
+        registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
@@ -49,8 +49,8 @@ export default defineConfig(() => {
           // BlockNote ships ~20 locale chunks (~3.5 MB) that this zh-only app never loads; keep the iPhone install light.
           globIgnores: ['**/assets/{ar,de,es,fa,fr,he,hr,is,it,ja,ko,nb,nl,pl,pt,ru,sk,tr,uk,uz,vi,zh-hant}-*.js'],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
-          skipWaiting: false,
-          clientsClaim: false,
+          skipWaiting: true,
+          clientsClaim: true,
           cleanupOutdatedCaches: true,
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [

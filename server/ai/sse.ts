@@ -66,7 +66,7 @@ export function parseSseJson<T>(payload: string): T {
 }
 
 export function parseToolArguments(raw: unknown): Record<string, unknown> {
-  const data = typeof raw === 'string' ? parseSseJson<unknown>(raw || '{}') : raw ?? {};
+  const data = typeof raw === 'string' ? parseSseJson<unknown>(raw.trim() || '{}') : raw ?? {};
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new ProviderStreamError('模型返回的工具参数无效', true);
   return data as Record<string, unknown>;
 }

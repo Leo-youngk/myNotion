@@ -75,11 +75,11 @@ function declare(name: string, description: string, schema: Specification, write
 export const workspaceTools = [
   declare('search_workspace', '在标题、正文和对话中搜索，返回含块 ID 的命中。', object({ query: string('搜索词'), kind: { type: 'string', enum: ['page', 'thread', 'all'] }, limit }, ['query'])),
   declare('list_pages', '分页枚举全部页面、根页面或指定页面的子页面。', object({ parent_id: id, roots_only: boolean('仅根页面'), offset, limit })),
-  declare('get_page', '用结构化块阅读页面，返回 total 和 next_offset。必须读到 next_offset 为 null 才能说已读完全。', object({ page_id: id, block_id: id, heading_id: id, offset, limit }, ['page_id'])),
-  declare('batch_get_pages', '一次读取多个页面，可继续按每个页面的 next_offset 分页。', object({ page_ids: array(id), offset, limit }, ['page_ids'])),
+  declare('get_page', '用结构化块阅读页面，返回 total 和 next_offset。必须读到 next_offset 为 null 才能说已读完全。默认只读正常页面，查阅回收站页面需传 include_trash: true。', object({ page_id: id, block_id: id, heading_id: id, include_trash: boolean('是否允许只读查看回收站中的页面'), offset, limit }, ['page_id'])),
+  declare('batch_get_pages', '一次读取多个页面，返回 pages 与不可读的 unavailable 列表（不会因单个缺失或回收站页面导致整批失败）。可按每个页面的 next_offset 分页。', object({ page_ids: array(id), include_trash: boolean('是否允许只读查看回收站中的页面'), offset, limit }, ['page_ids'])),
   declare('list_children', '列出子页面。', object({ page_id: id }, ['page_id'])),
   declare('find_duplicate_pages', '查找正文完全一致的页面，用于整理重复笔记。', object({ offset, limit })),
-  declare('find_broken_references', '查找指向不存在页面的块引用。', object({ offset, limit })),
+  declare('find_broken_references', '查找指向不存在或已移入回收站页面的块引用。', object({ offset, limit })),
   declare('list_trash', '查看回收站，可分页。', object({ offset, limit })),
   declare('list_recent', '读取最近访问记录。', object({})),
   declare('create_page', '在根或父页面下创建页面，可以写入所有编辑器块类型。', object({ title, icon: metadata.icon, parent_id: id, blocks: array(blockSpec) }, ['title']), 'write'),
@@ -229,11 +229,14 @@ function operations(input: unknown): BlockOperation[] {
 
 function requirePage(store: WorkspaceStore, pageId: string, includeTrash = false): PageWithBlocks {
   const page = store.getPage(pageId);
-  if (!page || (page.deletedAt && !includeTrash)) throw new Error('未找到页面 ' + pageId);
+  if (!page) throw new Error('未找到页面 ' + pageId);
+  if (page.deletedAt && !includeTrash) {
+    throw new Error(`页面「${page.title || pageId}」(${pageId}) 已在回收站中（如需查看内容请传 include_trash: true）`);
+  }
   return page;
 }
 
-function pageData(page: PageWithBlocks, args: Arguments) {
+function pageData(store: WorkspaceStore, page: PageWithBlocks, args: Arguments) {
   const { blocks, ...meta } = page;
   let selected = args.block_id ? blocks.filter((item) => item.id === args.block_id) : blocks;
   if (typeof args.heading_id === 'string') {
@@ -244,7 +247,14 @@ function pageData(page: PageWithBlocks, args: Arguments) {
     selected = blocks.slice(start, end === -1 ? undefined : end);
   }
   if (args.block_id && !selected.length) throw new Error('未找到指定内容块');
-  return { ...meta, blocks: pagination(selected, args, 80, 180) };
+  const paged = pagination(selected, args, 80, 180);
+  const enrichedItems = paged.items.map((item) => {
+    if (item.type !== 'subpage' || !item.props.targetPageId) return item;
+    const target = store.getPage(item.props.targetPageId);
+    const target_status = !target ? 'missing' : target.deletedAt ? 'trashed' : 'active';
+    return { ...item, target_status };
+  });
+  return { ...meta, in_trash: Boolean(page.deletedAt), blocks: { ...paged, items: enrichedItems } };
 }
 
 function parsedAttachment(store: WorkspaceStore, attachmentId: string) {
@@ -278,11 +288,31 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     case 'search_workspace':
       return success('检索工作区', store.searchWorkspace(value(args, 'query'), args.kind === 'page' ? ['page'] : args.kind === 'thread' ? ['thread'] : ['page', 'thread'], Math.min(80, Math.max(1, Number(args.limit) || 10))));
     case 'get_page': {
-      const page = requirePage(store, value(args, 'page_id'));
-      return success('读取「' + page.title + '」', pageData(page, args));
+      const includeTrash = args.include_trash === true;
+      const page = requirePage(store, value(args, 'page_id'), includeTrash);
+      return success((page.deletedAt ? '读取回收站页面「' : '读取「') + page.title + '」', pageData(store, page, args));
     }
-    case 'batch_get_pages':
-      return success('批量读取页面', { pages: ids(args.page_ids, 10).map((pageId) => pageData(requirePage(store, pageId), { ...args, limit: Math.min(50, Number(args.limit) || 20) })) });
+    case 'batch_get_pages': {
+      const includeTrash = args.include_trash === true;
+      const pageIds = ids(args.page_ids, 10);
+      const found: ReturnType<typeof pageData>[] = [];
+      const unavailable: Array<{ page_id: string; reason: 'trashed' | 'not_found'; title?: string }> = [];
+      const batchArgs = { ...args, limit: Math.min(50, Number(args.limit) || 20) };
+      for (const pageId of pageIds) {
+        const page = store.getPage(pageId);
+        if (!page) {
+          unavailable.push({ page_id: pageId, reason: 'not_found' });
+        } else if (page.deletedAt && !includeTrash) {
+          unavailable.push({ page_id: pageId, reason: 'trashed', title: page.title });
+        } else {
+          found.push(pageData(store, page, batchArgs));
+        }
+      }
+      return success(
+        found.length ? `批量读取 ${found.length} 个页面` : '批量读取页面（无可用正常页面）',
+        { pages: found, ...(unavailable.length ? { unavailable } : {}) },
+      );
+    }
     case 'list_pages':
       return success('列出页面', pagination(store.listActivePages().filter((page) => args.roots_only ? !page.parentId : typeof args.parent_id === 'string' ? page.parentId === args.parent_id : true), args));
     case 'list_children':
@@ -303,7 +333,18 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     }
     case 'find_broken_references': {
       const references = store.listActivePages().flatMap((page) => store.getPage(page.id)!.blocks.flatMap((entry) =>
-        extractBacklinkIds([entry]).filter((targetId) => !store.getPage(targetId)).map((targetId) => ({ pageId: page.id, blockId: entry.id, targetId }))));
+        extractBacklinkIds([entry]).flatMap((targetId) => {
+          const target = store.getPage(targetId);
+          if (target && !target.deletedAt) return [];
+          return [{
+            pageId: page.id,
+            pageTitle: page.title,
+            blockId: entry.id,
+            targetId,
+            reason: target?.deletedAt ? 'trashed' : 'missing',
+            ...(target?.title ? { targetTitle: target.title } : {}),
+          }];
+        })));
       return success('查找失效引用', pagination(references, args));
     }
     case 'create_page':

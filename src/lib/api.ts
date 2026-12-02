@@ -379,10 +379,48 @@ export function subscribeRunEvents(
     };
   };
 
+  let hiddenAt: number | null = null;
+
+  const reconnectNow = () => {
+    if (finished) return;
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retries = 0;
+    es?.close();
+    es = null;
+    connect();
+  };
+
+  const onVisibility = () => {
+    if (finished) return;
+    if (document.visibilityState === 'hidden') {
+      hiddenAt = Date.now();
+      return;
+    }
+    const wasHiddenMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+    hiddenAt = null;
+    // iOS Safari silently freezes EventSource sockets while backgrounded; reconnect promptly on resume.
+    if (!es || es.readyState === EventSource.CLOSED || wasHiddenMs > 4000) {
+      reconnectNow();
+    }
+  };
+
+  const onOnline = () => {
+    if (!finished && (!es || es.readyState !== EventSource.OPEN)) {
+      reconnectNow();
+    }
+  };
+
+  document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('online', onOnline);
   connect();
 
   return () => {
     finished = true;
+    document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('online', onOnline);
     if (retryTimer !== null) window.clearTimeout(retryTimer);
     es?.close();
   };

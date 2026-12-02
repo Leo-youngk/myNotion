@@ -56,8 +56,9 @@
     --safe-bottom-fallback: 0px;
     --safe-top: max(0px, calc(max(var(--safe-top-raw), var(--safe-top-fallback)) - var(--viewport-offset-top)));
     --safe-bottom: max(var(--safe-bottom-raw), var(--safe-bottom-fallback));
-    --dock-bottom: max(10px, var(--safe-bottom));
-    --sheet-bottom: max(10px, var(--safe-bottom));
+    /* Snug iOS 26 floating dock & composer bottom offset: clears the 13px Home Indicator without giant dead space (14px on 34px iPhone) */
+    --dock-bottom: max(10px, calc(var(--safe-bottom) - 20px));
+    --sheet-bottom: max(12px, calc(var(--safe-bottom) - 16px));
     --modal-sheet-top: max(12px, calc(var(--safe-top) + 4px));
     --viewport-height: 100vh;
     --viewport-offset-top: 0px;
@@ -122,12 +123,14 @@
     color: var(--text-primary);
   }
 
-  /* Let Safari size the app frame at rest. The controller supplies the visible rectangle during typing. */
+  /*
+   * Full physical viewport at rest via `inset: 0` (avoids iOS Standalone WebClip truncating
+   * `100dvh`/`100vh` by ~59px, which previously left a ~60px dead strip below #root).
+   * Only switches to VisualViewport metrics while the virtual keyboard is open.
+   */
   #root {
     position: fixed;
-    inset-inline: 0;
-    top: var(--viewport-offset-top);
-    height: var(--viewport-height);
+    inset: 0;
     padding-left: var(--safe-left);
     padding-right: var(--safe-right);
     overflow: hidden;
@@ -138,6 +141,12 @@
     --safe-bottom: 0px;
     --dock-bottom: 6px;
     --sheet-bottom: 4px;
+  }
+
+  :root[data-keyboard-open] #root {
+    top: var(--viewport-offset-top, 0px);
+    bottom: auto;
+    height: var(--viewport-height, 100dvh);
   }
 
   /* Prevent iOS auto-zoom on form focus & eliminate 300ms tap jitter */
@@ -396,8 +405,8 @@
   .notion-bottom-fade {
     background: linear-gradient(
       to top,
-      var(--surface-canvas) 0 var(--safe-bottom),
-      color-mix(in srgb, var(--surface-canvas) 36%, transparent) 54%,
+      var(--surface-canvas) 0 var(--dock-bottom),
+      color-mix(in srgb, var(--surface-canvas) 45%, transparent) 55%,
       transparent 100%
     );
   }
@@ -415,8 +424,8 @@
   .notion-bottom-fade-home {
     background: linear-gradient(
       to top,
-      var(--surface-home) 0 var(--safe-bottom),
-      color-mix(in srgb, var(--surface-home) 36%, transparent) 54%,
+      var(--surface-home) 0 var(--dock-bottom),
+      color-mix(in srgb, var(--surface-home) 45%, transparent) 55%,
       transparent 100%
     );
   }
@@ -653,6 +662,35 @@
   border-radius: 999px;
   vertical-align: middle;
   background-color: currentColor;
+}
+
+/* Inline streaming caret attached to the final paragraph/list item so it never floats as an orphan bullet */
+.notion-md-streaming > .notion-md-stream-chunk:last-child > p:last-child::after,
+.notion-md-streaming > .notion-md-stream-chunk:last-child > ul:last-child > li:last-child::after,
+.notion-md-streaming > .notion-md-stream-chunk:last-child > ol:last-child > li:last-child::after,
+.notion-md-streaming > .notion-md-stream-chunk:last-child > h1:last-child::after,
+.notion-md-streaming > .notion-md-stream-chunk:last-child > h2:last-child::after,
+.notion-md-streaming > .notion-md-stream-chunk:last-child > h3:last-child::after {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 5px;
+  border-radius: 999px;
+  vertical-align: 1px;
+  background-color: currentColor;
+  opacity: 0.72;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .notion-md-streaming > .notion-md-stream-chunk:last-child > p:last-child::after,
+  .notion-md-streaming > .notion-md-stream-chunk:last-child > ul:last-child > li:last-child::after,
+  .notion-md-streaming > .notion-md-stream-chunk:last-child > ol:last-child > li:last-child::after,
+  .notion-md-streaming > .notion-md-stream-chunk:last-child > h1:last-child::after,
+  .notion-md-streaming > .notion-md-stream-chunk:last-child > h2:last-child::after,
+  .notion-md-streaming > .notion-md-stream-chunk:last-child > h3:last-child::after {
+    animation: notion-caret-pulse 1.05s ease-in-out infinite;
+  }
 }
 
 /* ------------------------------------------------------------------ */

@@ -587,6 +587,34 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       )}
 
+      {/* Trashed page notice with one-tap restore */}
+      {page?.deletedAt && (
+        <div
+          role="status"
+          className="shrink-0 z-20 mx-3 sm:mx-6 mt-1.5 px-3.5 py-2 rounded-xl bg-amber-500/12 border border-amber-500/25 flex items-center justify-between gap-2 text-[13.5px] text-amber-800 dark:text-amber-300"
+        >
+          <span>此页面位于回收站中，恢复后可继续编辑</span>
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await api.restorePage(pageId);
+                const fresh = await api.getPage(pageId);
+                pageCache.set(fresh);
+                sync.absorb(fresh);
+                onPageMutated(fresh);
+                onNotify('已从回收站恢复页面');
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : '恢复失败');
+              }
+            }}
+            className="shrink-0 h-7 px-3 rounded-lg bg-amber-600 text-white text-[12.5px] font-medium hover:bg-amber-700 transition-colors"
+          >
+            恢复页面
+          </button>
+        </div>
+      )}
+
       <main
         ref={scrollRef}
         data-ui-page={pageId}
@@ -608,7 +636,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           </div>
         )}
 
-        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[calc(var(--dock-bottom)+72px)] sm:pb-24">
+        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[calc(var(--dock-bottom)+92px)] sm:pb-24">
           <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[76px]'}`}>
             {page?.icon && (
               <button

@@ -426,7 +426,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
       }`}
       style={
         isMobile
-          ? { paddingBottom: 'max(8px, var(--safe-bottom))' }
+          ? { paddingBottom: 'var(--dock-bottom)' }
           : { top: session.top }
       }
       onMouseDown={(e) => e.stopPropagation()}

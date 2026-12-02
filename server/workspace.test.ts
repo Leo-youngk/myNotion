@@ -235,3 +235,98 @@ test('durable run IDs deduplicate starts and recover interrupted checkpoints', (
   assert.equal(restart.getRun(started.runId)?.state, 'interrupted');
   assert.equal(store.getThread(started.threadId)?.messages[1].content, 'checkpoint');
 });
+
+test('batch_get_pages and get_page handle trashed/missing pages gracefully and annotate subpage target_status', async () => {
+  const { store } = fixture();
+  const parent = store.createPage({ title: '每日计划', blocks: [paragraph('总览')] });
+  const activeChild = store.createPage({ title: '活跃子页', parentId: parent.id, blocks: [paragraph('进行中')] });
+  const trashedChild = store.createPage({ title: '已删除子页', parentId: parent.id, blocks: [paragraph('旧草稿')] });
+  store.trashPage(trashedChild.id);
+
+  // Reading parent annotates active vs trashed subpages
+  const parentRes = await executeWorkspaceTool(store, 'get_page', { page_id: parent.id }, {
+    runId: 'run-subpage-status', toolCallId: 'c1', userInstruction: '查看每日计划',
+  });
+  assert.equal(parentRes.receipt.status, 'success');
+  const blocks = (parentRes.modelOutput.blocks as { items: Array<{ type: string; props: { targetPageId?: string }; target_status?: string }> }).items;
+  const activeLink = blocks.find((b) => b.type === 'subpage' && b.props.targetPageId === activeChild.id);
+  const trashedLink = blocks.find((b) => b.type === 'subpage' && b.props.targetPageId === trashedChild.id);
+  assert.equal(activeLink?.target_status, 'active');
+  assert.equal(trashedLink?.target_status, 'trashed');
+
+  // get_page on trashed page without include_trash gives helpful hint instead of misleading not-found
+  const deniedTrash = await executeWorkspaceTool(store, 'get_page', { page_id: trashedChild.id }, {
+    runId: 'run-subpage-status', toolCallId: 'c2', userInstruction: '查看回收站',
+  });
+  assert.equal(deniedTrash.receipt.status, 'error');
+  assert.match(deniedTrash.receipt.summary, /回收站/);
+
+  // get_page with include_trash: true reads trashed page cleanly
+  const allowedTrash = await executeWorkspaceTool(store, 'get_page', { page_id: trashedChild.id, include_trash: true }, {
+    runId: 'run-subpage-status', toolCallId: 'c3', userInstruction: '查看回收站',
+  });
+  assert.equal(allowedTrash.receipt.status, 'success');
+  assert.equal(allowedTrash.modelOutput.in_trash, true);
+
+  // batch_get_pages never crashes the whole batch when some IDs are trashed or missing
+  const batch = await executeWorkspaceTool(store, 'batch_get_pages', {
+    page_ids: [activeChild.id, trashedChild.id, 'page-nonexistent'],
+  }, {
+    runId: 'run-subpage-status', toolCallId: 'c4', userInstruction: '总结最近笔记',
+  });
+  assert.equal(batch.receipt.status, 'success');
+  const foundPages = batch.modelOutput.pages as Array<{ id: string }>;
+  const unavailable = batch.modelOutput.unavailable as Array<{ page_id: string; reason: string }>;
+  assert.deepEqual(foundPages.map((p) => p.id), [activeChild.id]);
+  assert.deepEqual(unavailable.map((u) => ({ id: u.page_id, reason: u.reason })), [
+    { id: trashedChild.id, reason: 'trashed' },
+    { id: 'page-nonexistent', reason: 'not_found' },
+  ]);
+
+  // find_broken_references reports trashed targets too
+  const broken = await executeWorkspaceTool(store, 'find_broken_references', {}, {
+    runId: 'run-subpage-status', toolCallId: 'c5', userInstruction: '查找失效引用',
+  });
+  const brokenItems = (broken.modelOutput as { items: Array<{ targetId: string; reason: string }> }).items;
+  assert.ok(brokenItems.some((item) => item.targetId === trashedChild.id && item.reason === 'trashed'));
+});
+
+test('runAgentTurn completes cleanly when model recovers from a tool error and tolerates stop finish_reason on tool_calls', async (t) => {
+  const { store } = fixture();
+  let callCount = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    callCount += 1;
+    if (callCount === 1) {
+      // Gateway emits tool_calls with finish_reason='stop' (common in OpenAI-compatible gateways)
+      return speech([
+        { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_0', function: { name: 'get_page', arguments: '{"page_id":"page-missing"}' } }] } }] },
+        { choices: [{ finish_reason: 'stop' }] },
+        '[DONE]',
+      ]);
+    }
+    return speech([
+      { choices: [{ delta: { content: '该页面目前不存在，以上是工作区的完整总结。' } }] },
+      { choices: [{ finish_reason: 'stop' }] },
+      '[DONE]',
+    ]);
+  });
+
+  const result = await runAgentTurn({
+    modelRef: 'openai_compatible:fixture',
+    overrides: { openai_compatible: { endpoint: 'https://compatible.example.org/v1', apiKey: 'fixture' } },
+    store,
+    runId: 'run-recover-tool-error',
+    threadId: 'thread-fixture',
+    scope: { mode: 'workspace', pageIds: [] },
+    userInstruction: '总结最近笔记',
+    systemInstruction: 'test',
+    history: [{ role: 'user', content: '总结最近笔记' }],
+    signal: new AbortController().signal,
+    callbacks: { onDelta() {}, onToolStart() {}, onToolResult() {} },
+  });
+
+  assert.equal(result.receipts.length, 1);
+  assert.equal(result.receipts[0].status, 'error');
+  assert.equal(result.fullText, '该页面目前不存在，以上是工作区的完整总结。');
+});
+

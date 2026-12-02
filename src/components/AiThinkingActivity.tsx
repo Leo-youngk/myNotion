@@ -36,15 +36,79 @@ const THINKING_PHASES_PAGE = [
 
 const TOOL_STATUS_LABELS: Record<string, string> = {
   search_workspace: '正在搜索工作区',
+  list_pages: '正在查看工作区目录',
   get_page: '正在读取页面',
+  batch_get_pages: '正在批量读取页面',
   get_blocks: '正在读取页面内容',
+  list_children: '正在浏览子页面',
+  find_duplicate_pages: '正在排查重复页面',
+  find_broken_references: '正在检查失效引用',
+  list_trash: '正在查看回收站',
+  list_recent: '正在查看最近访问',
   create_page: '正在创建页面',
-  patch_blocks: '正在写入页面',
+  duplicate_page: '正在复制页面',
+  update_page: '正在更新页面属性',
   move_page: '正在移动页面',
-  list_children: '正在浏览目录',
-  trash_page: '正在准备确认操作',
-  read_attachment: '正在解析附件',
+  reorganize_pages: '正在整理页面层级',
+  patch_blocks: '正在写入页面内容',
+  trash_page: '正在移入回收站',
+  batch_trash_pages: '正在批量移入回收站',
+  permanently_delete_page: '正在永久删除页面',
+  empty_trash: '正在清空回收站',
+  restore_page: '正在恢复页面',
+  list_page_revisions: '正在读取版本记录',
+  read_page_revision: '正在读取历史版本',
+  restore_page_revision: '正在恢复历史版本',
+  list_tool_operations: '正在查询操作记录',
+  undo_operation: '正在撤销操作',
+  list_threads: '正在查看历史对话',
+  get_thread: '正在读取对话内容',
+  update_thread: '正在更新对话设置',
+  delete_threads: '正在删除对话',
+  list_agents: '正在查看个人代理',
+  save_agent: '正在保存个人代理',
+  delete_agent: '正在删除个人代理',
+  list_attachments: '正在查看附件列表',
+  read_attachment: '正在读取附件正文',
+  attachment_references: '正在查询附件引用',
+  insert_attachment: '正在插入附件',
+  delete_attachment: '正在移除附件',
+  get_settings: '正在读取应用设置',
+  update_settings: '正在更新应用设置',
+  import_markdown: '正在导入文档',
+  export_workspace: '正在准备导出工作区',
+  export_page: '正在准备导出页面',
+  restore_backup: '正在恢复工作区备份',
+  navigate_workspace: '正在跳转页面',
 };
+
+const WRITE_TOOL_NAMES = new Set([
+  'create_page',
+  'duplicate_page',
+  'update_page',
+  'move_page',
+  'reorganize_pages',
+  'patch_blocks',
+  'trash_page',
+  'batch_trash_pages',
+  'permanently_delete_page',
+  'empty_trash',
+  'restore_page',
+  'restore_page_revision',
+  'undo_operation',
+  'update_thread',
+  'delete_threads',
+  'save_agent',
+  'delete_agent',
+  'insert_attachment',
+  'delete_attachment',
+  'update_settings',
+  'import_markdown',
+  'export_workspace',
+  'export_page',
+  'restore_backup',
+  'navigate_workspace',
+]);
 
 function formatElapsedZh(ms: number): string {
   const sec = Math.max(1, Math.round(ms / 1000));
@@ -55,7 +119,7 @@ function formatElapsedZh(ms: number): string {
  * Native Notion AI Minimalist Thinking & Agent Step Timeline (Video 00:14, 00:33-01:02).
  * - Zero heavy background card box or pulsing ping rings
  * - Pure airy shimmer status line + expandable vertical hairline timeline
- * - Clean post-reply page receipt cards with "查看" button
+ * - Clean post-reply page receipt cards with "查看" button (never polluted by read-only lookup misses)
  */
 export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   isStreaming,
@@ -85,26 +149,33 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
     return () => window.clearInterval(timer);
   }, [isStreaming, hasContent, activeToolName, phases.length]);
 
-  // Auto-expand live step list once multiple steps arrive, matching Video 00:43-00:59
+  // Auto-expand live step list while streaming multi-step runs, then fold cleanly on completion.
   useEffect(() => {
     if (isStreaming && receipts.length >= 2) {
       setTraceExpanded(true);
+    } else if (!isStreaming) {
+      setTraceExpanded(false);
     }
   }, [isStreaming, receipts.length]);
 
   const activeLabel = activeToolName
-    ? TOOL_STATUS_LABELS[activeToolName] || `正在运行 ${activeToolName}`
-    : phases[phaseIdx];
+    ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务'
+    : !hasContent
+      ? phases[phaseIdx]
+      : `已执行 ${receipts.length} 个步骤`;
 
+  // Post-reply action cards: only actual mutations, pending confirmations, or failed WRITE operations.
+  // Read-only lookup misses stay inside the collapsible step trace instead of stacking scary warning cards.
   const writeOrConfirmReceipts = receipts.filter(
     (r) =>
       r.status === 'pending_confirmation' ||
-      r.status === 'error' ||
-      r.workspaceChanged || r.clientAction || ['create_page', 'patch_blocks', 'move_page', 'trash_page'].includes(r.toolName)
+      r.workspaceChanged ||
+      r.clientAction ||
+      (r.status === 'error' && WRITE_TOOL_NAMES.has(r.toolName))
   );
   const traceSteps = receipts;
 
-  const showLiveTrace = isStreaming && (!hasContent || Boolean(activeToolName));
+  const showLiveTrace = isStreaming && (!hasContent || Boolean(activeToolName) || traceSteps.length > 0);
   const showCompletedTrace =
     !isStreaming && (traceSteps.length > 0 || (elapsedMs !== undefined && elapsedMs >= 900));
 
@@ -130,11 +201,15 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
             className="inline-flex items-center gap-1 py-0.5 text-[14px] text-[#8F8E8A] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
           >
             {showLiveTrace ? (
-              <span className="notion-shimmer-text font-normal">{activeLabel}</span>
+              <span className={!hasContent || activeToolName ? 'notion-shimmer-text font-normal' : 'font-normal'}>
+                {activeLabel}
+              </span>
             ) : (
               <span>
                 {elapsedMs !== undefined && elapsedMs >= 900
-                  ? formatElapsedZh(elapsedMs)
+                  ? traceSteps.length > 0
+                    ? `${formatElapsedZh(elapsedMs)} · ${traceSteps.length} 个步骤`
+                    : formatElapsedZh(elapsedMs)
                   : `已运行 ${traceSteps.length} 个步骤`}
               </span>
             )}
@@ -157,12 +232,15 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                 transition={NOTION_SPRINGS.disclosure}
                 className="overflow-hidden"
               >
-                <div className="mt-1.5 ml-1.5 pl-4 border-l border-black/[0.08] dark:border-white/[0.10] space-y-2 py-0.5">
+                <div className="mt-1.5 ml-1.5 pl-4 border-l border-black/[0.08] dark:border-white/[0.10] space-y-1.5 py-0.5">
                   {traceSteps.map((rec) => (
                     <div
                       key={rec.opId}
                       className="flex items-center gap-1.5 text-[13.5px] leading-[1.45] text-[#8F8E8A] dark:text-[#9B9A97]"
                     >
+                      {rec.status === 'error' && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500/80 shrink-0" aria-hidden="true" />
+                      )}
                       <span className="truncate">{rec.summary}</span>
                       {rec.pageId && rec.pageTitle && (
                         <button
@@ -180,7 +258,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                   {showLiveTrace && activeToolName && (
                     <div className="text-[13.5px] leading-[1.45]">
                       <span className="notion-shimmer-text">
-                        {TOOL_STATUS_LABELS[activeToolName] || activeToolName}
+                        {TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务'}
                       </span>
                     </div>
                   )}
