@@ -129,6 +129,24 @@ export function getPageAncestors(
   return ancestors;
 }
 
+/**
+ * Copies a block list for a new page: every block gets a fresh id and nested blocks keep pointing
+ * at their (renamed) parents. Used when a conflicting draft is saved as a separate page.
+ */
+export function cloneBlocksWithFreshIds<
+  T extends { id?: string; parentBlockId?: string | null }
+>(blocks: T[], generateId: () => string): (T & { id: string; parentBlockId: string | null })[] {
+  const idMap = new Map<string, string>();
+  for (const b of blocks) {
+    if (b.id) idMap.set(b.id, generateId());
+  }
+  return blocks.map((b) => ({
+    ...b,
+    id: (b.id && idMap.get(b.id)) || generateId(),
+    parentBlockId: b.parentBlockId ? idMap.get(b.parentBlockId) ?? null : null,
+  }));
+}
+
 export function applyBlockOperations(
   existingBlocks: Block[],
   pageId: string,

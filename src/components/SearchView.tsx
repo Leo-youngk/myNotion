@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronLeft, Search, X } from 'lucide-react';
 import type { RecentItem, SearchResultItem } from '../types/workspace';
 import { api } from '../lib/api';
 import { splitHighlightSegments } from '../lib/workspaceLogic';
+import { usePersistedScroll } from '../lib/hooks';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
 
 interface SearchViewProps {
@@ -47,7 +48,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [titleMatches, setTitleMatches] = useState<SearchResultItem[]>([]);
   const [contentMatches, setContentMatches] = useState<SearchResultItem[]>([]);
   const [searching, setSearching] = useState(false);
-  const scrollRef = useRef<HTMLElement | null>(null);
+  const { ref: scrollRef, onScroll: persistScroll } = usePersistedScroll<HTMLElement>('notion_scroll_search');
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -177,13 +178,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       {/* Results List */}
       <main
         ref={scrollRef}
-        onScroll={(e) => {
-          try {
-            sessionStorage.setItem('notion_scroll_search', String(e.currentTarget.scrollTop));
-          } catch {
-            // ignore
-          }
-        }}
+        onScroll={persistScroll}
         className="notion-scroll flex-1 px-3 sm:px-5 py-3"
       >
         {!query.trim() ? (

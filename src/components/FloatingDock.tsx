@@ -1,41 +1,44 @@
-import React from 'react';
+import React, { memo } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Search } from 'lucide-react';
 import { NOTION_SPRINGS } from '../lib/motion';
+import { useVisualViewport } from '../lib/viewport';
+import type { RectLike } from './MobileOverlayShell';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 
 interface FloatingDockProps {
-  visible?: boolean;
   composeLabel: string;
   onSearch: () => void;
-  onAskAi: () => void;
+  /** Receives the pill's on-screen rect so the AI card can zoom out of it. */
+  onAskAi: (origin: RectLike) => void;
   onCompose: () => void;
 }
 
+export function rectOf(el: Element): RectLike {
+  const r = el.getBoundingClientRect();
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+
 /**
- * Native Notion iOS Floating 3-Piece Liquid Glass Dock (Video 00:00, 01:07, 01:52).
- * Content scrolls smoothly beneath the frosted white/dark pills with a soft bottom fade.
+ * Native Notion iOS floating 3-piece Liquid Glass dock (Video 00:00, 01:07, 01:52).
+ * Owns its keyboard subscription so the rest of the app doesn't re-render while the
+ * iOS keyboard animates.
  */
-export const FloatingDock: React.FC<FloatingDockProps> = ({
-  visible = true,
-  composeLabel,
-  onSearch,
-  onAskAi,
-  onCompose,
-}) => {
+export const FloatingDock = memo(function FloatingDock({ composeLabel, onSearch, onAskAi, onCompose }: FloatingDockProps) {
+  const { isKeyboardOpen } = useVisualViewport();
+
   return (
     <AnimatePresence initial={false}>
-      {visible && (
+      {!isKeyboardOpen && (
         <motion.div
           key="floating-dock"
           initial={{ y: 20, opacity: 0, scale: 0.96 }}
           animate={{ y: 0, opacity: 1, scale: 1 }}
           exit={{ y: 20, opacity: 0, scale: 0.96 }}
           transition={NOTION_SPRINGS.dock}
-          className="notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-6 px-4 sm:px-5 flex items-center gap-2.5"
+          className="notion-bottom-fade notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-6 px-4 sm:px-5 flex items-center gap-2.5"
           style={{ paddingBottom: 'calc(var(--safe-bottom) + 12px)' }}
         >
-          {/* Left: Search circular Liquid Glass button */}
           <button
             type="button"
             onClick={onSearch}
@@ -45,20 +48,16 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
             <Search className="w-[19px] h-[19px]" strokeWidth={1.85} />
           </button>
 
-          {/* Center: Ask AI floating Liquid Glass pill */}
           <button
             type="button"
-            onClick={onAskAi}
+            onClick={(e) => onAskAi(rectOf(e.currentTarget))}
             aria-label="万事问 AI"
             className="pointer-events-auto notion-glass notion-press flex-1 h-[46px] rounded-full px-3 flex items-center gap-2 text-left min-w-0"
           >
             <NotionAiAvatar size={26} className="shrink-0" />
-            <span className="text-[15.5px] text-[#8E8D89] dark:text-[#9B9A97] truncate select-none">
-              万事问 AI
-            </span>
+            <span className="notion-ui-text text-[#8E8D89] dark:text-[#9B9A97] truncate select-none">万事问 AI</span>
           </button>
 
-          {/* Right: Compose circular Liquid Glass button */}
           <button
             type="button"
             onClick={onCompose}
@@ -72,4 +71,4 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
       )}
     </AnimatePresence>
   );
-};
+});

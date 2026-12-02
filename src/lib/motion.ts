@@ -34,6 +34,20 @@ export const NOTION_SPRINGS = {
     damping: 36,
     mass: 0.86,
   },
+  /** iOS 18+ zoom transition: AI card grows out of / shrinks back into the dock pill (Video 02:01-02:07). */
+  iosZoom: {
+    type: 'spring' as const,
+    stiffness: 300,
+    damping: 31,
+    mass: 0.9,
+  },
+  /** Zoom card springing back to full size after an aborted pull-down. */
+  iosZoomSnapBack: {
+    type: 'spring' as const,
+    stiffness: 420,
+    damping: 34,
+    mass: 0.8,
+  },
   /** Bottom ActionSheet & keyboard toolbar reveal */
   actionSheet: {
     type: 'spring' as const,

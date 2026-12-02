@@ -1,240 +1,382 @@
-import React, { useEffect, useRef } from 'react';
-import { animate, motion, useMotionValue, useTransform, type MotionValue } from 'motion/react';
+import React, { useEffect, useRef, useState } from 'react';
+import { animate, motion, motionValue, useMotionValue, useTransform, type MotionValue } from 'motion/react';
 import { NOTION_SPRINGS } from '../lib/motion';
 
 export interface ModalPullHandlers {
   onTouchStart: (e: React.TouchEvent) => void;
   onTouchMove: (e: React.TouchEvent) => void;
   onTouchEnd: (e: React.TouchEvent) => void;
+  onTouchCancel: (e: React.TouchEvent) => void;
+}
+
+export interface RectLike {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type Presentation = 'push' | 'modal';
+
+/**
+ * Motion state of one navigation layer (the home shell or a pushed/modal overlay).
+ * Every visual — slide, zoom, parallax and dimming of the layer underneath — is derived from
+ * these values, so gestures, programmatic transitions and the layer below never fight.
+ */
+export interface LayerMotion {
+  /** 0 = dismissed, 1 = fully presented. */
+  progress: MotionValue<number>;
+  /** How much this layer currently covers the one beneath (shrinks while a modal is dragged). */
+  coverage: MotionValue<number>;
+  /** Written by the layer above: a pushed layer parallaxes this one, a modal dims it. */
+  coveredByPush: MotionValue<number>;
+  coveredByModal: MotionValue<number>;
+}
+
+export function createLayerMotion(initialProgress = 0): LayerMotion {
+  return {
+    progress: motionValue(initialProgress),
+    coverage: motionValue(initialProgress),
+    coveredByPush: motionValue(0),
+    coveredByModal: motionValue(0),
+  };
+}
+
+export function presentLayer(layer: LayerMotion, presentation: Presentation): Promise<void> {
+  return new Promise((resolve) => {
+    animate(layer.progress, 1, {
+      ...(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
+      onComplete: () => resolve(),
+    });
+  });
+}
+
+export function dismissLayer(layer: LayerMotion, presentation: Presentation): Promise<void> {
+  return new Promise((resolve) => {
+    animate(layer.progress, 0, {
+      ...(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
+      restDelta: 0.002,
+      onComplete: () => resolve(),
+    });
+  });
+}
+
+/** Dimming scrim + parallax a layer receives from whatever is presented above it. */
+export const COVER_PARALLAX_PERCENT = 24;
+export function coveredScrimOpacity([push, modal]: number[]): number {
+  return push * 0.12 + modal * 0.22;
 }
 
 interface MobileOverlayShellProps {
-  presentation: 'push' | 'modal';
-  /** Drives underlying shell parallax & dimming scrim (0 = closed, 1 = fully open) */
-  overlayProgress: MotionValue<number>;
-  onDismiss: () => void;
+  presentation: Presentation;
+  layer: LayerMotion;
+  /** Source rect of the control that opened a modal (zoom transition origin & destination). */
+  origin?: RectLike | null;
+  isTop: boolean;
+  /** Animate from dismissed to presented on mount (false when re-mounting an already-open layer). */
+  animateIn: boolean;
+  /** Mount heavy content a beat later (layer revealed while another transition is still running). */
+  deferContent?: boolean;
+  zIndex: number;
+  /** Called after an interactive dismiss gesture has finished animating out. */
+  onGestureDismissed: () => void;
   children: (modalPullHandlers: ModalPullHandlers) => React.ReactNode;
 }
 
+const EDGE_ZONE_PX = 36;
+
+function clamp(v: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, v));
+}
+
+/** Velocity from the last ~90 ms of samples (whole-gesture averages feel laggy on flicks). */
+function useVelocityTracker() {
+  const samples = useRef<{ t: number; x: number; y: number }[]>([]);
+  return {
+    reset(x: number, y: number) {
+      samples.current = [{ t: performance.now(), x, y }];
+    },
+    add(x: number, y: number) {
+      const t = performance.now();
+      const s = samples.current;
+      s.push({ t, x, y });
+      while (s.length > 2 && t - s[0].t > 90) s.shift();
+    },
+    velocity() {
+      const s = samples.current;
+      if (s.length < 2) return { vx: 0, vy: 0 };
+      const a = s[0];
+      const b = s[s.length - 1];
+      const dt = Math.max(16, b.t - a.t);
+      return { vx: ((b.x - a.x) / dt) * 1000, vy: ((b.y - a.y) / dt) * 1000 };
+    },
+  };
+}
+
+function defaultModalOrigin(): RectLike {
+  const vw = window.innerWidth || 390;
+  const vh = window.innerHeight || 844;
+  const side = 16 + 46 + 10;
+  return { x: side, y: vh - 34 - 12 - 46, width: Math.max(120, vw - side * 2), height: 46 };
+}
+
 /**
- * Native iOS interactive overlay container:
- * - 'push': slides in from right; supports 1:1 left-edge swipe-back gesture with live
- *   underlying shell parallax (-24% -> 0%) and dimming scrim fade (Video 01:06-01:13, 01:51).
- * - 'modal': rises up from bottom dock; supports 1:1 pull-down card shrink with rounded
- *   corners & scale morph (Video 02:02-02:07).
+ * Native iOS navigation layer.
+ * - 'push': slides in from the right; 1:1 left-edge swipe-back with live parallax of the layer below.
+ * - 'modal': iOS zoom transition out of the dock pill; drag the card in any direction to shrink it,
+ *   release to fly back into the pill or spring back (Video 02:01-02:07).
  */
 export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   presentation,
-  overlayProgress,
-  onDismiss,
+  layer,
+  origin,
+  isTop,
+  animateIn,
+  deferContent = false,
+  zIndex,
+  onGestureDismissed,
   children,
 }) => {
+  const { progress, coverage, coveredByPush, coveredByModal } = layer;
   const dragX = useMotionValue(0);
   const dragY = useMotionValue(0);
+  const dragShrink = useMotionValue(0);
   const dismissingRef = useRef(false);
+  const tracker = useVelocityTracker();
+  const [contentReady, setContentReady] = useState(!deferContent || isTop);
+  const onGestureDismissedRef = useRef(onGestureDismissed);
+  onGestureDismissedRef.current = onGestureDismissed;
 
-  // Edge swipe-back touch tracking (push mode)
-  const edgeTouchRef = useRef<{
-    startX: number;
-    startY: number;
-    startTime: number;
-    active: boolean;
-    lockedOut: boolean;
-  } | null>(null);
-
-  // Pull-down card shrink touch tracking (modal mode)
-  const pullTouchRef = useRef<{
-    startX: number;
-    startY: number;
-    startTime: number;
-    active: boolean;
-    lockedOut: boolean;
-  } | null>(null);
-
-  // Animate underlying progress smoothly on mount / unmount
-  useEffect(() => {
-    dismissingRef.current = false;
-    dragX.set(0);
-    dragY.set(0);
-    const controls = animate(overlayProgress, 1, NOTION_SPRINGS.iosPush);
-    return () => {
-      controls.stop();
-      animate(overlayProgress, 0, { duration: 0.22, ease: [0.22, 1, 0.36, 1] });
+  // Zoom geometry is captured once per layer; the viewport doesn't change mid-transition.
+  const geometryRef = useRef<{ vw: number; vh: number; ox: number; oy: number; s0: number } | null>(null);
+  if (!geometryRef.current) {
+    const vw = window.innerWidth || 390;
+    const vh = window.innerHeight || 844;
+    const o = origin || defaultModalOrigin();
+    geometryRef.current = {
+      vw,
+      vh,
+      ox: o.x + o.width / 2 - vw / 2,
+      oy: o.y + o.height / 2 - vh / 2,
+      s0: clamp(o.width / vw, 0.22, 0.92),
     };
-  }, [overlayProgress, dragX, dragY]);
+  }
 
-  // Modal pull-down visual transforms (Video 02:03-02:07)
-  const modalScale = useTransform(dragY, [0, 300], [1, 0.83]);
-  const modalRadius = useTransform(dragY, [0, 96], [0, 30]);
-  const modalY = useTransform(dragY, (v) => (v > 0 ? v * 0.82 : 0));
-
-  // Push edge-swipe handlers
-  const handlePushTouchStart = (e: React.TouchEvent) => {
-    if (presentation !== 'push' || dismissingRef.current || e.touches.length !== 1) return;
-    const t = e.touches[0];
-    // Left 38px edge zone matches native iOS interactivePopGestureRecognizer
-    if (t.clientX <= 38) {
-      edgeTouchRef.current = {
-        startX: t.clientX,
-        startY: t.clientY,
-        startTime: performance.now(),
-        active: false,
-        lockedOut: false,
-      };
-    } else {
-      edgeTouchRef.current = null;
+  useEffect(() => {
+    if (contentReady) return;
+    if (isTop) {
+      setContentReady(true);
+      return;
     }
+    const t = window.setTimeout(() => setContentReady(true), 420);
+    return () => window.clearTimeout(t);
+  }, [contentReady, isTop]);
+
+  useEffect(() => {
+    if (animateIn && progress.get() < 1) void presentLayer(layer, presentation);
+    // Mount-only: the entry decides once whether it animates in.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // coverage = how opaque this layer is for the one underneath.
+  useEffect(() => {
+    const update = () => {
+      const p = progress.get();
+      coverage.set(presentation === 'modal' ? p * (1 - dragShrink.get() * 0.85) : p);
+    };
+    update();
+    const u1 = progress.on('change', update);
+    const u2 = dragShrink.on('change', update);
+    return () => {
+      u1();
+      u2();
+    };
+  }, [progress, coverage, dragShrink, presentation]);
+
+  const scrimOpacity = useTransform([coveredByPush, coveredByModal], coveredScrimOpacity);
+
+  // ---- push ----
+  const pushX = useTransform(
+    [progress, coveredByPush],
+    ([p, c]: number[]) => `${(1 - p) * 100 - c * COVER_PARALLAX_PERCENT}%`
+  );
+
+  // ---- modal (zoom) ----
+  const g = geometryRef.current;
+  const modalX = useTransform(
+    [progress, dragX, coveredByPush],
+    ([p, dx, c]: number[]) => (1 - p) * g.ox + p * dx - (c * COVER_PARALLAX_PERCENT * g.vw) / 100
+  );
+  const modalY = useTransform([progress, dragY], ([p, dy]: number[]) => (1 - p) * g.oy + p * dy);
+  const modalScale = useTransform(
+    [progress, dragShrink],
+    ([p, k]: number[]) => (g.s0 + (1 - g.s0) * p) * (1 - k * p)
+  );
+  const modalOpacity = useTransform(progress, (p) => clamp(p / 0.28, 0, 1));
+  const modalRadius = useTransform(
+    [progress, dragShrink],
+    ([p, k]: number[]) => `${clamp((1 - p) * 5 + k * 10, 0, 1) * 42}px`
+  );
+
+  // ---- push: left-edge swipe-back ----
+  const edgeRef = useRef<{ startX: number; startY: number; active: boolean; lockedOut: boolean } | null>(null);
+
+  const onPushTouchStart = (e: React.TouchEvent) => {
+    // A second finger (or a lost touchend) must never leave the layer stuck half-way.
+    if (edgeRef.current?.active) onPushTouchEnd();
+    if (presentation !== 'push' || !isTop || dismissingRef.current || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (t.clientX > EDGE_ZONE_PX) {
+      edgeRef.current = null;
+      return;
+    }
+    edgeRef.current = { startX: t.clientX, startY: t.clientY, active: false, lockedOut: false };
+    tracker.reset(t.clientX, t.clientY);
   };
 
-  const handlePushTouchMove = (e: React.TouchEvent) => {
-    const st = edgeTouchRef.current;
+  const onPushTouchMove = (e: React.TouchEvent) => {
+    const st = edgeRef.current;
     if (!st || st.lockedOut || dismissingRef.current || e.touches.length !== 1) return;
     const t = e.touches[0];
     const dx = t.clientX - st.startX;
     const dy = t.clientY - st.startY;
-
+    tracker.add(t.clientX, t.clientY);
     if (!st.active) {
-      if (Math.abs(dy) > 12 && Math.abs(dy) > dx) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) > dx) {
         st.lockedOut = true;
         return;
       }
-      if (dx > 8 && dx > Math.abs(dy) * 1.15) {
+      if (dx > 6 && dx > Math.abs(dy) * 1.1) {
         st.active = true;
-      } else {
-        return;
-      }
+        progress.stop();
+      } else return;
     }
-
-    const clamped = Math.max(0, dx);
-    const width = window.innerWidth || 390;
-    dragX.set(clamped);
-    overlayProgress.set(Math.max(0, Math.min(1, 1 - clamped / width)));
+    progress.set(1 - clamp(dx, 0, g.vw) / g.vw);
   };
 
-  const handlePushTouchEnd = (e: React.TouchEvent) => {
-    const st = edgeTouchRef.current;
-    edgeTouchRef.current = null;
+  const onPushTouchEnd = () => {
+    const st = edgeRef.current;
+    edgeRef.current = null;
     if (!st || !st.active || dismissingRef.current) return;
-
-    const t = e.changedTouches[0];
-    const dx = Math.max(0, (t?.clientX ?? st.startX) - st.startX);
-    const elapsed = Math.max(16, performance.now() - st.startTime);
-    const velocityX = (dx / elapsed) * 1000;
-    const width = window.innerWidth || 390;
-
-    if (dx > width * 0.3 || velocityX > 460) {
+    const { vx } = tracker.velocity();
+    const travelled = 1 - progress.get();
+    const shouldDismiss = vx > 480 || (travelled > 0.33 && vx > -240);
+    if (shouldDismiss) {
       dismissingRef.current = true;
-      animate(overlayProgress, 0, { duration: 0.2, ease: [0.22, 1, 0.36, 1] });
-      animate(dragX, width, {
+      animate(progress, 0, {
         ...NOTION_SPRINGS.iosPush,
-        velocity: velocityX,
-        onComplete: () => onDismiss(),
+        velocity: -vx / g.vw,
+        restDelta: 0.002,
+        onComplete: () => onGestureDismissedRef.current(),
       });
     } else {
-      animate(dragX, 0, NOTION_SPRINGS.iosSnapBack);
-      animate(overlayProgress, 1, NOTION_SPRINGS.iosSnapBack);
+      animate(progress, 1, { ...NOTION_SPRINGS.iosSnapBack, velocity: -vx / g.vw });
     }
   };
 
-  // Modal pull-down handlers (passed to AiChatPanel header / top boundary)
+  // ---- modal: free-direction pull to shrink ----
+  const pullRef = useRef<{ startX: number; startY: number; active: boolean; lockedOut: boolean } | null>(null);
+
+  const settlePull = () => {
+    const st = pullRef.current;
+    pullRef.current = null;
+    if (!st || !st.active || dismissingRef.current) return;
+    const { vy } = tracker.velocity();
+    const pulled = dragY.get();
+    if (vy > 560 || (pulled > 96 && vy > -200)) {
+      dismissingRef.current = true;
+      animate(progress, 0, {
+        ...NOTION_SPRINGS.iosZoom,
+        velocity: -Math.max(0, vy) / g.vh,
+        restDelta: 0.002,
+        onComplete: () => onGestureDismissedRef.current(),
+      });
+    } else {
+      animate(dragX, 0, NOTION_SPRINGS.iosZoomSnapBack);
+      animate(dragY, 0, NOTION_SPRINGS.iosZoomSnapBack);
+      animate(dragShrink, 0, NOTION_SPRINGS.iosZoomSnapBack);
+    }
+  };
+
   const modalPullHandlers: ModalPullHandlers = {
     onTouchStart: (e) => {
-      if (presentation !== 'modal' || dismissingRef.current || e.touches.length !== 1) return;
+      if (pullRef.current?.active) settlePull();
+      if (presentation !== 'modal' || !isTop || dismissingRef.current || e.touches.length !== 1) return;
       const t = e.touches[0];
-      pullTouchRef.current = {
-        startX: t.clientX,
-        startY: t.clientY,
-        startTime: performance.now(),
-        active: false,
-        lockedOut: false,
-      };
+      pullRef.current = { startX: t.clientX, startY: t.clientY, active: false, lockedOut: false };
+      tracker.reset(t.clientX, t.clientY);
     },
     onTouchMove: (e) => {
-      const st = pullTouchRef.current;
+      const st = pullRef.current;
       if (!st || st.lockedOut || dismissingRef.current || e.touches.length !== 1) return;
       const t = e.touches[0];
       const dx = t.clientX - st.startX;
       const dy = t.clientY - st.startY;
-
+      tracker.add(t.clientX, t.clientY);
       if (!st.active) {
         if (Math.abs(dx) > 14 && Math.abs(dx) > dy) {
           st.lockedOut = true;
           return;
         }
-        if (dy > 8 && dy > Math.abs(dx) * 1.1) {
+        if (dy > 7 && dy > Math.abs(dx) * 1.05) {
           st.active = true;
-        } else {
-          return;
-        }
+          dragX.stop();
+          dragY.stop();
+          dragShrink.stop();
+        } else return;
       }
-
-      const clamped = Math.max(0, dy);
-      dragY.set(clamped);
-      overlayProgress.set(Math.max(0, Math.min(1, 1 - clamped / 320)));
+      const down = Math.max(0, dy);
+      dragX.set(dx * 0.9);
+      dragY.set(down * 0.82 + Math.min(0, dy) * 0.12);
+      dragShrink.set(Math.min(0.62, (down / g.vh) * 0.85));
     },
-    onTouchEnd: (e) => {
-      const st = pullTouchRef.current;
-      pullTouchRef.current = null;
-      if (!st || !st.active || dismissingRef.current) return;
-
-      const t = e.changedTouches[0];
-      const dy = Math.max(0, (t?.clientY ?? st.startY) - st.startY);
-      const elapsed = Math.max(16, performance.now() - st.startTime);
-      const velocityY = (dy / elapsed) * 1000;
-
-      if (dy > 110 || velocityY > 520) {
-        dismissingRef.current = true;
-        const height = window.innerHeight || 844;
-        animate(overlayProgress, 0, { duration: 0.22, ease: [0.22, 1, 0.36, 1] });
-        animate(dragY, height * 0.65, {
-          ...NOTION_SPRINGS.iosSheet,
-          velocity: velocityY,
-          onComplete: () => onDismiss(),
-        });
-      } else {
-        animate(dragY, 0, NOTION_SPRINGS.iosSheet);
-        animate(overlayProgress, 1, NOTION_SPRINGS.iosSheet);
-      }
-    },
+    onTouchEnd: settlePull,
+    onTouchCancel: settlePull,
   };
+
+  const scrim = (
+    <motion.div
+      aria-hidden="true"
+      style={{ opacity: scrimOpacity }}
+      className="pointer-events-none absolute inset-0 z-[70] bg-black"
+    />
+  );
+
+  const content = contentReady ? children(modalPullHandlers) : null;
 
   if (presentation === 'modal') {
     return (
       <motion.div
-        initial={{ y: '100%', scale: 0.94, borderRadius: 28 }}
-        animate={{ y: 0, scale: 1, borderRadius: 0 }}
-        exit={{ y: '100%', scale: 0.92, borderRadius: 28, opacity: 0.85 }}
-        transition={NOTION_SPRINGS.iosSheet}
+        inert={!isTop}
         style={{
+          zIndex,
           height: 'var(--app-height, 100dvh)',
+          x: modalX,
           y: modalY,
           scale: modalScale,
+          opacity: modalOpacity,
           borderRadius: modalRadius,
         }}
-        className="fixed inset-0 z-40 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] shadow-[0_18px_56px_rgba(0,0,0,0.22)] will-change-transform origin-bottom"
+        className="fixed inset-x-0 top-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] shadow-[0_24px_64px_rgba(0,0,0,0.20)] will-change-transform"
       >
-        {children(modalPullHandlers)}
+        {content}
+        {scrim}
       </motion.div>
     );
   }
 
   return (
     <motion.div
-      initial={{ x: '100%' }}
-      animate={{ x: 0 }}
-      exit={{ x: '100%' }}
-      transition={NOTION_SPRINGS.iosPush}
-      onTouchStart={handlePushTouchStart}
-      onTouchMove={handlePushTouchMove}
-      onTouchEnd={handlePushTouchEnd}
-      onTouchCancel={handlePushTouchEnd}
-      style={{
-        height: 'var(--app-height, 100dvh)',
-        x: dragX,
-      }}
-      className="fixed inset-0 z-40 flex flex-col bg-[#FFFFFF] dark:bg-[#191919] shadow-[-12px_0_32px_rgba(0,0,0,0.16)] dark:shadow-[-12px_0_36px_rgba(0,0,0,0.48)] will-change-transform"
+      inert={!isTop}
+      onTouchStart={onPushTouchStart}
+      onTouchMove={onPushTouchMove}
+      onTouchEnd={onPushTouchEnd}
+      onTouchCancel={onPushTouchEnd}
+      style={{ zIndex, height: 'var(--app-height, 100dvh)', x: pushX }}
+      className="fixed inset-x-0 top-0 flex flex-col bg-[#FFFFFF] dark:bg-[#191919] shadow-[-10px_0_30px_rgba(0,0,0,0.14)] dark:shadow-[-12px_0_36px_rgba(0,0,0,0.5)] will-change-transform"
     >
-      {children(modalPullHandlers)}
+      {content}
+      {scrim}
     </motion.div>
   );
 };
