@@ -54,15 +54,17 @@ async function update<T>(key: string, change: (previous: T | undefined) => T): P
 
 const read = <T>(key: string): Promise<T | undefined> => transact('readonly', (store) => store.get(key));
 const write = (key: string, value: unknown) => transact('readwrite', (store) => store.put(value, key));
+const remove = (key: string) => transact('readwrite', (store) => store.delete(key));
 const readCache = <T>(key: string) => read<T>(key).catch(() => undefined);
 
 export const offlineStore = {
-  read, write, update,
+  read, write, update, remove,
   keys: (prefix: string) => transact('readonly', (store) => store.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
   getBootstrap: () => readCache<BootstrapPayload>('bootstrap'),
   setBootstrap: (payload: BootstrapPayload) => write('bootstrap', payload).catch(() => undefined),
   getThread: (threadId: string) => readCache<ChatThreadWithMessages>('thread:' + threadId),
   setThread: (thread: ChatThreadWithMessages) => write('thread:' + thread.id, thread).catch(() => undefined),
+  removeThread: (threadId: string) => remove('thread:' + threadId).catch(() => undefined),
   async clearPrivate() {
     cacheGeneration += 1;
     const db = await open();

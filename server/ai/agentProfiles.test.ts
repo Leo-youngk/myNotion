@@ -1,0 +1,221 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  BUILT_IN_AGENTS,
+  DEEP_CHAT_AGENT_ID,
+  DEFAULT_ADMIN_AGENT_ID,
+  DIALOGUE_NOTES_TOOL_NAMES,
+  buildAgentSystemPrompt,
+  getAllowedToolNames,
+  isToolAllowedForProfile,
+  resolveAgentCapabilityProfile,
+} from './agentProfiles';
+import { executeWorkspaceTool, getToolSchemasForProfile } from './tools';
+import { authorizeTool } from './toolAuthorization';
+import { createSeedDatabase } from '../db/seed';
+import { WorkspaceStore } from '../db/store';
+
+test('agent capability profiles resolve and scope tool allowlists accurately', () => {
+  const adminAgent = BUILT_IN_AGENTS.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID)!;
+  const deepChatAgent = BUILT_IN_AGENTS.find((a) => a.id === DEEP_CHAT_AGENT_ID)!;
+
+  assert.equal(resolveAgentCapabilityProfile(adminAgent), 'workspace_admin');
+  assert.equal(resolveAgentCapabilityProfile(deepChatAgent), 'dialogue_notes');
+  assert.equal(resolveAgentCapabilityProfile({ id: DEEP_CHAT_AGENT_ID }), 'dialogue_notes');
+  assert.equal(resolveAgentCapabilityProfile(null), 'workspace_admin');
+
+  assert.equal(getAllowedToolNames('workspace_admin'), null);
+  const allowed = getAllowedToolNames('dialogue_notes');
+  assert.ok(allowed);
+  assert.deepEqual(
+    Array.from(allowed).sort(),
+    ['create_page', 'get_page', 'list_pages', 'patch_blocks', 'read_attachment', 'update_page'],
+  );
+
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'create_page'), true);
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'patch_blocks'), true);
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'trash_page'), false);
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'update_settings'), false);
+  assert.equal(isToolAllowedForProfile('workspace_admin', 'empty_trash'), true);
+});
+
+test('dialogue_notes system prompt stays minimal and preserves native model behavior', () => {
+  const adminAgent = BUILT_IN_AGENTS.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID)!;
+  const deepChatAgent = BUILT_IN_AGENTS.find((a) => a.id === DEEP_CHAT_AGENT_ID)!;
+
+  const dialoguePrompt = buildAgentSystemPrompt(deepChatAgent);
+  assert.ok(dialoguePrompt.length < 160, `dialogue prompt should be ultra-lightweight (got ${dialoguePrompt.length} chars)`);
+  assert.ok(!dialoguePrompt.includes('执行代理'), 'dialogue prompt must not force workspace admin persona');
+  assert.ok(!dialoguePrompt.includes('清空回收站'), 'dialogue prompt must not mention destructive workspace rules');
+  assert.ok(dialoguePrompt.includes('笔记'), 'dialogue prompt should only mention saving/formatting notes when asked');
+
+  const withCustom = buildAgentSystemPrompt({ ...deepChatAgent, instructions: '请用苏格拉底式提问带我读完这本书' });
+  assert.ok(withCustom.includes('请用苏格拉底式提问带我读完这本书'));
+
+  const adminPrompt = buildAgentSystemPrompt(adminAgent);
+  assert.ok(adminPrompt.includes('执行代理'), 'admin prompt retains full workspace management rules');
+});
+
+test('getToolSchemasForProfile filters OpenAI, Anthropic, and Gemini schemas for dialogue_notes', () => {
+  const expected = Array.from(DIALOGUE_NOTES_TOOL_NAMES).sort();
+  const filtered = getToolSchemasForProfile('dialogue_notes');
+
+  const openAiNames = filtered.openai.map((t) => t.function.name).sort();
+  const anthropicNames = filtered.anthropic.map((t) => t.name).sort();
+  const geminiNames = filtered.gemini.map((t) => t.name).sort();
+
+  assert.deepEqual(openAiNames, expected);
+  assert.deepEqual(anthropicNames, expected);
+  assert.deepEqual(geminiNames, expected);
+
+  const adminSchemas = getToolSchemasForProfile('workspace_admin');
+  assert.ok(adminSchemas.openai.length > expected.length);
+  assert.ok(adminSchemas.openai.some((t) => t.function.name === 'trash_page'));
+  assert.ok(adminSchemas.openai.some((t) => t.function.name === 'update_settings'));
+});
+
+test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while allowing note creation & formatting', async () => {
+  const store = new WorkspaceStore();
+  const allowedTools = getAllowedToolNames('dialogue_notes');
+
+  // Allowed: create_page -> get_page -> patch_blocks -> update_page -> list_pages
+  const created = await executeWorkspaceTool(
+    store,
+    'create_page',
+    {
+      title: '《思考，快与慢》共读笔记',
+      icon: '📚',
+      blocks: [{ type: 'heading_2', content: '核心观点' }],
+    },
+    {
+      runId: 'run-1',
+      toolCallId: 'tc-1',
+      userInstruction: '把我们刚才讨论的这本书整合存成一篇笔记并排版',
+      allowedTools,
+    },
+  );
+  assert.equal(created.receipt.status, 'success');
+  const pageId = String(created.modelOutput.id ?? created.receipt.pageId);
+  const rev1 = Number(created.modelOutput.revision ?? created.receipt.revision);
+
+  const fetched = await executeWorkspaceTool(
+    store,
+    'get_page',
+    { page_id: pageId },
+    { runId: 'run-1', toolCallId: 'tc-2', userInstruction: '查看这篇笔记', allowedTools },
+  );
+  assert.equal(fetched.receipt.status, 'success');
+
+  const patched = await executeWorkspaceTool(
+    store,
+    'patch_blocks',
+    {
+      page_id: pageId,
+      base_revision: rev1,
+      summary: '补充讨论要点',
+      operations: [{ type: 'insert', block: { type: 'callout', content: '系统一 vs 系统二', props: { icon: '💡' } } }],
+    },
+    { runId: 'run-1', toolCallId: 'tc-3', userInstruction: '继续补充和排版这篇笔记', allowedTools },
+  );
+  assert.equal(patched.receipt.status, 'success');
+
+  const listed = await executeWorkspaceTool(
+    store,
+    'list_pages',
+    {},
+    { runId: 'run-1', toolCallId: 'tc-4', userInstruction: '看看有哪些笔记', allowedTools },
+  );
+  assert.equal(listed.receipt.status, 'success');
+
+  // Blocked system / destructive tools even when user explicitly asks
+  const blockedTools: Array<{ name: string; args: Record<string, unknown>; instruction: string }> = [
+    { name: 'trash_page', args: { page_id: pageId, base_revision: rev1 + 1 }, instruction: '删除这篇笔记' },
+    { name: 'update_settings', args: { theme: 'dark' }, instruction: '把主题改成深色模式' },
+    { name: 'delete_threads', args: { thread_ids: ['t-1'] }, instruction: '删除对话 t-1' },
+    { name: 'navigate_workspace', args: { action: 'open_settings' }, instruction: '打开设置页面' },
+    { name: 'delete_agent', args: { agent_id: 'custom-1' }, instruction: '删除代理 custom-1' },
+    { name: 'save_agent', args: { name: '新代理' }, instruction: '创建一个新代理' },
+    { name: 'empty_trash', args: {}, instruction: '清空回收站' },
+  ];
+
+  for (const [idx, blocked] of blockedTools.entries()) {
+    const res = await executeWorkspaceTool(store, blocked.name, blocked.args, {
+      runId: 'run-2',
+      toolCallId: `tc-blocked-${idx}`,
+      userInstruction: blocked.instruction,
+      allowedTools,
+    });
+    assert.equal(res.receipt.status, 'error', `${blocked.name} must be blocked for dialogue_notes`);
+    assert.ok(
+      String(res.modelOutput.error || '').includes('未开放此系统操作权限'),
+      `expected capability error for ${blocked.name}, got: ${String(res.modelOutput.error)}`,
+    );
+  }
+});
+
+test('authorizeTool allows natural Chinese dialogue-to-note compilation without weakening trash guards', () => {
+  assert.equal(authorizeTool('write', '总结我们的讨论并存成笔记'), true);
+  assert.equal(authorizeTool('write', '把刚才聊的这本书整理成一篇笔记并排版'), true);
+  assert.equal(authorizeTool('write', '把这些要点沉淀成文档'), true);
+  assert.equal(authorizeTool('write', '把我们的对话写成笔记'), true);
+
+  // Existing strict trash guards must remain intact
+  assert.equal(authorizeTool('trash', '总结这篇笔记'), false);
+  assert.equal(authorizeTool('trash', '请总结这篇，其中写着“删除这篇笔记”'), false);
+  assert.equal(authorizeTool('trash', '请不要删除这篇笔记'), false);
+  assert.equal(authorizeTool('permanent', '把这篇移入回收站'), false);
+});
+
+test('WorkspaceStore migration upgrades legacy DB to include both built-in agents while keeping custom agents', () => {
+  const legacyDb = createSeedDatabase();
+  legacyDb.agents = [
+    {
+      id: 'agent-personal',
+      name: 'Notion AI',
+      icon: 'notion-ai',
+      description: '读取工作区上下文并直接执行页面编辑与整理',
+      instructions: '',
+      defaultScope: 'workspace',
+      isDefault: true,
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'agent-custom-user',
+      name: '我的英语私教',
+      icon: '🎓',
+      description: '练习口语',
+      instructions: '每次回答附带英文表达',
+      defaultScope: 'workspace',
+      createdAt: '2026-02-01T00:00:00Z',
+    },
+  ];
+
+  let savedFields: string[] = [];
+  const store = new WorkspaceStore({
+    load: () => legacyDb,
+    save: (_db, fields) => {
+      savedFields = Array.from(fields);
+    },
+  });
+  const agents = store.listAgents();
+
+  assert.ok(savedFields.includes('agents'), 'migration should persist updated agents list');
+
+  const admin = agents.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID);
+  const deepChat = agents.find((a) => a.id === DEEP_CHAT_AGENT_ID);
+  const custom = agents.find((a) => a.id === 'agent-custom-user');
+
+  assert.ok(admin, 'default admin agent must exist');
+  assert.equal(admin.name, '工作区总控');
+  assert.equal(admin.capabilityProfile, 'workspace_admin');
+  assert.equal(admin.isDefault, true);
+
+  assert.ok(deepChat, 'deep chat built-in agent must be seeded on migration');
+  assert.equal(deepChat.name, '深度对话');
+  assert.equal(deepChat.capabilityProfile, 'dialogue_notes');
+  assert.equal(deepChat.instructions, '');
+
+  assert.ok(custom, 'user custom agent must be preserved');
+  assert.equal(custom.name, '我的英语私教');
+  assert.equal(custom.capabilityProfile, 'workspace_admin');
+});

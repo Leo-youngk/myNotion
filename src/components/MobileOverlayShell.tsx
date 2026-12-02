@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { animate, motion, motionValue, useMotionValue, useTransform, type MotionValue } from 'motion/react';
 import { NOTION_SPRINGS } from '../lib/motion';
-import { getViewportRect } from '../lib/viewport';
+import { computeDockBottomPx, getViewportRect } from '../lib/viewport';
 
 export interface ModalPullHandlers {
   onTouchStart: (e: React.TouchEvent) => void;
@@ -116,7 +116,7 @@ function useVelocityTracker() {
 
 function defaultModalOrigin(vw: number, vh: number, safeBottom: number): RectLike {
   const side = 16 + 48 + 10;
-  const dockBottom = Math.max(12, safeBottom - 14);
+  const dockBottom = computeDockBottomPx(safeBottom, false);
   return { x: side, y: vh - dockBottom - 48, width: Math.max(120, vw - side * 2), height: 48 };
 }
 
@@ -145,14 +145,13 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   onGestureDismissedRef.current = onGestureDismissed;
 
   // Measure true full-screen rect via getViewportRect() so iOS Standalone PWA never misaligns zoom targets.
-  const geometryRef = useRef<{ vw: number; vh: number; top: number; ox: number; oy: number; s0: number } | null>(null);
-  if (!geometryRef.current) {
+  const computeGeometry = () => {
     const vp = getViewportRect();
     const vw = vp.width;
     const vh = vp.height;
-    const top = presentation === 'modal' ? Math.max(14, vp.safeTop + 4) : 0;
+    const top = presentation === 'modal' ? Math.max(12, vp.safeTop + 4) : 0;
     const o = origin || defaultModalOrigin(vw, vh, vp.safeBottom);
-    geometryRef.current = {
+    return {
       vw,
       vh,
       top,
@@ -160,7 +159,21 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       oy: o.y + o.height / 2 - (top + (vh - top) / 2),
       s0: clamp(o.width / vw, 0.24, 0.92),
     };
+  };
+
+  const geometryRef = useRef<{ vw: number; vh: number; top: number; ox: number; oy: number; s0: number } | null>(null);
+  if (!geometryRef.current) {
+    geometryRef.current = computeGeometry();
   }
+
+  useEffect(() => {
+    const onResize = () => {
+      geometryRef.current = computeGeometry();
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presentation, origin]);
 
   useEffect(() => {
     if (animateIn && progress.get() < 1) void presentLayer(layer, presentation);
@@ -188,24 +201,22 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     const offset = (1 - p) * 100 - c * COVER_PARALLAX_PERCENT;
     return Math.abs(offset) < 0.001 ? 0 : offset + '%';
   });
+  const pushScale = useTransform(coveredByModal, (v) => 1 - v * 0.05);
 
   // ---- modal (zoom) ----
-  const g = geometryRef.current;
-  const modalX = useTransform(
-    [progress, dragX, coveredByPush],
-    ([p, dx, c]: number[]) => (1 - p) * g.ox + p * dx - (c * COVER_PARALLAX_PERCENT * g.vw) / 100
-  );
-  const modalY = useTransform([progress, dragY], ([p, dy]: number[]) => (1 - p) * g.oy + p * dy);
-  const modalScale = useTransform(
-    [progress, dragShrink],
-    ([p, k]: number[]) => (g.s0 + (1 - g.s0) * p) * (1 - k * p)
-  );
-  const modalOpacity = useTransform(progress, (p) => clamp(p / 0.26, 0, 1));
-  const modalRadius = useTransform([progress, dragShrink], ([p, k]: number[]) => {
-    const r = clamp((1 - p) * 5 + k * 10, 0, 1) * 42;
-    const t = Math.max(SHEET_RADIUS, r);
-    return `${t}px ${t}px ${r}px ${r}px`;
+  const modalX = useTransform([progress, dragX, coveredByPush], ([p, dx, c]: number[]) => {
+    const g = geometryRef.current!;
+    return (1 - p) * g.ox + p * dx - (c * COVER_PARALLAX_PERCENT * g.vw) / 100;
   });
+  const modalY = useTransform([progress, dragY], ([p, dy]: number[]) => {
+    const g = geometryRef.current!;
+    return (1 - p) * g.oy + p * dy;
+  });
+  const modalScale = useTransform([progress, dragShrink], ([p, k]: number[]) => {
+    const g = geometryRef.current!;
+    return (g.s0 + (1 - g.s0) * p) * (1 - k * p);
+  });
+  const modalOpacity = useTransform(progress, (p) => clamp(p / 0.22, 0, 1));
 
   // ---- push: left-edge swipe-back ----
   const edgeRef = useRef<{ startX: number; startY: number; active: boolean; lockedOut: boolean } | null>(null);
@@ -242,13 +253,15 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         progress.stop();
       } else return;
     }
-    progress.set(1 - clamp(dx, 0, g.vw) / g.vw);
+    const vw = geometryRef.current!.vw;
+    progress.set(1 - clamp(dx, 0, vw) / vw);
   };
 
   const onPushTouchEnd = () => {
     const st = edgeRef.current;
     edgeRef.current = null;
     if (!st || !st.active || dismissingRef.current) return;
+    const vw = geometryRef.current!.vw;
     const { vx } = tracker.velocity();
     const travelled = 1 - progress.get();
     const shouldDismiss = vx > 460 || (travelled > 0.32 && vx > -220);
@@ -256,12 +269,12 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       dismissingRef.current = true;
       animate(progress, 0, {
         ...NOTION_SPRINGS.iosPush,
-        velocity: -vx / g.vw,
+        velocity: -vx / vw,
         restDelta: 0.002,
         onComplete: () => onGestureDismissedRef.current(),
       });
     } else {
-      animate(progress, 1, { ...NOTION_SPRINGS.iosSnapBack, velocity: -vx / g.vw });
+      animate(progress, 1, { ...NOTION_SPRINGS.iosSnapBack, velocity: -vx / vw });
     }
   };
 
@@ -274,11 +287,12 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     if (!st || !st.active || dismissingRef.current) return;
     const { vy } = tracker.velocity();
     const pulled = dragY.get();
+    const vh = geometryRef.current!.vh;
     if (vy > 520 || (pulled > 92 && vy > -200)) {
       dismissingRef.current = true;
       animate(progress, 0, {
         ...NOTION_SPRINGS.iosZoom,
-        velocity: -Math.max(0, vy) / g.vh,
+        velocity: -Math.max(0, vy) / vh,
         restDelta: 0.002,
         onComplete: () => onGestureDismissedRef.current(),
       });
@@ -317,9 +331,10 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         } else return;
       }
       const down = Math.max(0, dy);
+      const vh = geometryRef.current!.vh;
       dragX.set(dx * 0.9);
       dragY.set(down * 0.82 + Math.min(0, dy) * 0.12);
-      dragShrink.set(Math.min(0.62, (down / g.vh) * 0.85));
+      dragShrink.set(Math.min(0.62, (down / vh) * 0.85));
     },
     onTouchEnd: settlePull,
     onTouchCancel: () => {
@@ -354,10 +369,11 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
           y: modalY,
           scale: modalScale,
           opacity: modalOpacity,
-          borderRadius: modalRadius,
+          borderTopLeftRadius: `${SHEET_RADIUS}px`,
+          borderTopRightRadius: `${SHEET_RADIUS}px`,
           ['--safe-top' as string]: `${SHEET_CONTENT_INSET}px`,
         }}
-        className="absolute inset-x-0 flex flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#191919] ring-1 ring-black/[0.06] dark:ring-white/[0.09] shadow-[0_-4px_32px_rgba(0,0,0,0.14),0_24px_64px_rgba(0,0,0,0.22)]"
+        className="absolute inset-x-0 flex flex-col overflow-hidden will-change-transform bg-[#FFFFFF] dark:bg-[#191919] ring-1 ring-black/[0.06] dark:ring-white/[0.09] shadow-[0_-2px_20px_rgba(0,0,0,0.12)]"
       >
         {/* Subtle iOS sheet drag indicator */}
         <div
@@ -384,8 +400,8 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         edgeRef.current = null;
         animate(progress, 1, NOTION_SPRINGS.iosSnapBack);
       }}
-      style={{ zIndex, height: '100%', x: pushX }}
-      className="absolute inset-x-0 top-0 flex flex-col bg-[#FFFFFF] dark:bg-[#191919] border-l border-black/[0.05] dark:border-white/[0.06] shadow-[-12px_0_34px_rgba(0,0,0,0.12)] dark:shadow-[-14px_0_40px_rgba(0,0,0,0.52)]"
+      style={{ zIndex, height: '100%', x: pushX, scale: pushScale }}
+      className="absolute inset-x-0 top-0 flex flex-col overflow-hidden origin-top will-change-transform bg-[#FFFFFF] dark:bg-[#191919] border-l border-black/[0.05] dark:border-white/[0.06] shadow-[-6px_0_18px_rgba(0,0,0,0.09)] dark:shadow-[-8px_0_22px_rgba(0,0,0,0.38)]"
     >
       {content}
       {scrim}

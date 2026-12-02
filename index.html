@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="mynotion-release" content="2.1.0" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>Notion 个人 AI 工作台</title>
     <meta name="description" content="个人 AI 知识工作台 — 高度复刻 Notion iOS 界面与交互体验，支持无限层级块编辑、全栈持久化与可执行页面读写工具的个人 AI Agent。" />
     <meta property="og:title" content="Notion 个人 AI 工作台" />
@@ -25,6 +25,36 @@
           document.documentElement.classList.toggle('dark', isDark);
           var meta = document.getElementById('mynotion-theme-color');
           if (meta) meta.setAttribute('content', isDark ? '#191919' : '#F9F9F8');
+          var fontMap = {
+            system: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei", sans-serif',
+            rounded: 'ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "PingFang SC", -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif',
+            serif: 'ui-serif, "New York", "Songti SC", "STSong", Georgia, "Noto Serif SC", "SimSun", serif',
+            kaiti: '"Baskerville", "Kaiti SC", "STKaiti", "KaiTi", "Songti SC", Georgia, serif',
+            mono: 'ui-monospace, "SF Mono", "SFMono-Regular", Menlo, "PingFang SC", Consolas, monospace'
+          };
+          var sizeMap = { sm: '0.9', md: '1', lg: '1.12', xl: '1.24' };
+          var savedFont = localStorage.getItem('notion_pwa_font_family') || 'system';
+          var savedSize = localStorage.getItem('notion_pwa_font_size') || 'md';
+          if (fontMap[savedFont]) {
+            document.documentElement.dataset.fontFamily = savedFont;
+            document.documentElement.style.setProperty('--app-font-family', fontMap[savedFont]);
+          }
+          if (sizeMap[savedSize]) {
+            document.documentElement.dataset.fontSize = savedSize;
+            document.documentElement.style.setProperty('--font-scale', sizeMap[savedSize]);
+          }
+          var ua = navigator.userAgent || '';
+          var isIPhone = /iPhone|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 2 && Math.min(screen.width, screen.height) < 500);
+          var standalone = Boolean(navigator.standalone) || Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+          var longSide = Math.max(screen.width, screen.height);
+          var shortSide = Math.min(screen.width, screen.height);
+          var portrait = window.innerHeight >= window.innerWidth;
+          if (isIPhone && standalone && portrait && longSide >= 812) {
+            var isDynamicIsland = longSide === 852 || longSide === 874 || longSide === 932 || longSide === 956 || (longSide >= 852 && shortSide >= 393 && longSide !== 896 && longSide !== 926);
+            var minTop = isDynamicIsland ? (longSide === 874 || longSide >= 956 ? 62 : 59) : 47;
+            document.documentElement.style.setProperty('--safe-top-fallback', minTop + 'px');
+            document.documentElement.style.setProperty('--safe-bottom-fallback', '34px');
+          }
         } catch (e) {}
       })();
     </script>

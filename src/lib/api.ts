@@ -1,4 +1,5 @@
 import type {
+  AgentCapabilityProfile,
   AgentRunEvent,
   AiRunSnapshot,
   AttachmentRecord,
@@ -228,6 +229,7 @@ export const api = {
     description: string;
     instructions: string;
     defaultScope: 'workspace' | 'page';
+    capabilityProfile?: AgentCapabilityProfile;
   }) =>
     requestJson<{ agent: PersonalAgent; agents: PersonalAgent[] }>('/api/agents', {
       method: 'POST',

@@ -13,6 +13,8 @@ import type {
   ThemePreference,
 } from '../../src/types/workspace';
 
+import { BUILT_IN_AGENTS } from '../ai/agentProfiles';
+
 export interface ModelSetup {
   contextWindow?: number;
   maxOutput?: number;
@@ -59,11 +61,7 @@ export function createSeedDatabase(): WorkspaceDatabase {
     revisions: [],
     threads: [],
     messages: [],
-    agents: [
-      { id: 'agent-personal', name: 'Notion AI', icon: 'notion-ai', description: '个人知识工作区助手', instructions: '按用户指令整理、查找和编辑工作区。', defaultScope: 'workspace', isDefault: true, createdAt: '2026-12-02T00:00:00Z' },
-      { id: 'agent-writing', name: '写作助手', icon: '✍️', description: '起草与润色', instructions: '保留原文意图和结构，按用户要求写作与编辑。', defaultScope: 'page', createdAt: '2026-12-02T00:00:00Z' },
-      { id: 'agent-research', name: '研究助手', icon: '🔎', description: '检索与整理资料', instructions: '检索和引用工作区资料，明确区分资料与判断。', defaultScope: 'workspace', createdAt: '2026-12-02T00:00:00Z' },
-    ],
+    agents: BUILT_IN_AGENTS.map((agent) => ({ ...agent })),
     attachments: [],
     recent: [],
     appliedOps: {},

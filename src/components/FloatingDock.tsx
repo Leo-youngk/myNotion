@@ -22,7 +22,7 @@ export function rectOf(el: Element): RectLike {
 
 /**
  * Native Notion iOS 26 floating 3-piece Liquid Glass dock.
- * Powered by bilalgursen/liquid-glass WebGL2 refracting lenses with spring & gel-pull physics,
+ * Crisp CSS Liquid Glass + spring & gel-pull touch physics via glassPress.ts,
  * seated snugly above the Home Indicator via --dock-bottom (eliminating bottom safe-area dead space).
  */
 export const FloatingDock = memo(function FloatingDock({
@@ -43,7 +43,7 @@ export const FloatingDock = memo(function FloatingDock({
           animate={{ y: 0, opacity: 1, scale: 1 }}
           exit={{ y: 18, opacity: 0, scale: 0.96 }}
           transition={NOTION_SPRINGS.dock}
-          className="notion-bottom-fade notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-5 px-4 sm:px-5 flex items-center gap-2.5"
+          className="notion-bottom-fade notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-4 px-4 sm:px-5 flex items-center gap-2.5"
           style={{ paddingBottom: 'var(--dock-bottom)' }}
         >
           <NotionGlassButton

@@ -70,14 +70,14 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            className="absolute inset-0 bg-black/36 dark:bg-black/55 backdrop-blur-[2px]"
+            transition={{ duration: 0.16 }}
+            className="absolute inset-0 bg-black/38 dark:bg-black/58"
             onClick={onClose}
           />
           <motion.div
-            initial={{ y: '100%', opacity: 0.9 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: '100%', opacity: 0.78 }}
+            initial={{ y: 42, scale: 0.96, opacity: 0.92 }}
+            animate={{ y: 0, scale: 1, opacity: 1 }}
+            exit={{ y: 48, scale: 0.96, opacity: 0 }}
             transition={NOTION_SPRINGS.actionSheet}
             drag="y"
             dragListener={false}
@@ -85,7 +85,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
             dragConstraints={{ top: 0, bottom: 0 }}
             dragElastic={{ top: 0.04, bottom: 0.38 }}
             onDragEnd={handleDragEnd}
-            className={`relative z-10 w-full ${maxWidthClass} max-h-[85%] flex flex-col rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF]/98 dark:bg-[#252523]/98 backdrop-blur-2xl border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
+            className={`relative z-10 w-full ${maxWidthClass} max-h-[85%] flex flex-col will-change-transform rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF] dark:bg-[#252523] border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
             style={{ paddingBottom: 'var(--sheet-bottom)' }}
           >
             {/* Mobile iOS drag grabber */}
@@ -112,6 +112,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
                 </div>
                 <button
                   type="button"
+                  data-glass-press="subtle"
                   onClick={onClose}
                   aria-label="关闭弹窗"
                   className="notion-press shrink-0 w-8 h-8 rounded-full bg-black/[0.045] dark:bg-white/[0.07] flex items-center justify-center text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.08] dark:hover:bg-white/[0.12]"
@@ -121,7 +122,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
               </div>
             )}
 
-            <div className="notion-scroll flex-1 px-2 py-2">{children}</div>
+            <div className="notion-scroll notion-sheet-stagger flex-1 px-2 py-2">{children}</div>
           </motion.div>
         </div>
       )}

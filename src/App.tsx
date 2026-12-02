@@ -1,5 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion, MotionConfig, useMotionValue, useTransform } from 'motion/react';
+import { animate, AnimatePresence, motion, MotionConfig, useMotionValue, useTransform } from 'motion/react';
 import type {
   BootstrapPayload,
   ChatThread,
@@ -12,6 +12,7 @@ import type {
 import { api } from './lib/api';
 import { offlineStore } from './lib/offlineStore';
 import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
+import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCache';
 import { blocksToMarkdown } from './lib/workspaceLogic';
 import { applyWorkspaceEvents } from './lib/workspaceEvents';
 import { NOTION_SPRINGS } from './lib/motion';
@@ -110,7 +111,9 @@ const tabPath = (tab: MainTab) => (tab === 'home' ? '/' : '/chats');
 function sameRoute(a: OverlayRoute, b: OverlayRoute): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === 'page' && b.kind === 'page') return a.pageId === b.pageId;
-  if (a.kind === 'chat' && b.kind === 'chat') return a.threadId === b.threadId;
+  if (a.kind === 'chat' && b.kind === 'chat') {
+    return a.threadId === b.threadId && (a.threadId !== null || a.agentId === b.agentId);
+  }
   return true;
 }
 
@@ -124,6 +127,8 @@ function applyThemeToDocument(theme: ThemePreference) {
     theme === 'dark' ||
     (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.classList.toggle('dark', isDark);
+  const meta = document.getElementById('mynotion-theme-color');
+  if (meta) meta.setAttribute('content', isDark ? '#191919' : '#F9F9F8');
   try {
     localStorage.setItem('notion_pwa_theme', theme);
   } catch {
@@ -179,6 +184,7 @@ export default function App() {
   const [openTrashOnSettings, setOpenTrashOnSettings] = useState(false);
   const toastTimer = useRef<number | null>(null);
   const pagerRef = useRef<HTMLDivElement | null>(null);
+  const pagerAnimRef = useRef<{ stop: () => void } | null>(null);
 
   // Pager position drives the top capsules directly — no React render per scroll frame.
   const tabProgress = useMotionValue(activeTab === 'chats' ? 1 : 0);
@@ -317,16 +323,16 @@ export default function App() {
     else commitStack(cur.filter((e) => e.key !== key));
   };
 
-  // Remember what was pressed last so AI cards can zoom out of whichever control opened them.
+  // Capture clicked control rect on capture-phase click (never on pointerdown, so touch scrolling never flushes layout).
   useEffect(() => {
-    const onDown = (e: PointerEvent) => {
+    const onClickCapture = (e: MouseEvent) => {
       const el = (e.target as Element | null)?.closest?.('button, [role="button"], a');
       if (!el) return;
       const r = el.getBoundingClientRect();
       lastPressRef.current = { rect: { x: r.left, y: r.top, width: r.width, height: r.height }, at: performance.now() };
     };
-    document.addEventListener('pointerdown', onDown, { capture: true, passive: true });
-    return () => document.removeEventListener('pointerdown', onDown, { capture: true });
+    document.addEventListener('click', onClickCapture, { capture: true, passive: true });
+    return () => document.removeEventListener('click', onClickCapture, { capture: true });
   }, []);
 
   const recentPressRect = (): RectLike | null => {
@@ -353,7 +359,7 @@ export default function App() {
       try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
       setSessionOpen(true);
       dataRef.current = fresh;
-      setData((previous) => previous && JSON.stringify(previous) === JSON.stringify(fresh) ? previous : fresh);
+      setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
       applyThemeToDocument(fresh.theme);
       void offlineStore.setBootstrap(fresh);
       return true;
@@ -368,6 +374,8 @@ export default function App() {
     setData(null);
     cursorRef.current = null;
     clearPageSyncSessions();
+    threadCache.clear();
+    pageCache.clear();
     try {
       localStorage.removeItem('mynotion-cache-session');
       await offlineStore.clearPrivate();
@@ -383,7 +391,7 @@ export default function App() {
   }, [endSession]);
 
   useEffect(() => {
-    // Warm the editor chunk while the user is still on the home screen.
+    // Warm the editor & AI panel chunks while the user is still on the home screen.
     const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
     const warm = () => {
       void loadAiChatPanel().catch(() => {});
@@ -409,8 +417,10 @@ export default function App() {
       setData(cached);
       applyThemeToDocument(cached.theme);
     };
+    // Stale-while-revalidate startup: paint cached workspace immediately (sub-50ms on iOS PWA)
+    // while refreshing from the server in parallel.
     const boot = async () => {
-      if (!navigator.onLine) await loadOffline();
+      void loadOffline();
       if (cancelled || await refreshBootstrap() || cancelled) return;
       await loadOffline();
       if (!cancelled) timer = window.setTimeout(boot, Math.min(30_000, 1500 * 2 ** attempt++));
@@ -418,6 +428,23 @@ export default function App() {
     void boot();
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [refreshBootstrap]);
+
+  // Warm the top 3 recent AI threads on idle so tapping recent chat history opens in 0ms.
+  const warmedThreadsRef = useRef(false);
+  useEffect(() => {
+    if (!sessionOpen || needsLogin || !data || warmedThreadsRef.current) return;
+    const topThreads = data.threads.slice(0, 3);
+    if (!topThreads.length) return;
+    warmedThreadsRef.current = true;
+    const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
+    const warmThreads = () => {
+      for (const t of topThreads) {
+        threadCache.prefetch(t.id);
+      }
+    };
+    if (idle) idle(warmThreads);
+    else window.setTimeout(warmThreads, 900);
+  }, [sessionOpen, needsLogin, data]);
 
   useEffect(() => {
     if (!isOnline || needsLogin) return;
@@ -482,14 +509,18 @@ export default function App() {
   // Home ⇄ Chats pager (native scroll-snap)
   // ---------------------------------------------------------------------------------------------
   useEffect(() => {
+    if (!sessionOpen || needsLogin) return;
     const pager = pagerRef.current;
     if (pager && activeTabRef.current === 'chats' && pager.clientWidth > 0) {
       pager.scrollTo({ left: pager.clientWidth, behavior: 'instant' });
       tabProgress.set(1);
+    } else if (pager && activeTabRef.current === 'home') {
+      tabProgress.set(0);
     }
-  }, [tabProgress]);
+  }, [tabProgress, sessionOpen, needsLogin]);
 
   useEffect(() => {
+    if (!sessionOpen || needsLogin) return;
     const pager = pagerRef.current;
     if (!pager) return;
     let settleTimer: number | null = null;
@@ -511,7 +542,11 @@ export default function App() {
 
     const commitFromPosition = () => {
       const w = pager.clientWidth;
-      if (w > 0) commitTab(Math.round(pager.scrollLeft / w));
+      if (w > 0) {
+        const idx = Math.round(pager.scrollLeft / w);
+        tabProgress.set(Math.max(0, Math.min(1, pager.scrollLeft / w)));
+        commitTab(idx);
+      }
     };
 
     // `scrollsnapchange` / `scrollend` aren't fired reliably by every engine (or for every input type),
@@ -523,26 +558,72 @@ export default function App() {
       settleTimer = window.setTimeout(commitFromPosition, 140);
     };
 
+    const cancelProgrammaticGlide = () => {
+      if (pagerAnimRef.current) {
+        pagerAnimRef.current.stop();
+        pagerAnimRef.current = null;
+        pager.style.scrollSnapType = '';
+      }
+    };
+
     pager.addEventListener('scroll', onScroll, { passive: true });
     pager.addEventListener('scrollsnapchange', commitFromPosition);
     pager.addEventListener('scrollend', commitFromPosition);
+    pager.addEventListener('touchstart', cancelProgrammaticGlide, { passive: true });
+    pager.addEventListener('wheel', cancelProgrammaticGlide, { passive: true });
     return () => {
+      cancelProgrammaticGlide();
       pager.removeEventListener('scroll', onScroll);
       pager.removeEventListener('scrollsnapchange', commitFromPosition);
       pager.removeEventListener('scrollend', commitFromPosition);
+      pager.removeEventListener('touchstart', cancelProgrammaticGlide);
+      pager.removeEventListener('wheel', cancelProgrammaticGlide);
       if (settleTimer !== null) window.clearTimeout(settleTimer);
     };
-  }, [tabProgress]);
+  }, [tabProgress, sessionOpen, needsLogin]);
 
   // ---------------------------------------------------------------------------------------------
   // Actions (stable identities so memoized Home / Chats / Dock skip unrelated renders)
   // ---------------------------------------------------------------------------------------------
   const scrollPagerTo = (tab: MainTab) => {
     const pager = pagerRef.current;
+    const targetProgress = tab === 'chats' ? 1 : 0;
+    if (pagerAnimRef.current) {
+      pagerAnimRef.current.stop();
+      pagerAnimRef.current = null;
+      if (pager) pager.style.scrollSnapType = '';
+    }
     if (pager && pager.clientWidth > 0) {
-      pager.scrollTo({ left: tab === 'chats' ? pager.clientWidth : 0, behavior: 'auto' });
+      const w = pager.clientWidth;
+      const targetLeft = tab === 'chats' ? w : 0;
+      const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      if (prefersReduced || Math.abs(pager.scrollLeft - targetLeft) < 1) {
+        pager.scrollLeft = targetLeft;
+        tabProgress.set(targetProgress);
+        return;
+      }
+      // Temporarily suspend scroll-snap-type during spring glide so iOS Safari never fights programmatic scroll.
+      pager.style.scrollSnapType = 'none';
+      const controls = animate(pager.scrollLeft, targetLeft, {
+        type: 'spring',
+        stiffness: 420,
+        damping: 38,
+        mass: 0.9,
+        restDelta: 0.5,
+        onUpdate: (latest) => {
+          pager.scrollLeft = latest;
+          tabProgress.set(Math.max(0, Math.min(1, latest / w)));
+        },
+        onComplete: () => {
+          pager.scrollLeft = targetLeft;
+          tabProgress.set(targetProgress);
+          pager.style.scrollSnapType = '';
+          if (pagerAnimRef.current === controls) pagerAnimRef.current = null;
+        },
+      });
+      pagerAnimRef.current = controls;
     } else {
-      tabProgress.set(tab === 'chats' ? 1 : 0);
+      tabProgress.set(targetProgress);
     }
   };
 
@@ -719,6 +800,7 @@ export default function App() {
   const handleDeleteThread = useStableCallback(async (threadId: string) => {
     try {
       await api.deleteThread(threadId);
+      threadCache.remove(threadId);
       removeEntriesWhere((r) => r.kind === 'chat' && r.threadId === threadId);
       await handleWorkspaceMutated();
       notify('已删除对话');
@@ -801,7 +883,11 @@ export default function App() {
         if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
         if (event.type === 'thread.updated' && event.source === 'ai') window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
       }
-      for (const id of removedPages) getPageSync(id).receiveMissing();
+      for (const id of removedPages) {
+        pageCache.remove(id);
+        getPageSync(id).receiveMissing();
+      }
+      for (const id of removedThreads) threadCache.remove(id);
       removeEntriesWhere((route) => (route.kind === 'page' && removedPages.has(route.pageId))
         || (route.kind === 'chat' && Boolean(route.threadId && removedThreads.has(route.threadId))));
       for (const id of changedPages) if (!removedPages.has(id)) {
@@ -818,7 +904,7 @@ export default function App() {
     const poll = () => {
       if (document.visibilityState === 'visible') void handleWorkspaceMutated();
     };
-    const timer = window.setInterval(poll, 1_500);
+    const timer = window.setInterval(poll, 5_000);
     window.addEventListener('pageshow', poll);
     document.addEventListener('visibilitychange', poll);
     return () => {
@@ -867,18 +953,20 @@ export default function App() {
   const activeThreadId = topEntry?.route.kind === 'chat' ? topEntry.route.threadId : null;
 
   // Wide desktop: page AI opens as a side panel next to the page (like Notion), so edits are visible live.
-  const openPageAi = useStableCallback((pageObj: PageWithBlocks, selection?: { blockId: string; text: string }) => {
-    const scope: ContextScope = {
-      mode: 'page',
-      pageIds: [pageObj.id],
-      selection: selection ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text } : undefined,
-    };
-    if (isDesktopRef.current && isWide) {
-      setSideAi({ scope, agentId: dataRef.current?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
-      return;
+  const openPageAi = useStableCallback(
+    (pageObj: PageWithBlocks, selection?: { blockId: string; text: string }, origin?: RectLike) => {
+      const scope: ContextScope = {
+        mode: 'page',
+        pageIds: [pageObj.id],
+        selection: selection ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text } : undefined,
+      };
+      if (isDesktopRef.current && isWide) {
+        setSideAi({ scope, agentId: dataRef.current?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
+        return;
+      }
+      handleOpenBlankAi({ scope, origin });
     }
-    handleOpenBlankAi({ scope });
-  });
+  );
 
   // ---------------------------------------------------------------------------------------------
   // Layer wiring: each layer's coverage drives parallax / dimming of the layer right below it.
@@ -913,8 +1001,10 @@ export default function App() {
     return () => unsubs.forEach((u) => u());
   }, [renderEntries, baseLayer, isDesktop]);
 
-  const baseX = useTransform(baseLayer.coveredByPush, (value) => value ? -COVER_PARALLAX_PERCENT * value + '%' : 0);
+  const baseX = useTransform(baseLayer.coveredByPush, (value) => (value ? -COVER_PARALLAX_PERCENT * value + '%' : 0));
+  const baseScale = useTransform(baseLayer.coveredByModal, (value) => 1 - value * 0.05);
   const baseScrimOpacity = useTransform([baseLayer.coveredByPush, baseLayer.coveredByModal], coveredScrimOpacity);
+  const hasModalAboveBase = !isDesktop && renderEntries.some((entry) => entry.presentation === 'modal');
 
   // ---------------------------------------------------------------------------------------------
   // Rendering
@@ -1126,14 +1216,16 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
         <div
-          className="relative w-full flex overflow-hidden bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
+          className="relative w-full flex overflow-hidden bg-black md:bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
           style={{ height: '100%' }}
         >
-          {/* Home shell: full screen on iPhone (parallaxes under pushed screens), 390px rail on desktop */}
+          {/* Home shell: full screen on iPhone (parallaxes under push / recedes under modal), 390px rail on desktop */}
           <motion.div
             inert={baseCovered}
-            style={!isDesktop ? { x: baseX } : undefined}
-            className="notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col md:border-r md:border-black/[0.07] dark:md:border-white/[0.07]"
+            style={!isDesktop ? { x: baseX, scale: baseScale } : undefined}
+            className={`notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col overflow-hidden origin-top md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] ${
+              !isDesktop && (stack.length > 0 || exiting.length > 0) ? 'will-change-transform' : ''
+            } ${hasModalAboveBase ? 'rounded-t-[16px]' : ''}`}
           >
             <TopCapsuleNav
               activeTab={activeTab}
@@ -1254,7 +1346,8 @@ export default function App() {
                 transition={NOTION_SPRINGS.dock}
                 role="status"
                 aria-live="polite"
-                className="absolute bottom-20 left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
+                style={{ bottom: 'calc(var(--dock-bottom) + 64px)' }}
+                className="absolute left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
               >
                 {toast}
               </motion.div>

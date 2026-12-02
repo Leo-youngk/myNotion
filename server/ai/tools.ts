@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import { type FunctionDeclaration } from '@google/genai';
-import type { BlockInput, BlockOperation, ClientAction, ContextScope, PageWithBlocks, ToolReceipt } from '../../src/types/workspace';
+import type { AgentCapabilityProfile, BlockInput, BlockOperation, ClientAction, ContextScope, PageWithBlocks, ToolReceipt } from '../../src/types/workspace';
 import { blocksToMarkdown, buildImportPreview, extractBacklinkIds, extractBlockPlainText, isValidBlockType } from '../../src/lib/workspaceLogic';
 import { RevisionConflictError, type WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { WorkspaceDatabase } from '../db/seed';
+import { getAllowedToolNames } from './agentProfiles';
 import { authorizePageTarget, authorizeTool, type ToolIntent } from './toolAuthorization';
 
 type Arguments = Record<string, unknown>;
@@ -21,6 +22,7 @@ interface ToolContext {
   timeZone?: string;
   backup?: WorkspaceDatabase;
   source?: 'user' | 'ai';
+  allowedTools?: ReadonlySet<string> | null;
 }
 
 export interface ToolExecutionResult {
@@ -101,7 +103,7 @@ export const workspaceTools = [
   declare('update_thread', '重命名、置顶、切换指定模型或更新对话的页面引用范围。', object({ thread_id: id, title, pinned: boolean('置顶状态'), model_ref: string('provider:model'), page_ids: array(id) }, ['thread_id']), 'write'),
   declare('delete_threads', '直接删除用户指定的对话。', object({ thread_ids: array(id) }, ['thread_ids']), 'delete_thread'),
   declare('list_agents', '列出已有个人代理的配置。', object({})),
-  declare('save_agent', '创建或修改个人代理；已有代理仅填写需要修改的字段。', object({ agent_id: id, name: title, icon: metadata.icon, description: string('简短说明'), instructions: string('代理指令'), scope: { type: 'string', enum: ['workspace', 'page'] } }), 'write'),
+  declare('save_agent', '创建或修改个人代理；已有代理仅填写需要修改的字段。', object({ agent_id: id, name: title, icon: metadata.icon, description: string('简短说明'), instructions: string('代理指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] } }), 'write'),
   declare('delete_agent', '删除用户指定的自定义代理。', object({ agent_id: id }, ['agent_id']), 'delete_agent'),
   declare('list_attachments', '查询用户在工作区上传的原始附件与解析状态。', object({ query: string('文件名关键字'), offset, limit })),
   declare('read_attachment', '按字符分段读取已解析的实际附件正文。检查状态、total 和 next_offset。', object({ attachment_id: id, offset, limit }, ['attachment_id'])),
@@ -129,6 +131,30 @@ export const ANTHROPIC_TOOLS_SCHEMA = workspaceTools.map(({ name, description, s
 export const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = workspaceTools.map(({ name, description, schema }) => ({
   name, description, parametersJsonSchema: schema,
 }));
+
+export function getToolSchemasForAllowed(allowedTools?: ReadonlySet<string> | null) {
+  if (!allowedTools) {
+    return {
+      openai: OPENAI_TOOLS_SCHEMA,
+      anthropic: ANTHROPIC_TOOLS_SCHEMA,
+      gemini: GEMINI_TOOL_DECLARATIONS,
+    };
+  }
+  const filtered = workspaceTools.filter((tool) => allowedTools.has(tool.name));
+  return {
+    openai: filtered.map(({ name, description, schema }) => ({
+      type: 'function', function: { name, description, parameters: schema },
+    })),
+    anthropic: filtered.map(({ name, description, schema }) => ({ name, description, input_schema: schema })),
+    gemini: filtered.map(({ name, description, schema }): FunctionDeclaration => ({
+      name, description, parametersJsonSchema: schema,
+    })),
+  };
+}
+
+export function getToolSchemasForProfile(profile: AgentCapabilityProfile) {
+  return getToolSchemasForAllowed(getAllowedToolNames(profile));
+}
 
 function pagination<T>(rows: readonly T[], args: Arguments, defaultLimit = 40, maxLimit = 150) {
   const start = Math.max(0, Number.isSafeInteger(args.offset) ? Number(args.offset) : 0);
@@ -412,10 +438,15 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     case 'list_agents': return success('列出代理', { agents: store.listAgents() });
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
+      const capabilityProfile: AgentCapabilityProfile | undefined =
+        args.capability_profile === 'dialogue_notes' || args.capability_profile === 'workspace_admin'
+          ? args.capability_profile
+          : prior?.capabilityProfile;
       const agent = store.upsertAgent({ id: prior?.id, name: typeof args.name === 'string' ? args.name : prior?.name || value(args, 'name'),
         icon: typeof args.icon === 'string' ? args.icon : prior?.icon || '✦', description: typeof args.description === 'string' ? args.description : prior?.description || '',
         instructions: typeof args.instructions === 'string' ? args.instructions : prior?.instructions || '',
         defaultScope: args.scope === 'page' ? 'page' : args.scope === 'workspace' ? 'workspace' : prior?.defaultScope || 'workspace',
+        capabilityProfile,
       });
       return success('已保存代理', { agent_id: agent.id });
     }
@@ -529,6 +560,9 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
   try {
     if (existing) throw new Error('操作 ID 已用于不同的参数');
     if (!tool) throw new Error('未知工具 ' + name);
+    if (context.allowedTools && !context.allowedTools.has(name)) {
+      throw new Error('当前代理未开放此系统操作权限（仅支持创建、读取与排版笔记）');
+    }
     if (tool.write && !authorizeTool(tool.write, context.userInstruction)) throw new Error('本次用户指令未授权此写入或界面操作');
     if (!tool.write) return runTool(store, name, args, context, opId);
     if (name === 'restore_backup') {

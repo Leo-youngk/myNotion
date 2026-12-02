@@ -11,6 +11,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { Page, RecentItem } from '../types/workspace';
+import { getPageSync } from '../lib/offlineSync';
+import { pageCache, threadCache } from '../lib/workspaceCache';
 import { wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { usePersistedScroll } from '../lib/hooks';
@@ -41,6 +43,12 @@ function readBoolPref(key: string, fallback: boolean): boolean {
   }
   return fallback;
 }
+
+const Collapsible: React.FC<{ open: boolean; children: React.ReactNode }> = ({ open, children }) => (
+  <div className="notion-collapsible" data-open={open ? 'true' : 'false'} aria-hidden={!open} inert={!open}>
+    <div className="notion-collapsible-inner">{children}</div>
+  </div>
+);
 
 export const HomeView = memo(function HomeView({
   pages,
@@ -158,7 +166,7 @@ export const HomeView = memo(function HomeView({
       return (
         <div key={page.id}>
           <div
-            className={`group flex items-center min-h-[43px] md:min-h-[36px] rounded-[11px] transition-colors ${
+            className={`group flex items-center min-h-[44px] md:min-h-[36px] rounded-[11px] transition-colors ${
               isSelected
                 ? 'bg-black/[0.06] dark:bg-white/[0.085]'
                 : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
@@ -170,12 +178,14 @@ export const HomeView = memo(function HomeView({
           >
             <button
               type="button"
+              onPointerEnter={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
+              onPointerDown={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
               onClick={tap(() => onOpenPage(page.id))}
               onContextMenu={(e) => {
                 e.preventDefault();
                 setActionPage(page);
               }}
-              className="notion-row flex-1 min-w-0 min-h-[43px] md:min-h-[36px] pl-2.5 py-1.5 pr-1 flex items-center gap-2.5 text-left rounded-[11px]"
+              className="notion-row flex-1 min-w-0 min-h-[44px] md:min-h-[36px] pl-2.5 py-1.5 pr-1 flex items-center gap-2.5 text-left rounded-[11px]"
             >
               <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[18px] leading-none text-[#8A8985] dark:text-[#8E8C87]">
                 {page.icon ? page.icon : <NotionPageIcon className="w-[18.5px] h-[18.5px]" />}
@@ -223,25 +233,16 @@ export const HomeView = memo(function HomeView({
             </button>
           </div>
 
-          <AnimatePresence initial={false}>
-            {hasChildren && isExpanded && (
-              <motion.div
-                key={`children-${page.id}`}
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={NOTION_SPRINGS.disclosure}
-                className="overflow-hidden"
+          {hasChildren && (
+            <Collapsible open={isExpanded}>
+              <div
+                className="ml-[21px] pl-2.5 border-l border-black/[0.065] dark:border-white/[0.075]"
+                style={depth > 2 ? { marginLeft: '14px' } : undefined}
               >
-                <div
-                  className="ml-[21px] pl-2.5 border-l border-black/[0.065] dark:border-white/[0.075]"
-                  style={depth > 2 ? { marginLeft: '14px' } : undefined}
-                >
-                  {renderPageTree(children, depth + 1)}
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+                {renderPageTree(children, depth + 1)}
+              </div>
+            </Collapsible>
+          )}
         </div>
       );
     });
@@ -253,7 +254,7 @@ export const HomeView = memo(function HomeView({
       onScroll={onScroll}
       className="notion-scroll flex-1 px-3 sm:px-4"
       style={{
-        paddingTop: 'calc(var(--safe-top) + 60px)',
+        paddingTop: 'calc(var(--safe-top) + 66px)',
         paddingBottom: 'calc(var(--dock-bottom) + 74px)',
       }}
     >
@@ -292,64 +293,65 @@ export const HomeView = memo(function HomeView({
                 </button>
               </div>
 
-              <AnimatePresence initial={false}>
-                {recentOpen && (
-                  <motion.div
-                    key="recent-list"
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: 'auto', opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={NOTION_SPRINGS.disclosure}
-                    className="overflow-hidden"
-                  >
-                    {recent.slice(0, 8).map((item) => {
-                      const isSelected = item.kind === 'page' && activePageId === item.targetId;
-                      const livePage = item.kind === 'page' ? pageById.get(item.targetId) : undefined;
-                      const rawTitle = livePage ? livePage.title : item.title;
-                      const untitled = !rawTitle.trim() || (item.kind === 'page' && !livePage && item.title === '无标题');
-                      const displayIcon = livePage ? livePage.icon : item.icon;
-                      return (
-                        <button
-                          key={`${item.kind}-${item.targetId}`}
-                          type="button"
-                          onClick={() =>
-                            item.kind === 'page' ? onOpenPage(item.targetId) : onOpenThread(item.targetId)
-                          }
-                          className={`notion-row w-full min-h-[43px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left ${
-                            isSelected
-                              ? 'bg-black/[0.06] dark:bg-white/[0.085]'
-                              : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
+              <Collapsible open={recentOpen}>
+                <div>
+                  {recent.slice(0, 8).map((item) => {
+                    const isSelected = item.kind === 'page' && activePageId === item.targetId;
+                    const livePage = item.kind === 'page' ? pageById.get(item.targetId) : undefined;
+                    const rawTitle = livePage ? livePage.title : item.title;
+                    const untitled = !rawTitle.trim() || (item.kind === 'page' && !livePage && item.title === '无标题');
+                    const displayIcon = livePage ? livePage.icon : item.icon;
+                    return (
+                      <button
+                        key={`${item.kind}-${item.targetId}`}
+                        type="button"
+                        onPointerEnter={() =>
+                          item.kind === 'page'
+                            ? pageCache.prefetch(item.targetId, (p) => getPageSync(p.id).absorb(p))
+                            : threadCache.prefetch(item.targetId)
+                        }
+                        onPointerDown={() =>
+                          item.kind === 'page'
+                            ? pageCache.prefetch(item.targetId, (p) => getPageSync(p.id).absorb(p))
+                            : threadCache.prefetch(item.targetId)
+                        }
+                        onClick={() =>
+                          item.kind === 'page' ? onOpenPage(item.targetId) : onOpenThread(item.targetId)
+                        }
+                        className={`notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left ${
+                          isSelected
+                            ? 'bg-black/[0.06] dark:bg-white/[0.085]'
+                            : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
+                        }`}
+                      >
+                        <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[18px] leading-none text-[#8A8985] dark:text-[#8E8C87]">
+                          {item.kind === 'thread' ? (
+                            <NotionChatBubbleIcon className="w-[18px] h-[18px]" />
+                          ) : displayIcon ? (
+                            displayIcon
+                          ) : (
+                            <NotionPageIcon className="w-[18.5px] h-[18.5px]" />
+                          )}
+                        </span>
+                        <span
+                          className={`notion-ui-text truncate ${
+                            untitled
+                              ? 'text-[#9B9A97] dark:text-[#6E6D69]'
+                              : 'text-[#191919] dark:text-[#EBEBEB]'
                           }`}
                         >
-                          <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[18px] leading-none text-[#8A8985] dark:text-[#8E8C87]">
-                            {item.kind === 'thread' ? (
-                              <NotionChatBubbleIcon className="w-[18px] h-[18px]" />
-                            ) : displayIcon ? (
-                              displayIcon
-                            ) : (
-                              <NotionPageIcon className="w-[18.5px] h-[18.5px]" />
-                            )}
-                          </span>
-                          <span
-                            className={`notion-ui-text truncate ${
-                              untitled
-                                ? 'text-[#9B9A97] dark:text-[#6E6D69]'
-                                : 'text-[#191919] dark:text-[#EBEBEB]'
-                            }`}
-                          >
-                            {rawTitle.trim() || '无标题'}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                          {rawTitle.trim() || '无标题'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </Collapsible>
             </section>
           )}
 
           {/* Favorites Section */}
-          {favorites.length > 0 && (
+          <Collapsible open={favorites.length > 0}>
             <section aria-label="收藏" className="mb-5">
               <div className="flex items-center justify-between px-2.5 mb-0.5">
                 <button
@@ -366,24 +368,24 @@ export const HomeView = memo(function HomeView({
                   />
                 </button>
               </div>
-              <AnimatePresence initial={false}>
-                {favOpen && (
-                  <motion.div
-                    key="fav-list"
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: 'auto', opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    transition={NOTION_SPRINGS.disclosure}
-                    className="overflow-hidden"
-                  >
+              <Collapsible open={favOpen}>
+                <div>
+                  <AnimatePresence initial={false}>
                     {favorites.map((page) => {
                       const untitled = !page.title.trim();
                       return (
-                        <button
+                        <motion.button
                           key={`fav-${page.id}`}
+                          layout="position"
+                          initial={{ opacity: 0, y: -6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -6 }}
+                          transition={NOTION_SPRINGS.disclosure}
                           type="button"
+                          onPointerEnter={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
+                          onPointerDown={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
                           onClick={() => onOpenPage(page.id)}
-                          className="notion-row w-full min-h-[43px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
+                          className="notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
                         >
                           <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[18px] leading-none text-[#8A8985] dark:text-[#8E8C87]">
                             {page.icon ? page.icon : <NotionPageIcon className="w-[18.5px] h-[18.5px]" />}
@@ -397,14 +399,14 @@ export const HomeView = memo(function HomeView({
                           >
                             {page.title.trim() || '无标题'}
                           </span>
-                        </button>
+                        </motion.button>
                       );
                     })}
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                  </AnimatePresence>
+                </div>
+              </Collapsible>
             </section>
-          )}
+          </Collapsible>
 
           {/* Private Page Tree */}
           <section aria-label="私人">
@@ -433,40 +435,31 @@ export const HomeView = memo(function HomeView({
               </button>
             </div>
 
-            <AnimatePresence initial={false}>
-              {privateOpen && (
-                <motion.div
-                  key="private-list"
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: 'auto', opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={NOTION_SPRINGS.disclosure}
-                  className="overflow-hidden"
-                >
-                  {rootPages.length === 0 ? (
-                    <p className="px-3 py-6 text-[14px] text-[#8A8985] dark:text-[#8E8C87]">
-                      还没有页面，点击右下角新建你的第一篇笔记。
-                    </p>
-                  ) : (
-                    <>
-                      {renderPageTree(visibleRootPages, 0)}
-                      {hasMorePrivate && (
-                        <button
-                          type="button"
-                          onClick={() => setShowAllPrivate(true)}
-                          className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left text-[15px] text-[#8A8985] dark:text-[#8E8C87] hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
-                        >
-                          <span className="shrink-0 w-6 h-6 flex items-center justify-center">
-                            <MoreHorizontal className="w-[18px] h-[18px]" />
-                          </span>
-                          <span>查看更多（共 {rootPages.length} 页）</span>
-                        </button>
-                      )}
-                    </>
-                  )}
-                </motion.div>
-              )}
-            </AnimatePresence>
+            <Collapsible open={privateOpen}>
+              <div>
+                {rootPages.length === 0 ? (
+                  <p className="px-3 py-6 text-[14px] text-[#8A8985] dark:text-[#8E8C87]">
+                    还没有页面，点击右下角新建你的第一篇笔记。
+                  </p>
+                ) : (
+                  <>
+                    {renderPageTree(visibleRootPages, 0)}
+                    {hasMorePrivate && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllPrivate(true)}
+                        className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left text-[15px] text-[#8A8985] dark:text-[#8E8C87] hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
+                      >
+                        <span className="shrink-0 w-6 h-6 flex items-center justify-center">
+                          <MoreHorizontal className="w-[18px] h-[18px]" />
+                        </span>
+                        <span>查看更多（共 {rootPages.length} 页）</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </Collapsible>
           </section>
         </>
       )}

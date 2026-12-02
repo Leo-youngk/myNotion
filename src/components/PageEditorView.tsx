@@ -1,5 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useMotionValue, useTransform } from 'motion/react';
 import {
   Check,
   ChevronLeft,
@@ -23,6 +23,7 @@ import {
 import type { Block, Page, PageRevision, PageWithBlocks } from '../types/workspace';
 import { api } from '../lib/api';
 import { getPageSync } from '../lib/offlineSync';
+import { pageCache } from '../lib/workspaceCache';
 import { editablePage } from '../lib/pageMerge';
 import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
@@ -95,12 +96,17 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   trackRecent = true,
   hideBack = false,
 }) => {
-  const [page, setPage] = useState<PageWithBlocks | null>(null);
-  const [initialBlocks, setInitialBlocks] = useState<Block[] | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialCachedPage = pageCache.getSync(pageId) ?? null;
+  const [page, setPage] = useState<PageWithBlocks | null>(() => initialCachedPage);
+  const [initialBlocks, setInitialBlocks] = useState<Block[] | null>(() => initialCachedPage?.blocks ?? null);
+  const [loading, setLoading] = useState(() => !initialCachedPage);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [title, setTitle] = useState('');
+  const [title, setTitle] = useState(() => initialCachedPage?.title ?? '');
   const [isEditing, setIsEditing] = useState(false);
+  // Defer heavy BlockNote mount slightly on mobile so iOS push slide-in stays locked at 60/120fps.
+  const [editorMounted, setEditorMounted] = useState(
+    () => typeof window === 'undefined' || window.innerWidth >= 768
+  );
   const sync = useMemo(() => getPageSync(pageId), [pageId]);
   const [saveState, setSaveState] = useState(sync.status);
   const [conflictPage, setConflictPage] = useState<PageWithBlocks | null>(null);
@@ -113,13 +119,17 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [showMovePicker, setShowMovePicker] = useState(false);
   const [showOutlineSheet, setShowOutlineSheet] = useState(false);
   const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
-  const [scrolledPastTitle, setScrolledPastTitle] = useState(false);
+  const scrollY = useMotionValue(0);
+  const headerTitleOpacity = useTransform(scrollY, [24, 72], [0, 1]);
+  const headerTitleY = useTransform(scrollY, [24, 72], [10, 0]);
+  const headerTitleScale = useTransform(scrollY, [24, 72], [0.94, 1]);
+  const headerDividerOpacity = useTransform(scrollY, [30, 72], [0, 1]);
 
   const editorRef = useRef<NotionEditorHandle | null>(null);
   const titleRef = useRef<HTMLTextAreaElement | null>(null);
-  const pageRef = useRef<PageWithBlocks | null>(null);
-  const titleValueRef = useRef('');
-  const blocksRef = useRef<EditorBlocks>([]);
+  const pageRef = useRef<PageWithBlocks | null>(initialCachedPage);
+  const titleValueRef = useRef(initialCachedPage?.title ?? '');
+  const blocksRef = useRef<EditorBlocks>(initialCachedPage ? editablePage(initialCachedPage).blocks : []);
   const scrollRef = useRef<HTMLElement | null>(null);
   const titleComposing = useRef(false);
   const deferredUpdate = useRef<PageWithBlocks | null>(null);
@@ -139,6 +149,16 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const parentLabel = ancestors.length > 0 ? ancestors[ancestors.length - 1].title || '无标题' : '私人';
 
   useEffect(() => {
+    if (typeof window === 'undefined' || window.innerWidth >= 768) {
+      setEditorMounted(true);
+      return;
+    }
+    setEditorMounted(false);
+    const timer = window.setTimeout(() => setEditorMounted(true), 190);
+    return () => window.clearTimeout(timer);
+  }, [pageId]);
+
+  useEffect(() => {
     onEditModeChange?.(isEditing);
   }, [isEditing, onEditModeChange]);
   useEffect(() => () => onEditModeChange?.(false), [onEditModeChange]);
@@ -149,9 +169,14 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     const element = scrollRef.current;
     if (!pageReady || !element) return;
     const stored = Number(sessionStorage.getItem(scrollKey) || 0);
-    if (stored > 0) element.scrollTop = stored;
+    if (stored > 0) {
+      element.scrollTop = stored;
+      scrollY.set(stored);
+    } else {
+      scrollY.set(0);
+    }
     return () => { sessionStorage.setItem(scrollKey, String(element.scrollTop)); };
-  }, [pageReady, scrollKey]);
+  }, [pageReady, scrollKey, scrollY]);
 
   const syncView = useCallback(() => {
     const { snapshot, draft } = sync.record;
@@ -172,7 +197,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       titleValueRef.current = content.title;
       setTitle(content.title);
     }
-    if (pageRef.current !== display) setPage(display);
+    if (pageRef.current !== display) {
+      setPage(display);
+      pageCache.set(display);
+    }
     pageRef.current = display;
   }, [pageId, sync]);
 
@@ -188,6 +216,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       try {
         const latest = await api.getPage(pageId);
         if (!mounted) return;
+        pageCache.set(latest);
         if (titleComposing.current || editorRef.current?.isComposing()) {
           deferredUpdate.current = latest;
           return;
@@ -396,15 +425,19 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       <header
         data-ui-header
         data-glass-skip=""
-        className={`shrink-0 z-20 px-2.5 sm:px-3.5 pb-1.5 min-h-[44px] flex items-center justify-between gap-2 bg-[#FFFFFF]/92 dark:bg-[#191919]/92 backdrop-blur-xl transition-[border-color] duration-150 border-b ${
-          scrolledPastTitle ? 'border-black/[0.06] dark:border-white/[0.07]' : 'border-transparent'
-        }`}
+        className="relative shrink-0 z-20 px-2.5 sm:px-3.5 pb-1.5 min-h-[44px] flex items-center justify-between gap-2 bg-[#FFFFFF]/[0.97] dark:bg-[#191919]/[0.97]"
         style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
       >
+        <motion.div
+          aria-hidden="true"
+          style={{ opacity: headerDividerOpacity }}
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-black/[0.06] dark:bg-white/[0.07]"
+        />
         <div className="flex items-center gap-1 min-w-0 flex-1">
           {!hideBack && (
             <button
               type="button"
+              data-glass-press="subtle"
               onClick={onBack}
               aria-label={`返回${parentLabel}`}
               className="notion-press shrink-0 w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
@@ -413,11 +446,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             </button>
           )}
 
-          {/* Mobile sticky scrolled title stack */}
-          <div
-            className={`sm:hidden min-w-0 flex-1 transition-[opacity,transform] duration-150 ${
-              scrolledPastTitle ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1 pointer-events-none'
-            }`}
+          {/* Mode a: continuous scroll-linked large title gliding smoothly into the top bar */}
+          <motion.div
+            style={{ opacity: headerTitleOpacity, y: headerTitleY, scale: headerTitleScale }}
+            className="sm:hidden min-w-0 flex-1 pointer-events-none origin-left will-change-transform"
           >
             <div className="text-[14.5px] font-semibold leading-[1.2] text-[#191919] dark:text-[#EBEBEB] truncate">
               {title.trim() || '无标题'}
@@ -425,7 +457,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             <div className="text-[11.5px] leading-[1.2] text-[#8F8E8A] dark:text-[#8E8C87] truncate mt-0.5">
               {parentLabel}
             </div>
-          </div>
+          </motion.div>
 
           {/* Desktop breadcrumb */}
           <nav className="hidden sm:flex items-center gap-1 min-w-0 text-[14px] text-[#191919] dark:text-[#EBEBEB]" aria-label="页面路径">
@@ -483,6 +515,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           ) : (
             <button
               type="button"
+              data-glass-press="subtle"
               onClick={exportPageMarkdown}
               aria-label="导出或分享页面"
               className="sm:hidden notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
@@ -493,6 +526,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
           <button
             type="button"
+            data-glass-press="subtle"
             onClick={(e) => askPageAi(rectOf(e.currentTarget))}
             aria-label="向当前页提问 AI"
             title="针对此页问 AI"
@@ -505,6 +539,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           {!isEditing && (
             <button
               type="button"
+              data-glass-press="subtle"
               onClick={() => setShowPageActions(true)}
               aria-label="页面更多操作"
               className="notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
@@ -544,8 +579,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         data-ui-page={pageId}
         className="notion-scroll flex-1"
         onScroll={(e) => {
-          const past = e.currentTarget.scrollTop > (scrolledPastTitle ? 44 : 66);
-          if (past !== scrolledPastTitle) setScrolledPastTitle(past);
+          scrollY.set(e.currentTarget.scrollTop);
         }}
       >
         {activeCover && (
@@ -629,7 +663,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           </div>
 
           <div className="-mx-6 sm:-mx-[54px] mt-1.5">
-            {initialBlocks && (
+            {initialBlocks && editorMounted ? (
               <Suspense fallback={<div className="h-32" />}>
                 <NotionEditor
                   key={pageId}
@@ -644,7 +678,13 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                   onCompositionSettled={processDeferred}
                 />
               </Suspense>
-            )}
+            ) : initialBlocks ? (
+              <div className="px-6 sm:px-[54px] pt-2 space-y-3" aria-hidden="true">
+                <div className="h-4 w-4/5 rounded-full bg-black/[0.04] dark:bg-white/[0.05]" />
+                <div className="h-4 w-3/5 rounded-full bg-black/[0.035] dark:bg-white/[0.045]" />
+                <div className="h-4 w-2/3 rounded-full bg-black/[0.03] dark:bg-white/[0.04]" />
+              </div>
+            ) : null}
           </div>
 
           {page && page.backlinks && page.backlinks.length > 0 && (

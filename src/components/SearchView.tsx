@@ -5,7 +5,6 @@ import { api } from '../lib/api';
 import { splitHighlightSegments } from '../lib/workspaceLogic';
 import { usePersistedScroll } from '../lib/hooks';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
-import { GlassLayer, NOTION_BACKDROP_SELECTOR, NOTION_FIELD_OPTICS, NOTION_SKIP_SELECTOR } from './liquid-glass';
 
 interface SearchViewProps {
   initialQuery: string;
@@ -138,20 +137,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
         {/* Liquid Glass Search Input */}
         <div
-          data-glass-host=""
           data-glass-static=""
-          className="notion-glass-field overflow-visible relative flex items-center h-11 rounded-full"
+          className="notion-glass-field relative flex items-center h-11 rounded-full"
         >
-          <GlassLayer
-            material="clear"
-            tint={0.86}
-            blur={10}
-            backdrop={NOTION_BACKDROP_SELECTOR}
-            except={NOTION_SKIP_SELECTOR}
-            swell={false}
-            pull={false}
-            optics={NOTION_FIELD_OPTICS}
-          />
           <Search className="w-[18px] h-[18px] absolute z-10 left-3.5 text-[#787774] dark:text-[#8E8C87] pointer-events-none" />
           <input
             type="text"
@@ -205,7 +193,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
         ref={scrollRef}
         onScroll={persistScroll}
         className="notion-scroll flex-1 px-3 sm:px-5 pt-3"
-        style={{ paddingBottom: 'calc(var(--safe-bottom) + 24px)' }}
+        style={{ paddingBottom: 'calc(var(--dock-bottom) + 20px)' }}
       >
         {!query.trim() ? (
           <div>

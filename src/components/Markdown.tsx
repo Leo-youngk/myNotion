@@ -1,28 +1,437 @@
-import React, { memo, useMemo } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeHighlight from 'rehype-highlight';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  FileInput,
+  Flame,
+  Info,
+  Lightbulb,
+  Sparkles,
+  WrapText,
+  X,
+} from 'lucide-react';
 import { sanitizeHref } from '../lib/workspaceLogic';
 import { splitMarkdownBlocks } from '../lib/markdownBlocks';
+import {
+  formatCodeLanguage,
+  parseCalloutHeader,
+  stabilizeStreamingMarkdown,
+  tableRowsToTsv,
+  type CalloutKind,
+} from '../lib/markdownEnhance';
+import { NotionPageIcon } from './NotionIcons';
 
 interface MarkdownProps {
   text: string;
   className?: string;
   /** Called for [[pageId|Title]] workspace links. */
   onOpenPage?: (pageId: string) => void;
+  /** Optional callback to insert a code block or snippet directly into the current Notion page. */
+  onInsert?: (markdown: string) => void;
 }
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [
+  [rehypeHighlight, { detect: true, ignoreMissing: true }] as const,
+  [rehypeKatex, { strict: false, throwOnError: false }] as const,
+];
+
+const COLLAPSE_LINE_THRESHOLD = 18;
 
 // Turn workspace mentions into regular links with a custom scheme the renderer understands.
 function preprocess(text: string): string {
-  return text.replace(/\[\[([a-zA-Z0-9_-]+)\|([^\]]+)\]\]/g, (_m, id: string, title: string) => `[📄 ${title}](#page:${id})`);
+  return text.replace(/\[\[([a-zA-Z0-9_-]+)\|([^\]]+)\]\]/g, (_m, id: string, title: string) => `[${title}](#page:${id})`);
 }
 
 function urlTransform(url: string): string {
   return url.startsWith('#page:') ? url : sanitizeHref(url) || '';
 }
 
-function useMarkdownComponents(onOpenPage?: (pageId: string) => void): Components {
+function extractNodeText(node: React.ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return '';
+}
+
+function copyText(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    return navigator.clipboard
+      .writeText(text)
+      .then(() => true)
+      .catch(() => false);
+  }
+  return Promise.resolve(false);
+}
+
+const CALLOUT_STYLES: Record<
+  CalloutKind,
+  { bg: string; border: string; iconColor: string; titleColor: string; Icon: React.ComponentType<{ className?: string }> }
+> = {
+  note: {
+    bg: 'bg-[#F3F6FA] dark:bg-[#1E2733]',
+    border: 'border-[#2383E2]/18 dark:border-[#529CCA]/24',
+    iconColor: 'text-[#2383E2] dark:text-[#63A9E8]',
+    titleColor: 'text-[#1D5A96] dark:text-[#89C0F2]',
+    Icon: Info,
+  },
+  tip: {
+    bg: 'bg-[#F1F7F3] dark:bg-[#1C2A22]',
+    border: 'border-[#2E7D52]/18 dark:border-[#4BA373]/24',
+    iconColor: 'text-[#2E7D52] dark:text-[#66C28F]',
+    titleColor: 'text-[#215C3C] dark:text-[#8CD6AC]',
+    Icon: Lightbulb,
+  },
+  important: {
+    bg: 'bg-[#F6F2FA] dark:bg-[#272030]',
+    border: 'border-[#9065B0]/20 dark:border-[#B48BD6]/25',
+    iconColor: 'text-[#9065B0] dark:text-[#C29CE2]',
+    titleColor: 'text-[#6A4785] dark:text-[#D3B6ED]',
+    Icon: Sparkles,
+  },
+  warning: {
+    bg: 'bg-[#FBF6EA] dark:bg-[#2D2518]',
+    border: 'border-[#CB912F]/24 dark:border-[#E0A948]/26',
+    iconColor: 'text-[#C4841D] dark:text-[#EBB95E]',
+    titleColor: 'text-[#8C5B0E] dark:text-[#F3CB82]',
+    Icon: AlertTriangle,
+  },
+  caution: {
+    bg: 'bg-[#FDF2F2] dark:bg-[#2E1E1F]',
+    border: 'border-[#EB5757]/22 dark:border-[#F07171]/26',
+    iconColor: 'text-[#D44C47] dark:text-[#F2827E]',
+    titleColor: 'text-[#9E2F2B] dark:text-[#F7A3A0]',
+    Icon: Flame,
+  },
+};
+
+function stripCalloutPrefix(node: React.ReactNode, rawPrefixMatch: RegExp): React.ReactNode {
+  if (typeof node === 'string') {
+    return node.replace(rawPrefixMatch, '');
+  }
+  if (Array.isArray(node)) {
+    let stripped = false;
+    return node.map((child, idx) => {
+      if (stripped) return child;
+      const text = extractNodeText(child);
+      if (rawPrefixMatch.test(text)) {
+        stripped = true;
+        return <React.Fragment key={idx}>{stripCalloutPrefix(child, rawPrefixMatch)}</React.Fragment>;
+      }
+      return child;
+    });
+  }
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return React.cloneElement(node, undefined, stripCalloutPrefix(node.props.children, rawPrefixMatch));
+  }
+  return node;
+}
+
+const MarkdownCodeBlock: React.FC<{
+  children: React.ReactNode;
+  onInsert?: (markdown: string) => void;
+}> = memo(function MarkdownCodeBlock({ children, onInsert }) {
+  const [copied, setCopied] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  const codeEl = React.Children.toArray(children).find((child) =>
+    React.isValidElement(child)
+  ) as React.ReactElement<{ className?: string; children?: React.ReactNode }> | undefined;
+
+  const className = codeEl?.props?.className || '';
+  const langMatch = /language-([^\s]+)/i.exec(className);
+  const rawLang = langMatch ? langMatch[1] : '';
+  const displayLang = formatCodeLanguage(rawLang);
+  const rawCode = useMemo(() => extractNodeText(codeEl?.props?.children ?? children).replace(/\n$/, ''), [codeEl, children]);
+  const lineCount = useMemo(() => (rawCode ? rawCode.split('\n').length : 0), [rawCode]);
+  const isCollapsible = lineCount > COLLAPSE_LINE_THRESHOLD;
+
+  const handleCopy = useCallback(() => {
+    void copyText(rawCode).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    });
+  }, [rawCode]);
+
+  const handleInsert = useCallback(() => {
+    if (!onInsert) return;
+    const fenceLang = rawLang || '';
+    onInsert(`\`\`\`${fenceLang}\n${rawCode}\n\`\`\``);
+  }, [onInsert, rawLang, rawCode]);
+
+  return (
+    <div className="notion-code-card group/code my-3 rounded-[11px] border border-black/[0.075] dark:border-white/[0.085] bg-[#F7F6F3] dark:bg-[#222220] overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-black/[0.055] dark:border-white/[0.065] bg-black/[0.02] dark:bg-white/[0.025]">
+        <div className="flex items-center gap-2 min-w-0 text-[12px] text-[#787774] dark:text-[#9B9A97] select-none">
+          <span className="font-medium text-[#5A5956] dark:text-[#C7C6C2] truncate">{displayLang}</span>
+          {lineCount > 10 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums shrink-0">{lineCount} 行</span>
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            data-glass-press="subtle"
+            onClick={() => setWrapped((v) => !v)}
+            aria-label={wrapped ? '取消自动换行' : '自动换行'}
+            title={wrapped ? '取消自动换行' : '自动换行'}
+            className={`h-7 px-1.5 rounded-md inline-flex items-center justify-center transition-colors ${
+              wrapped
+                ? 'bg-black/[0.08] dark:bg-white/[0.12] text-[#191919] dark:text-[#EBEBEB]'
+                : 'text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.055] dark:hover:bg-white/[0.08] hover:text-[#191919] dark:hover:text-[#EBEBEB]'
+            }`}
+          >
+            <WrapText className="w-3.5 h-3.5" />
+          </button>
+
+          {onInsert && (
+            <button
+              type="button"
+              data-glass-press="subtle"
+              onClick={handleInsert}
+              aria-label="插入代码块到页面"
+              title="插入到页面"
+              className="h-7 px-2 rounded-md inline-flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.055] dark:hover:bg-white/[0.08] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
+            >
+              <FileInput className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">插入</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-glass-press="subtle"
+            onClick={handleCopy}
+            aria-label="复制代码"
+            className={`h-7 px-2 rounded-md inline-flex items-center gap-1 text-[12px] transition-colors ${
+              copied
+                ? 'text-[#2E7D52] dark:text-[#66C28F]'
+                : 'text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.055] dark:hover:bg-white/[0.08] hover:text-[#191919] dark:hover:text-[#EBEBEB]'
+            }`}
+          >
+            {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="relative">
+        <pre
+          className={`notion-code-pre !m-0 !rounded-none !bg-transparent px-3.5 py-3 text-[13.5px] leading-[1.6] ${
+            wrapped ? 'whitespace-pre-wrap break-words' : 'overflow-x-auto'
+          } ${isCollapsible && !expanded ? 'max-h-[340px] overflow-hidden' : ''}`}
+        >
+          {children}
+        </pre>
+
+        {isCollapsible && !expanded && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#F7F6F3] via-[#F7F6F3]/85 to-transparent dark:from-[#222220] dark:via-[#222220]/85" />
+        )}
+      </div>
+
+      {isCollapsible && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="w-full py-1.5 border-t border-black/[0.055] dark:border-white/[0.065] flex items-center justify-center gap-1 text-[12px] font-medium text-[#787774] dark:text-[#ABA9A4] hover:text-[#191919] dark:hover:text-[#EBEBEB] hover:bg-black/[0.03] dark:hover:bg-white/[0.04] transition-colors"
+        >
+          {expanded ? (
+            <>
+              <ChevronUp className="w-3.5 h-3.5" />
+              <span>收起代码</span>
+            </>
+          ) : (
+            <>
+              <ChevronDown className="w-3.5 h-3.5" />
+              <span>展开全部 {lineCount} 行</span>
+            </>
+          )}
+        </button>
+      )}
+    </div>
+  );
+});
+
+const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = memo(function MarkdownTableCard({ children }) {
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyTable = useCallback(() => {
+    const table = tableRef.current;
+    if (!table) return;
+    const rows = Array.from(table.querySelectorAll('tr')).map((tr) =>
+      Array.from(tr.querySelectorAll('th, td')).map((cell) => cell.textContent || '')
+    );
+    const tsv = tableRowsToTsv(rows);
+    void copyText(tsv).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    });
+  }, []);
+
+  return (
+    <div className="notion-table-card my-3 rounded-[11px] border border-black/[0.08] dark:border-white/[0.09] bg-[#FFFFFF] dark:bg-[#1E1E1D] overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-black/[0.055] dark:border-white/[0.065] bg-[#F9F9F8] dark:bg-white/[0.025]">
+        <span className="text-[12px] font-medium text-[#787774] dark:text-[#9B9A97] select-none">数据表格</span>
+        <button
+          type="button"
+          data-glass-press="subtle"
+          onClick={handleCopyTable}
+          aria-label="复制表格内容"
+          className={`h-6 px-2 rounded-md inline-flex items-center gap-1 text-[12px] transition-colors ${
+            copied
+              ? 'text-[#2E7D52] dark:text-[#66C28F]'
+              : 'text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.055] dark:hover:bg-white/[0.08] hover:text-[#191919] dark:hover:text-[#EBEBEB]'
+          }`}
+        >
+          {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+          <span>{copied ? '已复制' : '复制表格'}</span>
+        </button>
+      </div>
+      <div className="overflow-x-auto [-webkit-overflow-scrolling:touch]">
+        <table ref={tableRef} className="notion-md-table w-full border-collapse text-[14px] leading-[1.55] tabular-nums">
+          {children}
+        </table>
+      </div>
+    </div>
+  );
+});
+
+const MarkdownBlockquote: React.FC<{ children: React.ReactNode }> = memo(function MarkdownBlockquote({ children }) {
+  const childArray = React.Children.toArray(children).filter(
+    (c) => !(typeof c === 'string' && c.trim() === '')
+  );
+  const firstChild = childArray[0];
+  const firstText = extractNodeText(firstChild);
+  const callout = parseCalloutHeader(firstText);
+
+  if (callout) {
+    const style = CALLOUT_STYLES[callout.kind];
+    const Icon = style.Icon;
+    const prefixRe = /^\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+[^\n]*)?\n?/i;
+    const cleanedFirst = stripCalloutPrefix(firstChild, prefixRe);
+    const hasFirstBody = extractNodeText(cleanedFirst).trim().length > 0;
+
+    return (
+      <div
+        role="note"
+        className={`notion-md-callout my-3 px-3.5 py-3 rounded-[11px] border ${style.bg} ${style.border} flex items-start gap-2.5`}
+      >
+        <Icon className={`w-[18px] h-[18px] shrink-0 mt-[2px] ${style.iconColor}`} />
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className={`text-[13.5px] font-semibold leading-[1.35] ${style.titleColor}`}>{callout.title}</div>
+          <div className="notion-md-callout-body text-[14.5px] leading-[1.6] text-[#262624] dark:text-[#E3E3E0]">
+            {hasFirstBody && cleanedFirst}
+            {childArray.slice(1)}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <blockquote className="notion-md-quote my-3 px-3.5 py-2.5 rounded-[10px] bg-black/[0.025] dark:bg-white/[0.038] border border-black/[0.06] dark:border-white/[0.075] text-[#4A4945] dark:text-[#CFCFC9]">
+      {children}
+    </blockquote>
+  );
+});
+
+const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function MarkdownImage({ src, alt }) {
+  const [failed, setFailed] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
+
+  useEffect(() => {
+    if (!zoomed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomed(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [zoomed]);
+
+  if (!src || failed) {
+    return (
+      <span className="my-2 inline-flex items-center gap-2 px-3 py-2 rounded-[10px] border border-black/[0.08] dark:border-white/[0.09] bg-[#F7F6F3] dark:bg-white/[0.04] text-[13px] text-[#787774] dark:text-[#9B9A97]">
+        <span>图片暂不可用{alt ? `：${alt}` : ''}</span>
+      </span>
+    );
+  }
+
+  const portalTarget = typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setZoomed(true)}
+        aria-label={alt ? `放大查看图片：${alt}` : '放大查看图片'}
+        className="block my-2.5 rounded-[10px] overflow-hidden border border-black/[0.07] dark:border-white/[0.08] cursor-zoom-in focus-visible:outline-2 focus-visible:outline-[#2383E2]"
+      >
+        <img
+          src={src}
+          alt={alt || '文档插图'}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          className="max-w-full max-h-[380px] object-contain block"
+        />
+      </button>
+
+      {zoomed &&
+        portalTarget &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={alt || '图片预览'}
+            onClick={() => setZoomed(false)}
+            className="fixed inset-0 z-[260] bg-black/80 flex items-center justify-center p-4 animate-[notion-fade-in_160ms_ease-out]"
+          >
+            <button
+              type="button"
+              onClick={() => setZoomed(false)}
+              aria-label="关闭图片预览"
+              className="absolute top-[calc(var(--safe-top)+12px)] right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={src}
+              alt={alt || '文档插图'}
+              referrerPolicy="no-referrer"
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[86dvh] rounded-xl object-contain shadow-2xl"
+            />
+          </div>,
+          portalTarget
+        )}
+    </>
+  );
+});
+
+function useMarkdownComponents(
+  onOpenPage?: (pageId: string) => void,
+  onInsert?: (markdown: string) => void
+): Components {
   return useMemo<Components>(
     () => ({
       a: ({ href, children }) => {
@@ -31,13 +440,15 @@ function useMarkdownComponents(onOpenPage?: (pageId: string) => void): Component
           return (
             <a
               href={`/page/${encodeURIComponent(id)}`}
-              className="notion-md-mention"
+              data-glass-press="subtle"
+              className="notion-md-mention inline-flex items-center gap-1 px-1.5 py-0.5 -my-0.5 rounded-[6px] bg-black/[0.045] dark:bg-white/[0.075] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] no-underline text-[#191919] dark:text-[#EBEBEB] font-medium transition-colors"
               onClick={(e) => {
                 e.preventDefault();
                 onOpenPage?.(id);
               }}
             >
-              {children}
+              <NotionPageIcon className="w-3.5 h-3.5 shrink-0 text-[#787774] dark:text-[#9B9A97]" />
+              <span className="underline decoration-black/25 dark:decoration-white/25 underline-offset-[3px]">{children}</span>
             </a>
           );
         }
@@ -47,9 +458,31 @@ function useMarkdownComponents(onOpenPage?: (pageId: string) => void): Component
           </a>
         );
       },
-      input: ({ checked }) => <input type="checkbox" checked={Boolean(checked)} readOnly />,
+      pre: ({ children }) => <MarkdownCodeBlock onInsert={onInsert}>{children}</MarkdownCodeBlock>,
+      table: ({ children }) => <MarkdownTableCard>{children}</MarkdownTableCard>,
+      blockquote: ({ children }) => <MarkdownBlockquote>{children}</MarkdownBlockquote>,
+      img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
+      input: ({ checked, type }) => {
+        if (type === 'checkbox') {
+          const isChecked = Boolean(checked);
+          return (
+            <span
+              role="checkbox"
+              aria-checked={isChecked}
+              className={`notion-md-checkbox inline-flex items-center justify-center w-[15px] h-[15px] rounded-[4px] mr-2 align-[-2px] transition-colors ${
+                isChecked
+                  ? 'bg-[#2383E2] text-white border border-[#2383E2]'
+                  : 'border-[1.5px] border-black/28 dark:border-white/30 bg-transparent'
+              }`}
+            >
+              {isChecked && <Check className="w-3 h-3" strokeWidth={3} />}
+            </span>
+          );
+        }
+        return <input type={type} checked={Boolean(checked)} readOnly />;
+      },
     }),
-    [onOpenPage]
+    [onOpenPage, onInsert]
   );
 }
 
@@ -57,35 +490,63 @@ function useMarkdownComponents(onOpenPage?: (pageId: string) => void): Component
 const MarkdownFragment = memo(function MarkdownFragment({
   text,
   onOpenPage,
+  onInsert,
+  animateEnter = false,
 }: {
   text: string;
   onOpenPage?: (pageId: string) => void;
+  onInsert?: (markdown: string) => void;
+  animateEnter?: boolean;
 }) {
-  const components = useMarkdownComponents(onOpenPage);
-  return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} urlTransform={urlTransform} components={components}>
+  const components = useMarkdownComponents(onOpenPage, onInsert);
+  const content = (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={REHYPE_PLUGINS as unknown as React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']}
+      urlTransform={urlTransform}
+      components={components}
+    >
       {preprocess(text)}
     </ReactMarkdown>
   );
+  if (animateEnter) {
+    return <div className="notion-md-stream-chunk">{content}</div>;
+  }
+  return content;
 });
 
-export const Markdown: React.FC<MarkdownProps> = memo(({ text, className, onOpenPage }) => (
+export const Markdown: React.FC<MarkdownProps> = memo(({ text, className, onOpenPage, onInsert }) => (
   <div className={`notion-md ${className || ''}`}>
-    <MarkdownFragment text={text} onOpenPage={onOpenPage} />
+    <MarkdownFragment text={text} onOpenPage={onOpenPage} onInsert={onInsert} />
   </div>
 ));
 Markdown.displayName = 'Markdown';
 
 /**
- * Markdown for a reply that is still streaming: finished chunks are memoized, so each token only
- * re-parses the last paragraph instead of the whole reply (O(n) per token → O(1)).
+ * Markdown for a reply that is still streaming:
+ * - Splits into top-level blocks so finished paragraphs are memoized (O(1) per token).
+ * - Stabilizes unclosed syntax (**, ~~, `, ```, $$) on the active tail chunk so formatting never flickers.
+ * - Gently fades in each newly revealed block for buttery ChatGPT / Notion AI feel.
  */
-export const StreamingMarkdown: React.FC<MarkdownProps> = memo(({ text, className, onOpenPage }) => {
-  const blocks = useMemo(() => splitMarkdownBlocks(text), [text]);
+export const StreamingMarkdown: React.FC<MarkdownProps> = memo(({ text, className, onOpenPage, onInsert }) => {
+  const blocks = useMemo(() => {
+    const raw = splitMarkdownBlocks(text);
+    if (raw.length === 0) return raw;
+    const lastIdx = raw.length - 1;
+    raw[lastIdx] = stabilizeStreamingMarkdown(raw[lastIdx]);
+    return raw;
+  }, [text]);
+
   return (
     <div className={`notion-md ${className || ''}`}>
       {blocks.map((block, i) => (
-        <MarkdownFragment key={i} text={block} onOpenPage={onOpenPage} />
+        <MarkdownFragment
+          key={i}
+          text={block}
+          onOpenPage={onOpenPage}
+          onInsert={onInsert}
+          animateEnter
+        />
       ))}
     </div>
   );

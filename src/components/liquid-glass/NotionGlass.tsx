@@ -1,97 +1,20 @@
-import React, { forwardRef, memo } from 'react';
-import { GlassLayer, type GlassOptics } from './glass-layer';
-import { GlassLens } from './glass-lens';
+import React, { forwardRef, memo, useId } from 'react';
+import { motion } from 'motion/react';
+import type { GlassOptics } from './glass-layer';
 
 /**
- * Calibrated iOS 26 / Notion Liquid Glass optical presets.
- * Scoped via `backdrop="[data-glass-backdrop]"` and `except="[data-glass-skip]"`
- * so each lens only snapshots the active screen's scrolling content directly behind it.
+ * Shared selectors kept for backdrop / skip markup compatibility.
  */
 export const NOTION_BACKDROP_SELECTOR = '[data-glass-backdrop]';
 export const NOTION_SKIP_SELECTOR = '[data-glass-skip]';
 
-export const NOTION_DOCK_OPTICS: GlassOptics = {
-  bendMode: 'edge',
-  refraction: 1.05,
-  bendDepth: 0.92,
-  bendCurve: 2.0,
-  dispersion: 0.085,
-  saturation: 1.55,
-  rim: 0.95,
-  rimWidth: 1.05,
-  fresnel: 0.88,
-  inner: 0.85,
-  reflection: 0.85,
-  caustic: 0.68,
-  mirror: 0.75,
-  shadow: 0.82,
-  shadowSoftness: 0.88,
-  shadowOffset: 0.72,
-  borderColor: '#000000',
-  borderAlpha: 0.05,
-  borderWidth: 0.8,
-  dark: {
-    tint: 0.64,
-    tintColor: '#252523',
-    borderColor: '#ffffff',
-    borderAlpha: 0.22,
-    outlineColor: '#000000',
-    outlineAlpha: 0.34,
-  },
-};
-
-export const NOTION_HEADER_OPTICS: GlassOptics = {
-  ...NOTION_DOCK_OPTICS,
-  refraction: 0.9,
-  dispersion: 0.06,
-  shadow: 0.48,
-  shadowSoftness: 0.8,
-  shadowOffset: 0.52,
-  dark: {
-    tint: 0.68,
-    tintColor: '#262624',
-    borderColor: '#ffffff',
-    borderAlpha: 0.2,
-    outlineColor: '#000000',
-    outlineAlpha: 0.28,
-  },
-};
-
-export const NOTION_FIELD_OPTICS: GlassOptics = {
-  ...NOTION_HEADER_OPTICS,
-  refraction: 0.78,
-  dispersion: 0.04,
-  shadow: 0.42,
-  cursorLight: false,
-  dark: {
-    tint: 0.74,
-    tintColor: '#262624',
-    borderColor: '#ffffff',
-    borderAlpha: 0.18,
-    outlineColor: '#000000',
-    outlineAlpha: 0.26,
-  },
-};
-
-export const NOTION_COMPOSER_EXPANDED_OPTICS: GlassOptics = {
-  ...NOTION_FIELD_OPTICS,
-  refraction: 0.65,
-  bendCurve: 4.5,
-  shadow: 0.75,
-  shadowSoftness: 0.95,
-  shadowOffset: 0.7,
-  dark: {
-    tint: 0.86,
-    tintColor: '#252523',
-    borderColor: '#ffffff',
-    borderAlpha: 0.2,
-    outlineColor: '#000000',
-    outlineAlpha: 0.35,
-  },
-};
+export const NOTION_DOCK_OPTICS: GlassOptics = {};
+export const NOTION_HEADER_OPTICS: GlassOptics = {};
+export const NOTION_FIELD_OPTICS: GlassOptics = {};
+export const NOTION_COMPOSER_EXPANDED_OPTICS: GlassOptics = {};
 
 export interface NotionGlassButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'dock' | 'header';
+  variant?: 'dock' | 'header' | 'ring';
   tint?: number;
   blur?: number;
   pull?: boolean;
@@ -99,15 +22,17 @@ export interface NotionGlassButtonProps extends React.ButtonHTMLAttributes<HTMLB
 }
 
 /**
- * Liquid Glass button (orb or pill) powered by bilalgursen/liquid-glass WebGL2 lens engine,
- * with graceful CSS backdrop-filter fallback before first frame or under reduced motion.
+ * Crisp iOS 26 / Notion Liquid Glass button (orb or pill).
+ * Rendered with artifact-free CSS frost + specular rim + radial finger glow, driven by
+ * `src/lib/glassPress.ts` spring grow & directional gel-stretch physics (zero WebGL distortion
+ * inside sliding sheets or transformed containers, zero iOS Safari WebGL context loss).
  */
 export const NotionGlassButton = memo(
   forwardRef<HTMLButtonElement, NotionGlassButtonProps>(function NotionGlassButton(
     {
       variant = 'dock',
-      tint,
-      blur,
+      tint: _tint,
+      blur: _blur,
       pull = true,
       swell = true,
       className = '',
@@ -117,29 +42,21 @@ export const NotionGlassButton = memo(
     },
     ref
   ) {
-    const optics = variant === 'header' ? NOTION_HEADER_OPTICS : NOTION_DOCK_OPTICS;
-    const resolvedTint = tint ?? (variant === 'header' ? 0.78 : 0.74);
-    const resolvedBlur = blur ?? (variant === 'header' ? 8 : 7);
-    const baseClass = variant === 'header' ? 'notion-glass-subtle' : 'notion-glass';
+    const baseClass =
+      variant === 'ring'
+        ? 'notion-glass-ring'
+        : variant === 'header'
+        ? 'notion-glass-subtle'
+        : 'notion-glass';
 
     return (
       <button
         ref={ref}
         type={type}
-        data-glass-host=""
-        className={`${baseClass} overflow-visible cursor-pointer select-none ${className}`.trim()}
+        data-glass-static={!pull && !swell ? '' : undefined}
+        className={`${baseClass} cursor-pointer select-none ${className}`.trim()}
         {...rest}
       >
-        <GlassLayer
-          material="clear"
-          tint={resolvedTint}
-          blur={resolvedBlur}
-          backdrop={NOTION_BACKDROP_SELECTOR}
-          except={NOTION_SKIP_SELECTOR}
-          pull={pull}
-          swell={swell}
-          optics={optics}
-        />
         {children}
       </button>
     );
@@ -162,7 +79,7 @@ export interface NotionGlassSegmentedProps<T extends string> {
 }
 
 /**
- * Segmented control with a real refracting sliding Liquid Glass droplet lens (GlassLens).
+ * Native Notion iOS segmented control with a crisp spring-sliding Liquid Glass indicator.
  */
 export function NotionGlassSegmented<T extends string>({
   options,
@@ -171,14 +88,14 @@ export function NotionGlassSegmented<T extends string>({
   ariaLabel,
   className = '',
 }: NotionGlassSegmentedProps<T>) {
+  const layoutId = useId();
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      data-glass-host=""
-      className={`relative isolate grid grid-cols-3 gap-1 p-1 rounded-2xl bg-black/[0.045] dark:bg-white/[0.075] ${className}`.trim()}
+      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+      className={`relative isolate grid gap-1 p-1 rounded-2xl bg-black/[0.048] dark:bg-white/[0.075] border border-black/[0.04] dark:border-white/[0.06] ${className}`.trim()}
     >
-      <GlassLens value={value} />
       {options.map((opt) => {
         const selected = opt.value === value;
         return (
@@ -188,22 +105,24 @@ export function NotionGlassSegmented<T extends string>({
             role="radio"
             aria-checked={selected}
             aria-label={opt.ariaLabel}
+            data-glass-press="subtle"
             onClick={() => onChange(opt.value)}
             className={`relative h-10 px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-[14px] font-medium whitespace-nowrap transition-colors duration-150 select-none cursor-pointer ${
               selected
-                ? 'text-[#191919] dark:text-[#EBEBEB] [[data-glass-traveling]_&]:text-[#787774] dark:[[data-glass-traveling]_&]:text-[#9B9A97]'
+                ? 'text-[#191919] dark:text-[#EBEBEB]'
                 : 'text-[#787774] dark:text-[#9B9A97] hover:text-[#191919] dark:hover:text-[#EBEBEB]'
             }`}
           >
             {selected && (
-              <span
+              <motion.span
+                layoutId={`segmented-pill-${layoutId}`}
                 aria-hidden="true"
-                data-glass-highlight=""
-                className="absolute inset-0 rounded-xl bg-white dark:bg-[#383835] shadow-[0_1px_3px_rgba(0,0,0,0.08)] [[data-glass-moving]_&]:opacity-0"
+                transition={{ type: 'spring', stiffness: 460, damping: 30, mass: 0.72 }}
+                className="absolute inset-0 rounded-xl bg-white dark:bg-[#383835] shadow-[0_1px_3px_rgba(0,0,0,0.08),0_0_0_0.5px_rgba(0,0,0,0.05)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.35),inset_0_0.5px_0_rgba(255,255,255,0.12)]"
               />
             )}
-            {opt.icon && <span className="relative z-20 flex shrink-0">{opt.icon}</span>}
-            <span className="relative z-20">{opt.label}</span>
+            {opt.icon && <span className="relative z-10 flex shrink-0">{opt.icon}</span>}
+            <span className="relative z-10">{opt.label}</span>
           </button>
         );
       })}

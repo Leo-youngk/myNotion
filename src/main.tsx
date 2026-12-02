@@ -3,7 +3,9 @@ import App from './App.tsx';
 import './index.css';
 import { installViewportController } from './lib/viewport';
 import { installGlassPress } from './lib/glassPress';
+import { applyTypographyPreferences, loadTypographyPreferences } from './lib/typography';
 
+applyTypographyPreferences(loadTypographyPreferences());
 installViewportController();
 installGlassPress();
 

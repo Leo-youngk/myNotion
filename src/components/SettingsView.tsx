@@ -23,6 +23,15 @@ import { recoverableDrafts } from '../lib/offlineSync';
 import { blocksToMarkdown } from '../lib/workspaceLogic';
 import { api } from '../lib/api';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import {
+  FONT_SIZE_PRESETS,
+  getFontSizePreset,
+  loadTypographyPreferences,
+  NATIVE_IOS_FONTS,
+  saveTypographyPreferences,
+  type FontFamilyId,
+  type FontSizeId,
+} from '../lib/typography';
 import { ActionSheet } from './ActionSheet';
 import { NotionGlassSegmented } from './liquid-glass';
 
@@ -64,7 +73,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onNotify,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [typography, setTypography] = useState(() => loadTypographyPreferences());
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  const handleChangeFontFamily = (fontFamily: FontFamilyId) => {
+    setTypography((prev) => {
+      const next = { ...prev, fontFamily };
+      saveTypographyPreferences(next);
+      return next;
+    });
+  };
+
+  const handleChangeFontSize = (fontSize: FontSizeId) => {
+    setTypography((prev) => {
+      const next = { ...prev, fontSize };
+      saveTypographyPreferences(next);
+      return next;
+    });
+  };
   const [providerEdit, setProviderEdit] = useState<ProviderMetadata | null>(null);
   const [providerEndpoint, setProviderEndpoint] = useState('');
   const [providerKey, setProviderKey] = useState('');
@@ -250,6 +276,115 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 { value: 'light', label: '浅色模式', icon: <Sun className="w-4 h-4" /> },
               ]}
             />
+          </section>
+
+          {/* 1.5. Native iPhone Typography & Font Size */}
+          <section aria-label="字体与字号">
+            <div className="flex items-baseline justify-between mb-2.5 px-1">
+              <h2 className="text-[13.5px] font-medium text-[#787774] dark:text-[#8E8C87]">
+                字体与字号
+              </h2>
+              <span className="text-[12px] text-[#9B9A97] dark:text-[#7F7E7A] tabular-nums">
+                iPhone 原生字体 · {getFontSizePreset(typography.fontSize).hint}
+              </span>
+            </div>
+
+            <div className="rounded-2xl border border-black/[0.07] dark:border-white/[0.08] bg-[#F7F6F4]/75 dark:bg-[#222220] p-3.5 space-y-4">
+              {/* Live Typography Preview */}
+              <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#191919] border border-black/[0.055] dark:border-white/[0.065] px-3.5 py-3">
+                <div
+                  className="font-semibold text-[#191919] dark:text-[#EBEBEB] leading-[1.35] mb-1"
+                  style={{ fontSize: 'calc(18px * var(--font-scale, 1))' }}
+                >
+                  我的知识工作台 · Notion
+                </div>
+                <p
+                  className="text-[#4A4945] dark:text-[#C7C6C2] leading-[1.55]"
+                  style={{ fontSize: 'calc(15px * var(--font-scale, 1))' }}
+                >
+                  记录灵感、整理思路与高效协作，支持实时预览 120Hz 排版质感。
+                </p>
+              </div>
+
+              {/* Native iOS Font Picker */}
+              <div>
+                <div className="text-[12.5px] font-medium text-[#787774] dark:text-[#9B9A97] mb-2 px-0.5">
+                  字体风格
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="字体风格"
+                  className="grid grid-cols-2 sm:grid-cols-5 gap-2"
+                >
+                  {NATIVE_IOS_FONTS.map((font, index) => {
+                    const active = typography.fontFamily === font.id;
+                    return (
+                      <button
+                        key={font.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-glass-press="subtle"
+                        onClick={() => handleChangeFontFamily(font.id)}
+                        className={`relative rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer min-h-[66px] flex flex-col justify-between ${
+                          index === 0 ? 'col-span-2 sm:col-span-1' : ''
+                        } ${
+                          active
+                            ? 'bg-[#FFFFFF] dark:bg-[#2E2E2B] border border-[#2383E2] dark:border-[#529CCA] shadow-[0_1px_4px_rgba(35,131,226,0.12)]'
+                            : 'bg-[#FFFFFF]/70 dark:bg-[#1B1B1A] border border-black/[0.06] dark:border-white/[0.07] hover:bg-[#FFFFFF] dark:hover:bg-[#262624]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span
+                            className="text-[17px] font-semibold leading-none text-[#191919] dark:text-[#EBEBEB]"
+                            style={{ fontFamily: font.cssStack }}
+                          >
+                            {font.sample}
+                          </span>
+                          {active && (
+                            <span className="w-4 h-4 rounded-full bg-[#2383E2] text-white inline-flex items-center justify-center shrink-0">
+                              <Check className="w-2.5 h-2.5" strokeWidth={3} />
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1.5 min-w-0">
+                          <div className="text-[13px] font-medium text-[#191919] dark:text-[#EBEBEB] truncate">
+                            {font.label}
+                          </div>
+                          <div className="text-[11px] text-[#8A8985] dark:text-[#8E8C87] truncate mt-0.5">
+                            {font.subtitle}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Reading Font Size */}
+              <div>
+                <div className="flex items-center justify-between mb-2 px-0.5">
+                  <span className="text-[12.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                    阅读字号
+                  </span>
+                  <span className="text-[12px] text-[#9B9A97] dark:text-[#7F7E7A] select-none" aria-hidden="true">
+                    <span className="text-[11px]">A</span>
+                    <span className="mx-1.5 opacity-50">—</span>
+                    <span className="text-[14px] font-medium">A</span>
+                  </span>
+                </div>
+                <NotionGlassSegmented<FontSizeId>
+                  ariaLabel="阅读字号"
+                  value={typography.fontSize}
+                  onChange={handleChangeFontSize}
+                  options={FONT_SIZE_PRESETS.map((preset) => ({
+                    value: preset.id,
+                    label: preset.label,
+                    ariaLabel: `${preset.label}字号（${preset.hint}）`,
+                  }))}
+                />
+              </div>
+            </div>
           </section>
 
           {/* 2. PWA Installation (Mandatory per pwa-integration skill) */}

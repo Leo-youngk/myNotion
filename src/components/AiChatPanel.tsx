@@ -35,6 +35,7 @@ import type {
 } from '../types/workspace';
 import { api, subscribeRunEvents } from '../lib/api';
 import { offlineStore } from '../lib/offlineStore';
+import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
 import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
 import { AiThinkingActivity } from './AiThinkingActivity';
 import { Markdown, StreamingMarkdown } from './Markdown';
@@ -43,14 +44,7 @@ import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { ActionSheet } from './ActionSheet';
 import type { ModalPullHandlers } from './MobileOverlayShell';
-import {
-  GlassLayer,
-  NOTION_BACKDROP_SELECTOR,
-  NOTION_COMPOSER_EXPANDED_OPTICS,
-  NOTION_DOCK_OPTICS,
-  NOTION_SKIP_SELECTOR,
-  NotionGlassButton,
-} from './liquid-glass';
+import { NotionGlassButton } from './liquid-glass';
 
 const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMessage }) {
   const [expanded, setExpanded] = useState(false);
@@ -150,9 +144,9 @@ const AssistantMessage = memo(function AssistantMessage({
       {msg.content && (
         <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
           {isMsgStreaming ? (
-            <StreamingMarkdown text={msg.content} onOpenPage={onOpenPage} />
+            <StreamingMarkdown text={msg.content} onOpenPage={onOpenPage} onInsert={canInsert ? onInsert : undefined} />
           ) : (
-            <Markdown text={msg.content} onOpenPage={onOpenPage} />
+            <Markdown text={msg.content} onOpenPage={onOpenPage} onInsert={canInsert ? onInsert : undefined} />
           )}
           {isMsgStreaming && <span className="notion-stream-caret" aria-hidden="true" />}
         </div>
@@ -271,12 +265,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   isModal = false,
   modalPullHandlers,
 }) => {
+  const initialCachedThread = threadId ? threadCache.getSync(threadId) : undefined;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState('');
-  const [agentId, setAgentId] = useState(initialAgentId);
-  const [modelRef, setModelRef] = useState(defaultModelRef);
-  const [scope, setScope] = useState<ContextScope>(initialScope);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => initialCachedThread?.messages ?? []);
+  const [loadingThread, setLoadingThread] = useState<boolean>(() => Boolean(threadId && !initialCachedThread));
+  const [loadThreadError, setLoadThreadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [visibleCount, setVisibleCount] = useState(28);
+  const [input, setInput] = useState(() => initialCachedThread?.draft || '');
+  const [agentId, setAgentId] = useState(() => initialCachedThread?.agentId || initialAgentId);
+  const [modelRef, setModelRef] = useState(() => initialCachedThread?.modelRef || defaultModelRef);
+  const [scope, setScope] = useState<ContextScope>(() => initialCachedThread?.scope || initialScope);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -299,6 +298,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const syncedThreadIdRef = useRef<string | null>(null);
   const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef });
   initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef };
+  const liveMetaRef = useRef({ agentId, modelRef, scope });
+  liveMetaRef.current = { agentId, modelRef, scope };
   const [latestRun, setLatestRun] = useState<AiRunSnapshot | null>(null);
   const mounted = useRef(true);
   const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
@@ -363,18 +364,53 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(() => {
     if (!activeThreadId && !draftTouched.current && defaultModelRef) setModelRef((current) => current || defaultModelRef);
   }, [defaultModelRef, activeThreadId]);
+  useEffect(() => {
+    if (!activeThreadId) setAgentId(initialAgentId);
+  }, [initialAgentId, activeThreadId]);
   const selectedModel = allModels.find((m) => m.id === modelRef) || null;
   const activeAgent = agents.find((a) => a.id === agentId) || agents[0];
+  const isDialogueAgent =
+    activeAgent?.capabilityProfile === 'dialogue_notes' || activeAgent?.id === 'agent-deep-chat';
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
   messagesRef.current = messages;
+
+  const persistLiveThread = (
+    targetThreadId: string | null,
+    nextMessages: ChatMessage[],
+    stateOverride?: ChatThread['state'],
+    runOverride?: AiRunSnapshot | null,
+  ) => {
+    if (!targetThreadId || !nextMessages.length) return;
+    threadCache.commitLive(
+      targetThreadId,
+      {
+        agentId: liveMetaRef.current.agentId,
+        modelRef: liveMetaRef.current.modelRef,
+        scope: liveMetaRef.current.scope,
+        state: stateOverride,
+      },
+      nextMessages,
+      runOverride,
+    );
+  };
 
   // Sync when switching threadId from outside (ignore the echo when handleSend just minted this
   // threadId). Tracked separately from activeThreadIdRef, which starts at the prop: a panel mounted
   // straight onto an existing thread (every pushed chat screen) must still load its messages.
   useEffect(() => {
-    if (threadId !== null && threadId === syncedThreadIdRef.current) {
+    if (threadId !== null && threadId === syncedThreadIdRef.current && reloadNonce === 0) {
       return;
     }
+    // Persist any buffered deltas from the previous active thread before switching away.
+    const prevThreadId = activeThreadIdRef.current;
+    if (prevThreadId && prevThreadId !== threadId && messagesRef.current.length > 0) {
+      const pending = deltaBufferRef.current;
+      const snapshotMsgs = pending && pending.text
+        ? messagesRef.current.map((m) => (m.id === pending.id ? { ...m, content: m.content + pending.text } : m))
+        : messagesRef.current;
+      persistLiveThread(prevThreadId, snapshotMsgs);
+    }
+
     syncedThreadIdRef.current = threadId;
 
     unsubscribeRef.current?.();
@@ -393,11 +429,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setActiveRunId(null);
     setActiveToolName(null);
     setErrorBanner(null);
+    setLoadThreadError(null);
+    setVisibleCount(28);
     setComposerFocused(!threadId);
+    stickToBottomRef.current = true;
 
     const defaults = initialDefaultsRef.current;
 
     if (!threadId) {
+      setLoadingThread(false);
       setMessages([]);
       setInput('');
       setAttachments([]);
@@ -407,24 +447,52 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       return;
     }
 
+    // Frame-0 synchronous memory hit prevents any blank flash when reopening a thread.
+    const memCached = threadCache.getSync(threadId);
+    if (memCached) {
+      applyLoadedThread(memCached, false);
+      setLoadingThread(false);
+    } else {
+      setMessages([]);
+      setLoadingThread(true);
+    }
+
     let cancelled = false;
     const loadThread = async () => {
-      const cached = await offlineStore.getThread(threadId);
-      if (!cancelled && cached) {
-        applyLoadedThread(cached);
+      let hasLocal = Boolean(memCached);
+      if (!memCached) {
+        const idbCached = await threadCache.hydrateFromIdb(threadId);
+        if (!cancelled && idbCached) {
+          hasLocal = true;
+          applyLoadedThread(idbCached, false);
+          setLoadingThread(false);
+        }
       }
       try {
-        const fresh = await api.getThread(threadId);
+        const fresh = await threadCache.fetchFresh(threadId);
         if (cancelled) return;
-        applyLoadedThread(fresh);
-        await offlineStore.setThread(fresh);
+        applyLoadedThread(fresh, true);
+        setLoadingThread(false);
+        setLoadThreadError(null);
         api.touchRecent('thread', threadId).catch(() => {});
-        const { run } = await api.getThreadRun(threadId);
+
+        // Single-request optimization: GET /api/threads/:id already embeds latestRun.
+        // Fall back to /run only if talking to an older server without the embedded field.
+        let run = fresh.latestRun;
+        if (run === undefined) {
+          const runRes = await api.getThreadRun(threadId);
+          if (cancelled) return;
+          run = runRes.run;
+        }
         if (cancelled || !run) return;
         applyRun(run, false);
         if (run.state === 'queued' || run.state === 'running') connectRun(run.runId);
-      } catch {
-        // use cached if offline
+      } catch (err) {
+        if (cancelled) return;
+        setLoadingThread(false);
+        if (!hasLocal) {
+          setLoadThreadError(err instanceof Error ? err.message : '加载对话记录失败，请检查网络连接');
+        }
       }
     };
     void loadThread();
@@ -432,12 +500,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [threadId]);
+  }, [threadId, reloadNonce]);
 
-  const applyLoadedThread = (t: ChatThreadWithMessages) => {
-    setMessages(t.messages);
-    setAgentId(t.agentId || initialAgentId);
-    setModelRef(t.modelRef || defaultModelRef);
+  const applyLoadedThread = (t: ChatThreadWithMessages, reconcile: boolean) => {
+    setMessages((prev) => (reconcile && prev.length > 0 && prev[0]?.threadId === t.id ? mergeThreadMessages(prev, t.messages) : t.messages));
+    setAgentId(t.agentId || initialDefaultsRef.current.initialAgentId);
+    setModelRef(t.modelRef || initialDefaultsRef.current.defaultModelRef);
     setScope(t.scope || { mode: 'workspace', pageIds: [] });
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
@@ -458,6 +526,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     mounted.current = true;
     return () => {
       mounted.current = false;
+      const tid = activeThreadIdRef.current;
+      if (tid && messagesRef.current.length > 0) {
+        const pending = deltaBufferRef.current;
+        const snapshotMsgs = pending && pending.text
+          ? messagesRef.current.map((m) => (m.id === pending.id ? { ...m, content: m.content + pending.text } : m))
+          : messagesRef.current;
+        persistLiveThread(tid, snapshotMsgs);
+      }
       unsubscribeRef.current?.();
       if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
       if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
@@ -578,13 +654,23 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       id: run.assistantMessageId, threadId: run.threadId, role: 'assistant', content: run.text, status,
       error: run.error, modelRef: run.modelRef, toolReceipts: run.receipts, createdAt: run.startedAt, usage: run.usage,
     };
-    setMessages((items) => items.some((message) => message.id === next.id)
-      ? items.map((message) => message.id === next.id ? { ...message, ...next } : message)
-      : [...items, next]);
+    setMessages((items) => {
+      const updated = items.some((message) => message.id === next.id)
+        ? items.map((message) => message.id === next.id ? { ...message, ...next } : message)
+        : [...items, next];
+      persistLiveThread(
+        run.threadId,
+        updated,
+        inProgress ? 'streaming' : run.state === 'completed' ? 'idle' : run.state === 'error' ? 'error' : 'interrupted',
+        run,
+      );
+      return updated;
+    });
     if (!inProgress) {
       setActiveToolName(null);
       const elapsed = Date.parse(run.updatedAt) - Date.parse(run.startedAt);
       if (Number.isFinite(elapsed)) setMsgDurations((previous) => ({ ...previous, [next.id]: elapsed }));
+      onWorkspaceMutated();
     }
     const actionable = run.receipts.filter((receipt) => receipt.workspaceChanged);
     if (allowNavigation && actionable.length) onWorkspaceMutated();
@@ -608,9 +694,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       } else if (event.receipt && event.messageId) {
         setActiveToolName(null);
         const receipt = event.receipt;
-        setMessages((items) => items.map((message) => message.id === event.messageId
-          && !message.toolReceipts?.some((item) => item.opId === receipt.opId)
-          ? { ...message, toolReceipts: [...(message.toolReceipts || []), receipt] } : message));
+        setMessages((items) => {
+          const updated = items.map((message) => message.id === event.messageId
+            && !message.toolReceipts?.some((item) => item.opId === receipt.opId)
+            ? { ...message, toolReceipts: [...(message.toolReceipts || []), receipt] } : message);
+          persistLiveThread(activeThreadIdRef.current, updated, 'streaming');
+          return updated;
+        });
         presentReceipt(receipt, true);
       } else if (event.type === 'status') {
         setErrorBanner(null);
@@ -650,7 +740,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       activeThreadIdRef.current = started.threadId;
       syncedThreadIdRef.current = started.threadId;
       setActiveThreadId(started.threadId);
-      setMessages((items) => items.map((message) => message.id === userId || message.id === assistantId ? { ...message, threadId: started.threadId } : message));
+      setMessages((items) => {
+        const updated = items.map((message) => message.id === userId || message.id === assistantId ? { ...message, threadId: started.threadId } : message);
+        persistLiveThread(started.threadId, updated, 'streaming');
+        return updated;
+      });
       pendingRequest.current = null;
       if (!retryPrompt) {
         setInput('');
@@ -751,6 +845,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (!activeThreadId || messages.length <= 2) return;
     try {
       const compacted = await api.compactThread(activeThreadId);
+      threadCache.replaceExact(compacted);
       setMessages(compacted.messages);
       onNotify('已压缩上下文，原始记录仍可展开查看');
     } catch (err) {
@@ -771,7 +866,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     });
   };
 
-  const isBlank = messages.length === 0;
+  const isBlank = messages.length === 0 && !loadingThread && !loadThreadError;
+  const messageWindow = computeVisibleMessageWindow(messages.length, visibleCount);
+  const visibleMessages = messageWindow.startIndex > 0 ? messages.slice(messageWindow.startIndex) : messages;
   const hasBoundPages = scope.pageIds.length > 0 || Boolean(scope.selection);
   const canInsert = scope.pageIds.length > 0;
 
@@ -833,6 +930,24 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           label: '润色结构并补充细节',
           icon: <Wand2 className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
           prompt: '请帮我梳理当前页面的结构，指出可以优化或补充的部分。',
+        },
+      ]
+    : isDialogueAgent
+    ? [
+        {
+          label: '带我一起精读一本书，边聊边拆解',
+          icon: <Sparkles className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: '我想和你一起精读一本书，请像共读伙伴一样按章节带我梳理核心脉络，并随时一起深入探讨。',
+        },
+        {
+          label: '围绕一个问题展开深度思辨',
+          icon: <Wand2 className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: '我想和你深度探讨一个问题，请你用开放、有深度的思路和我一步步拆解。',
+        },
+        {
+          label: '把我们的探讨整理排版成一篇笔记',
+          icon: <ListChecks className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
+          prompt: '请把我们刚刚探讨的内容完整整合，用清晰的标题和结构化排版创建成一篇新笔记。',
         },
       ]
     : [
@@ -980,6 +1095,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           const el = e.currentTarget;
           const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
           stickToBottomRef.current = distFromBottom < 80;
+          if (el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
+            const prevHeight = el.scrollHeight;
+            setVisibleCount((c) => c + 30);
+            requestAnimationFrame(() => {
+              const delta = el.scrollHeight - prevHeight;
+              if (delta > 0) el.scrollTop += delta;
+            });
+          }
         }}
         onTouchStart={(e) => {
           if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
@@ -997,35 +1120,75 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onTouchCancel={(e) => {
           modalPullHandlers?.onTouchCancel(e);
         }}
-        className="notion-scroll flex-1 flex flex-col px-4 sm:px-6 pb-2"
-        style={{ paddingTop: compact ? '60px' : 'calc(var(--safe-top) + 64px)' }}
+        className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
+        style={{
+          paddingTop: compact ? '62px' : 'calc(var(--safe-top) + 66px)',
+          paddingBottom: 'calc(var(--dock-bottom) + 98px)',
+        }}
       >
-        {isBlank ? (
-          <div className="max-w-[540px] w-full mx-auto my-auto py-6 flex flex-col items-start">
-            <div className="mb-3.5">
-              <NotionAiAvatar size={46} mood="idle" />
+        {loadingThread && messages.length === 0 ? (
+          <div className="max-w-[720px] w-full mx-auto space-y-5 pt-3" aria-label="正在加载对话记录">
+            <div className="flex justify-end">
+              <div className="h-9 w-44 rounded-[18px] bg-black/[0.045] dark:bg-white/[0.055] animate-pulse" />
+            </div>
+            <div className="space-y-2.5 max-w-[85%]">
+              <div className="h-4 w-3/4 rounded-md bg-black/[0.04] dark:bg-white/[0.05] animate-pulse" />
+              <div className="h-4 w-11/12 rounded-md bg-black/[0.035] dark:bg-white/[0.045] animate-pulse" />
+              <div className="h-4 w-2/3 rounded-md bg-black/[0.03] dark:bg-white/[0.04] animate-pulse" />
+            </div>
+          </div>
+        ) : loadThreadError && messages.length === 0 ? (
+          <div className="max-w-[420px] w-full mx-auto my-auto py-8 text-center space-y-3">
+            <p className="text-[14.5px] text-[#787774] dark:text-[#ABA9A4]">{loadThreadError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setLoadThreadError(null);
+                setReloadNonce((n) => n + 1);
+              }}
+              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-black/[0.06] dark:bg-white/[0.08] text-[13.5px] font-medium text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.1] dark:hover:bg-white/[0.12]"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>重新加载记录</span>
+            </button>
+          </div>
+        ) : isBlank ? (
+          <div className="max-w-[540px] w-full mx-auto my-auto py-4 flex flex-col items-start">
+            <div className="mb-3">
+              {activeAgent?.icon && activeAgent.icon !== 'notion-ai' ? (
+                <div className="w-11 h-11 rounded-full bg-[#F4F4F3] dark:bg-[#2A2A28] flex items-center justify-center text-[22px]">
+                  {activeAgent.icon}
+                </div>
+              ) : (
+                <NotionAiAvatar size={44} mood="idle" />
+              )}
             </div>
             <h2 className="text-[21px] sm:text-[22px] font-semibold tracking-[-0.015em] text-[#191919] dark:text-[#EBEBEB] mb-1">
               {primaryScopedPage
                 ? `围绕「${primaryScopedPage.title.trim() || '当前页面'}」提问`
+                : isDialogueAgent
+                ? '想聊点什么，或一起读哪本书？'
                 : '今天有什么可以帮你？'}
             </h2>
             <p className="text-[14px] text-[#787774] dark:text-[#9B9A97] mb-5">
               {primaryScopedPage
                 ? '可直接总结、改写、扩写或将生成内容一键写回页面。'
-                : '可跨整个工作区检索笔记、起草计划、整理知识库或直接读写页面。'}
+                : isDialogueAgent
+                ? '保持模型原生对话与思辨能力，没有强制系统规则；聊完随时可整理排版并存成笔记。'
+                : '默认总控代理，可管理整个工作区、读写整理笔记并执行系统操作。'}
             </p>
             <div className="w-full space-y-1.5">
               {starterPrompts.map((item) => (
                 <button
                   key={item.label}
                   type="button"
+                  data-glass-press="subtle"
                   onClick={() => {
                     draftTouched.current = true;
                     setInput(item.prompt);
                     requestAnimationFrame(() => textareaRef.current?.focus());
                   }}
-                  className="notion-row w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#F7F6F4] dark:bg-[#232321] border border-black/[0.045] dark:border-white/[0.06] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] flex items-center gap-2.5 text-left text-[14.5px] text-[#262624] dark:text-[#E3E3E0]"
+                  className="notion-row w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#F7F6F4] dark:bg-[#222220] border border-black/[0.045] dark:border-white/[0.06] hover:bg-black/[0.045] dark:hover:bg-white/[0.075] flex items-center gap-2.5 text-left text-[14.5px] text-[#262624] dark:text-[#E3E3E0]"
                 >
                   <span className="shrink-0">{item.icon}</span>
                   <span className="truncate">{item.label}</span>
@@ -1035,26 +1198,60 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           </div>
         ) : (
           <div className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
-            {messages.map((msg) => {
-              if (msg.role === 'system' && msg.compactedMessages) return <CompactedMessage key={msg.id} msg={msg} />;
-              if (msg.role === 'user') return <UserMessage key={msg.id} msg={msg} />;
+            {messageWindow.hiddenCount > 0 && (
+              <div className="flex justify-center pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = messageScrollRef.current;
+                    const prevHeight = el?.scrollHeight ?? 0;
+                    setVisibleCount((c) => c + 30);
+                    if (el) {
+                      requestAnimationFrame(() => {
+                        const delta = el.scrollHeight - prevHeight;
+                        if (delta > 0) el.scrollTop += delta;
+                      });
+                    }
+                  }}
+                  className="h-8 px-3.5 rounded-full bg-black/[0.045] dark:bg-white/[0.06] text-[12.5px] text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+                >
+                  加载更早的 {messageWindow.hiddenCount} 条记录
+                </button>
+              </div>
+            )}
+            {visibleMessages.map((msg) => {
               const isMsgStreaming = msg.status === 'streaming';
+              if (msg.role === 'system' && msg.compactedMessages) {
+                return (
+                  <div key={msg.id} className="notion-msg-item">
+                    <CompactedMessage msg={msg} />
+                  </div>
+                );
+              }
+              if (msg.role === 'user') {
+                return (
+                  <div key={msg.id} className="notion-msg-item">
+                    <UserMessage msg={msg} />
+                  </div>
+                );
+              }
               return (
-                <AssistantMessage
-                  key={msg.id}
-                  msg={msg}
-                  activeToolName={isMsgStreaming ? activeToolName : null}
-                  elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
-                  hasBoundPages={hasBoundPages}
-                  canInsert={canInsert}
-                  onOpenPage={onOpenPageStable}
-                  onUndoReceipt={onUndoReceipt}
-                  onConfirmTool={onConfirmTool}
-                  onCopy={onCopyMessage}
-                  onRegenerate={onRegenerate}
-                  onContinue={latestRun?.assistantMessageId === msg.id ? onContinue : undefined}
-                  onInsert={onInsertMessage}
-                />
+                <div key={msg.id} className={isMsgStreaming ? undefined : 'notion-msg-item'}>
+                  <AssistantMessage
+                    msg={msg}
+                    activeToolName={isMsgStreaming ? activeToolName : null}
+                    elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
+                    hasBoundPages={hasBoundPages}
+                    canInsert={canInsert}
+                    onOpenPage={onOpenPageStable}
+                    onUndoReceipt={onUndoReceipt}
+                    onConfirmTool={onConfirmTool}
+                    onCopy={onCopyMessage}
+                    onRegenerate={onRegenerate}
+                    onContinue={latestRun?.assistantMessageId === msg.id ? onContinue : undefined}
+                    onInsert={onInsertMessage}
+                  />
+                </div>
               );
             })}
             <div ref={scrollEndRef} />
@@ -1062,9 +1259,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         )}
       </main>
 
-      {/* Error banner above composer */}
+      {/* Error banner above floating composer */}
       {errorBanner && (
-        <div className="shrink-0 mx-4 mb-2 px-3.5 py-2.5 rounded-xl bg-red-500/12 border border-red-500/25 text-red-500 text-[13.5px] flex items-center justify-between gap-2">
+        <div
+          style={{ bottom: 'calc(var(--dock-bottom) + 92px)' }}
+          className="absolute inset-x-4 z-20 max-w-[720px] mx-auto px-3.5 py-2.5 rounded-xl bg-red-500/12 backdrop-blur-md border border-red-500/25 text-red-500 text-[13.5px] flex items-center justify-between gap-2"
+        >
           <span className="truncate">{errorBanner}</span>
           <button
             type="button"
@@ -1080,27 +1280,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {/* Adaptive Dual-State Floating Liquid Glass Composer */}
       <div
         data-glass-skip=""
-        className="notion-bottom-fade pointer-events-none relative shrink-0 z-20 px-3.5 sm:px-5 pt-2"
+        className="notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 px-3.5 sm:px-5 pt-6"
         style={{ paddingBottom: 'var(--dock-bottom)' }}
       >
         <div
-          data-glass-host=""
           data-expanded={composerExpanded ? '' : undefined}
-          data-glass-static={composerExpanded ? '' : undefined}
+          data-glass-static=""
           data-ui-composer
-          className="notion-glass notion-composer overflow-visible pointer-events-auto max-w-[720px] mx-auto"
+          className="notion-glass notion-composer pointer-events-auto max-w-[720px] mx-auto"
         >
-          <GlassLayer
-            material="clear"
-            tint={composerExpanded ? 0.92 : 0.78}
-            blur={composerExpanded ? 12 : 8}
-            backdrop={NOTION_BACKDROP_SELECTOR}
-            except={NOTION_SKIP_SELECTOR}
-            swell={!composerExpanded}
-            pull={!composerExpanded}
-            restHeight={48}
-            optics={composerExpanded ? NOTION_COMPOSER_EXPANDED_OPTICS : NOTION_DOCK_OPTICS}
-          />
           {/* Removable Context Scope & Attachments Row */}
           {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0) && (
             <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
@@ -1185,7 +1373,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             ref={textareaRef}
             value={input}
             rows={1}
-            placeholder="万事问 AI"
+            placeholder={
+              isDialogueAgent
+                ? composerExpanded
+                  ? '自由探讨、一起读书，或让我存成笔记'
+                  : '继续探讨…'
+                : '万事问 AI'
+            }
             aria-label="向 AI 输入指令"
             onFocus={() => setComposerFocused(true)}
             onBlur={() => {
@@ -1216,7 +1410,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 void handleSend();
               }
             }}
-            className="notion-composer-input w-full bg-transparent resize-none text-[16.5px] leading-[1.42] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none max-h-[128px]"
+            className={`notion-composer-input w-full bg-transparent resize-none text-[16.5px] leading-[1.42] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none max-h-[128px] ${
+              composerExpanded ? '' : 'whitespace-nowrap overflow-hidden text-ellipsis'
+            }`}
           />
 
           {/* Row 2: Left (+, @) & Right (Model Selector, Notion Blue Send/Stop) */}
@@ -1328,28 +1524,41 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       </ActionSheet>
 
       {/* Agent Switcher Sheet */}
-      <ActionSheet open={showAgentSheet} title="选择个人代理" onClose={() => setShowAgentSheet(false)}>
+      <ActionSheet
+        open={showAgentSheet}
+        title="选择个人代理"
+        subtitle="切换不同能力边界的代理，随时在当前会话中生效"
+        onClose={() => setShowAgentSheet(false)}
+      >
         <div className="space-y-1 p-1">
-          {agents.map((ag) => (
-            <button
-              key={ag.id}
-              type="button"
-              onClick={() => {
-                setAgentId(ag.id);
-                setShowAgentSheet(false);
-              }}
-              className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-            >
-              <span className="w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-                {ag.icon === 'notion-ai' ? <NotionAiAvatar size={26} /> : ag.icon}
-              </span>
-              <div className="flex-1 min-w-0">
-                <div className="text-[15px] font-medium truncate">{ag.name}</div>
-                <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">{ag.description}</div>
-              </div>
-              {ag.id === agentId && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}
-            </button>
-          ))}
+          {agents.map((ag) => {
+            const agIsDialogue = ag.capabilityProfile === 'dialogue_notes' || ag.id === 'agent-deep-chat';
+            return (
+              <button
+                key={ag.id}
+                type="button"
+                onClick={() => {
+                  setAgentId(ag.id);
+                  setShowAgentSheet(false);
+                  if (activeThreadId) {
+                    api.updateThread(activeThreadId, { agentId: ag.id }).catch(() => {});
+                  }
+                }}
+                className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+              >
+                <span className="w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
+                  {ag.icon === 'notion-ai' ? <NotionAiAvatar size={26} /> : ag.icon}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[15px] font-medium truncate">{ag.name}</div>
+                  <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">
+                    {ag.description || (agIsDialogue ? '自由探讨 · 仅开放笔记创建与排版' : '默认总控 · 全部系统权限')}
+                  </div>
+                </div>
+                {ag.id === agentId && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}
+              </button>
+            );
+          })}
         </div>
       </ActionSheet>
 

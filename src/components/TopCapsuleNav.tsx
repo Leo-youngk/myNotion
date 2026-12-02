@@ -1,5 +1,5 @@
-import React, { memo, useEffect, useRef, useState } from 'react';
-import { motion, useMotionValueEvent, useSpring, useTransform, type MotionValue } from 'motion/react';
+import React, { memo, useLayoutEffect, useRef, useState } from 'react';
+import { motion, useTransform, type MotionValue } from 'motion/react';
 import { NotionChatBubbleIcon, NotionHomeIcon } from './NotionIcons';
 import { NotionGlassButton } from './liquid-glass';
 
@@ -16,11 +16,13 @@ interface TopCapsuleNavProps {
 
 const COMPACT_PILL_WIDTH = 48;
 const NAV_GAP = 8;
+const LABEL_HALF_SHIFT = 18;
+const ICON_TO_LABEL_OFFSET = 15;
 
 /**
  * Native Notion iOS 26 top capsule navigation:
- * - Status-bar / Dynamic Island safe-area shield prevents scrolling list content from colliding with system status icons.
- * - Workspace orb (Liquid Glass) + morphing Home / Chats capsules driven by measured GPU-friendly spring widths.
+ * - 100% GPU-composited pill morphing via clip-path + translate3d + opacity (zero mid-swipe React re-renders).
+ * - Locked 1:1 to pager scroll progress for zero-latency finger tracking and instant tab switching.
  */
 export const TopCapsuleNav = memo(function TopCapsuleNav({
   activeTab,
@@ -29,13 +31,10 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
   onSelectTab,
   onOpenSettings,
 }: TopCapsuleNavProps) {
-  const [visualTab, setVisualTab] = useState<MainTab>(activeTab);
   const navRef = useRef<HTMLElement | null>(null);
   const [trackWidth, setTrackWidth] = useState(280);
 
-  useEffect(() => setVisualTab(activeTab), [activeTab]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = navRef.current;
     if (!el) return;
     const measure = () => {
@@ -48,39 +47,57 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
     return () => ro.disconnect();
   }, []);
 
-  const smooth = useSpring(progress, { stiffness: 460, damping: 40, mass: 0.72 });
+  const expandedWidth = Math.max(COMPACT_PILL_WIDTH + 24, trackWidth - COMPACT_PILL_WIDTH - NAV_GAP);
+  const delta = expandedWidth - COMPACT_PILL_WIDTH;
 
-  useMotionValueEvent(smooth, 'change', (v) => {
-    const next: MainTab = v >= 0.5 ? 'chats' : 'home';
-    setVisualTab((prev) => (prev === next ? prev : next));
+  // Pure GPU clip-path insets + Mode g liquid mid-transit vertical compression (~11% at midpoint)
+  const homeClip = useTransform(progress, (p) => {
+    const clamped = Math.max(0, Math.min(1, p));
+    const splitLeft = expandedWidth - clamped * delta;
+    const rightInset = Math.max(0, trackWidth - splitLeft);
+    return `inset(0px ${rightInset.toFixed(1)}px 0px 0px round 20px)`;
+  });
+  const chatsClip = useTransform(progress, (p) => {
+    const clamped = Math.max(0, Math.min(1, p));
+    const splitRight = expandedWidth - clamped * delta + NAV_GAP;
+    const leftInset = Math.max(0, splitRight);
+    return `inset(0px 0px 0px ${leftInset.toFixed(1)}px round 20px)`;
+  });
+  const transitScaleY = useTransform(progress, (p) => {
+    const clamped = Math.max(0, Math.min(1, p));
+    return 1 - Math.sin(clamped * Math.PI) * 0.11;
   });
 
-  const expandedWidth = Math.max(COMPACT_PILL_WIDTH + 24, trackWidth - COMPACT_PILL_WIDTH - NAV_GAP);
-  const homeWidth = useTransform(smooth, (p) => COMPACT_PILL_WIDTH + (1 - p) * (expandedWidth - COMPACT_PILL_WIDTH));
-  const chatsWidth = useTransform(smooth, (p) => COMPACT_PILL_WIDTH + p * (expandedWidth - COMPACT_PILL_WIDTH));
-  const homeLabelOpacity = useTransform(smooth, [0, 0.42], [1, 0]);
-  const chatsLabelOpacity = useTransform(smooth, [0.58, 1], [0, 1]);
-  const homeLabelScale = useTransform(smooth, [0, 0.48], [1, 0.88]);
-  const chatsLabelScale = useTransform(smooth, [0.52, 1], [0.88, 1]);
+  // Smooth GPU opacity crossfades for active capsule fill & icon states (zero mid-swipe state commits)
+  const homeActiveOpacity = useTransform(progress, [0.18, 0.72], [1, 0]);
+  const homeIdleOpacity = useTransform(progress, [0.18, 0.72], [0, 1]);
+  const chatsActiveOpacity = useTransform(progress, [0.28, 0.82], [0, 1]);
+  const chatsIdleOpacity = useTransform(progress, [0.28, 0.82], [1, 0]);
 
-  const tabs = [
-    {
-      id: 'home' as const,
-      label: '主页',
-      width: homeWidth,
-      labelOpacity: homeLabelOpacity,
-      labelScale: homeLabelScale,
-      Icon: NotionHomeIcon,
-    },
-    {
-      id: 'chats' as const,
-      label: '对话',
-      width: chatsWidth,
-      labelOpacity: chatsLabelOpacity,
-      labelScale: chatsLabelScale,
-      Icon: NotionChatBubbleIcon,
-    },
-  ];
+  // Pure GPU translateX & opacity for icons and labels
+  const homeIconX = useTransform(progress, (p) => {
+    const clamped = Math.max(0, Math.min(1, p));
+    const cx = (expandedWidth - clamped * delta) / 2;
+    const shift = Math.max(0, 1 - clamped * 2.2) * LABEL_HALF_SHIFT;
+    return cx - shift;
+  });
+  const homeLabelX = useTransform(homeIconX, (x) => x + ICON_TO_LABEL_OFFSET);
+  const homeLabelOpacity = useTransform(progress, [0, 0.34], [1, 0]);
+  const homeLabelScale = useTransform(progress, [0, 0.4], [1, 0.92]);
+
+  const chatsIconX = useTransform(progress, (p) => {
+    const clamped = Math.max(0, Math.min(1, p));
+    const splitRight = expandedWidth - clamped * delta + NAV_GAP;
+    const cx = (splitRight + trackWidth) / 2;
+    const shift = Math.max(0, (clamped - 0.54) / 0.46) * LABEL_HALF_SHIFT;
+    return cx - shift;
+  });
+  const chatsLabelX = useTransform(chatsIconX, (x) => x + ICON_TO_LABEL_OFFSET);
+  const chatsLabelOpacity = useTransform(progress, [0.66, 1], [0, 1]);
+  const chatsLabelScale = useTransform(progress, [0.6, 1], [0.92, 1]);
+
+  const homeSelected = activeTab === 'home';
+  const chatsSelected = activeTab === 'chats';
 
   return (
     <header
@@ -92,13 +109,13 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
       <div aria-hidden="true" className="notion-safe-top-shield notion-safe-top-shield-home" />
 
       <NotionGlassButton
-        variant="header"
+        variant="ring"
         onClick={onOpenSettings}
         aria-label="打开工作区设置"
         title="设置"
         className="pointer-events-auto shrink-0 w-10 h-10 rounded-full flex items-center justify-center"
       >
-        <span className="relative z-10 w-[22px] h-[22px] rounded-[6px] bg-[#37352F]/[0.09] dark:bg-white/[0.12] flex items-center justify-center text-[12.5px] font-semibold tracking-tight text-[#37352F] dark:text-[#EBEBEB]">
+        <span className="relative z-10 w-[22px] h-[22px] rounded-[6px] bg-[#37352F]/[0.1] dark:bg-white/[0.13] flex items-center justify-center text-[12.5px] font-semibold tracking-tight text-[#37352F] dark:text-[#EBEBEB]">
           {userInitial}
         </span>
       </NotionGlassButton>
@@ -107,36 +124,108 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         ref={navRef}
         aria-label="主导航"
         role="tablist"
-        className="pointer-events-auto flex flex-1 min-w-0 items-center justify-between gap-2"
+        data-glass-press="subtle"
+        className="pointer-events-auto relative flex-1 min-w-0 h-10 select-none rounded-full"
       >
-        {tabs.map(({ id, label, width, labelOpacity, labelScale, Icon }) => {
-          const active = visualTab === id;
-          return (
-            <motion.button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              aria-label={label}
-              onClick={() => onSelectTab(id)}
-              data-active={active}
-              style={{ width }}
-              className="notion-capsule notion-press relative h-10 shrink-0 rounded-full flex items-center justify-center whitespace-nowrap overflow-hidden"
-            >
-              <span className="inline-flex items-center justify-center">
-                <Icon filled={active} className="w-[18px] h-[18px] shrink-0" />
-                {active && (
-                  <motion.span
-                    style={{ opacity: labelOpacity, scale: labelScale }}
-                    className="ml-1.5 text-[15px] leading-none tracking-[-0.01em] inline-block origin-left"
-                  >
-                    {label}
-                  </motion.span>
-                )}
-              </span>
-            </motion.button>
-          );
-        })}
+        {/* Home capsule: idle base + GPU-faded active highlight */}
+        <motion.div
+          aria-hidden="true"
+          style={{ clipPath: homeClip, scaleY: transitScaleY }}
+          className="notion-capsule pointer-events-none absolute inset-0 rounded-full will-change-[clip-path,transform]"
+        >
+          <motion.div
+            style={{ opacity: homeActiveOpacity }}
+            className="absolute inset-0 rounded-full bg-[var(--surface-capsule-active)]"
+          />
+        </motion.div>
+
+        {/* Chats capsule: idle base + GPU-faded active highlight */}
+        <motion.div
+          aria-hidden="true"
+          style={{ clipPath: chatsClip, scaleY: transitScaleY }}
+          className="notion-capsule pointer-events-none absolute inset-0 rounded-full will-change-[clip-path,transform]"
+        >
+          <motion.div
+            style={{ opacity: chatsActiveOpacity }}
+            className="absolute inset-0 rounded-full bg-[var(--surface-capsule-active)]"
+          />
+        </motion.div>
+
+        {/* GPU-composited Home icon (crossfading filled <-> outline) & label */}
+        <motion.span
+          aria-hidden="true"
+          style={{ x: homeIconX }}
+          className="pointer-events-none absolute top-0 bottom-0 left-0 -ml-[9px] w-[18px] flex items-center justify-center will-change-transform"
+        >
+          <motion.span
+            style={{ opacity: homeIdleOpacity }}
+            className="absolute inset-0 flex items-center justify-center text-[#8A8985] dark:text-[#9B9A97]"
+          >
+            <NotionHomeIcon filled={false} className="w-[18px] h-[18px] shrink-0" />
+          </motion.span>
+          <motion.span
+            style={{ opacity: homeActiveOpacity }}
+            className="absolute inset-0 flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+          >
+            <NotionHomeIcon filled className="w-[18px] h-[18px] shrink-0" />
+          </motion.span>
+        </motion.span>
+        <motion.span
+          aria-hidden="true"
+          style={{ x: homeLabelX, opacity: homeLabelOpacity, scale: homeLabelScale }}
+          className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[15px] font-[550] leading-none tracking-[-0.01em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
+        >
+          主页
+        </motion.span>
+
+        {/* GPU-composited Chats icon (crossfading filled <-> outline) & label */}
+        <motion.span
+          aria-hidden="true"
+          style={{ x: chatsIconX }}
+          className="pointer-events-none absolute top-0 bottom-0 left-0 -ml-[9px] w-[18px] flex items-center justify-center will-change-transform"
+        >
+          <motion.span
+            style={{ opacity: chatsIdleOpacity }}
+            className="absolute inset-0 flex items-center justify-center text-[#8A8985] dark:text-[#9B9A97]"
+          >
+            <NotionChatBubbleIcon filled={false} className="w-[18px] h-[18px] shrink-0" />
+          </motion.span>
+          <motion.span
+            style={{ opacity: chatsActiveOpacity }}
+            className="absolute inset-0 flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+          >
+            <NotionChatBubbleIcon filled className="w-[18px] h-[18px] shrink-0" />
+          </motion.span>
+        </motion.span>
+        <motion.span
+          aria-hidden="true"
+          style={{ x: chatsLabelX, opacity: chatsLabelOpacity, scale: chatsLabelScale }}
+          className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[15px] font-[550] leading-none tracking-[-0.01em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
+        >
+          对话
+        </motion.span>
+
+        {/* Accessible hit targets (bound strictly to settled activeTab, zero mid-swipe layout mutation) */}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={homeSelected}
+          aria-label="主页"
+          data-active={homeSelected}
+          onClick={() => onSelectTab('home')}
+          style={{ width: homeSelected ? expandedWidth : COMPACT_PILL_WIDTH }}
+          className="absolute inset-y-0 left-0 z-10 rounded-full cursor-pointer focus-visible:outline-2 focus-visible:outline-[#2383E2]"
+        />
+        <button
+          type="button"
+          role="tab"
+          aria-selected={chatsSelected}
+          aria-label="对话"
+          data-active={chatsSelected}
+          onClick={() => onSelectTab('chats')}
+          style={{ width: chatsSelected ? expandedWidth : COMPACT_PILL_WIDTH }}
+          className="absolute inset-y-0 right-0 z-10 rounded-full cursor-pointer focus-visible:outline-2 focus-visible:outline-[#2383E2]"
+        />
       </nav>
     </header>
   );

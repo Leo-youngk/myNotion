@@ -309,9 +309,51 @@ export function createApiApp(deps: AppDeps): Hono {
 
   // ---- Threads & agents ----
   app.get('/api/threads/:id', (c) => {
-    const thread = store.getThread(c.req.param('id'));
+    const threadId = c.req.param('id');
+    const thread = store.getThread(threadId);
     if (!thread) return c.json({ error: '对话不存在' }, 404);
-    return c.json(thread);
+    const latestRun = orchestrator.latestRun(threadId) ?? null;
+    if (latestRun) {
+      const inProgress = latestRun.state === 'queued' || latestRun.state === 'running';
+      const status = inProgress
+        ? 'streaming'
+        : latestRun.state === 'completed'
+          ? 'complete'
+          : latestRun.state === 'error'
+            ? 'error'
+            : 'interrupted';
+      const hasTarget = thread.messages.some((m) => m.id === latestRun.assistantMessageId);
+      const messages = hasTarget
+        ? thread.messages.map((m) =>
+            m.id === latestRun.assistantMessageId
+              ? {
+                  ...m,
+                  content: latestRun.text.length >= m.content.length ? latestRun.text : m.content,
+                  status,
+                  error: latestRun.error ?? m.error,
+                  toolReceipts: latestRun.receipts.length >= (m.toolReceipts?.length ?? 0) ? latestRun.receipts : m.toolReceipts,
+                  usage: latestRun.usage ?? m.usage,
+                }
+              : m,
+          )
+        : [
+            ...thread.messages,
+            {
+              id: latestRun.assistantMessageId,
+              threadId,
+              role: 'assistant' as const,
+              content: latestRun.text,
+              status,
+              error: latestRun.error,
+              modelRef: latestRun.modelRef,
+              toolReceipts: latestRun.receipts,
+              usage: latestRun.usage,
+              createdAt: latestRun.startedAt,
+            },
+          ];
+      return c.json({ ...thread, messages, latestRun });
+    }
+    return c.json({ ...thread, latestRun: null });
   });
 
   app.patch('/api/threads/:id', async (c) => {

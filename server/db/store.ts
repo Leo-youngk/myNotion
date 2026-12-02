@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  AgentCapabilityProfile,
   AttachmentRecord,
   AiRunSnapshot,
   WorkspaceEvent,
@@ -32,6 +33,7 @@ import {
 } from '../../src/lib/workspaceLogic';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { WorkspaceEvents, type WorkspaceField } from './events';
+import { BUILT_IN_AGENTS, DEEP_CHAT_AGENT_ID, DEFAULT_ADMIN_AGENT_ID, resolveAgentCapabilityProfile } from '../ai/agentProfiles';
 
 export class WorkspacePersistenceError extends Error {
   constructor(cause: unknown) { super('保存工作区失败，请重试。', { cause }); }
@@ -64,12 +66,74 @@ export class WorkspaceStore {
   private dirty = new Set<WorkspaceField>();
   private depth = 0;
   private eventContext: Pick<WorkspaceEvent, 'source' | 'operationId'> = { source: 'user' };
+  // Lazy O(1) read indexes, invalidated whenever the underlying field mutates or rolls back.
+  private pageIndex: Map<string, Page> | null = null;
+  private blocksByPageIndex: Map<string, Block[]> | null = null;
+  private backlinksIndex: Map<string, Set<string>> | null = null;
+  private threadIndex: Map<string, ChatThread> | null = null;
+  private messagesByThreadIndex: Map<string, ChatMessage[]> | null = null;
 
   constructor(private readonly persistence: StorePersistence | null = null) {
     const loaded = persistence?.load();
     this.db = loaded ?? createSeedDatabase();
+    const migratedAgents = this.ensureBuiltInAgents();
     this.events = new WorkspaceEvents(this.db);
-    if (!loaded && persistence) persistence.save(this.db, new Set(Object.keys(this.db) as WorkspaceField[]));
+    if (!loaded && persistence) {
+      persistence.save(this.db, new Set(Object.keys(this.db) as WorkspaceField[]));
+    } else if (migratedAgents && persistence) {
+      persistence.save(this.db, new Set<WorkspaceField>(['agents']));
+    }
+  }
+
+  private ensureBuiltInAgents(): boolean {
+    let changed = false;
+    if (!Array.isArray(this.db.agents)) {
+      this.db.agents = BUILT_IN_AGENTS.map((agent) => ({ ...agent }));
+      return true;
+    }
+
+    const defaultBuiltIn = BUILT_IN_AGENTS.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID)!;
+    const deepChatBuiltIn = BUILT_IN_AGENTS.find((a) => a.id === DEEP_CHAT_AGENT_ID)!;
+
+    for (const agent of this.db.agents) {
+      const resolved = resolveAgentCapabilityProfile(agent);
+      if (agent.capabilityProfile !== resolved) {
+        agent.capabilityProfile = resolved;
+        changed = true;
+      }
+      // Smoothly upgrade legacy unmodified seed default agent metadata while keeping custom edits intact.
+      const legacyDefaultDescriptions = new Set([
+        '',
+        '个人知识工作区助手',
+        '读取工作区上下文并直接执行页面编辑与整理',
+      ]);
+      if (
+        agent.id === DEFAULT_ADMIN_AGENT_ID &&
+        agent.name === 'Notion AI' &&
+        legacyDefaultDescriptions.has((agent.description ?? '').trim())
+      ) {
+        agent.name = defaultBuiltIn.name;
+        agent.description = defaultBuiltIn.description;
+        if (agent.instructions === '按用户指令整理、查找和编辑工作区。') {
+          agent.instructions = defaultBuiltIn.instructions;
+        }
+        changed = true;
+      }
+    }
+
+    if (!this.db.agents.some((a) => a.id === DEFAULT_ADMIN_AGENT_ID)) {
+      this.db.agents.unshift({ ...defaultBuiltIn });
+      changed = true;
+    }
+
+    if (!this.db.agents.some((a) => a.id === DEEP_CHAT_AGENT_ID || a.capabilityProfile === 'dialogue_notes')) {
+      const defaultIdx = this.db.agents.findIndex((a) => a.id === DEFAULT_ADMIN_AGENT_ID);
+      const insertAt = defaultIdx >= 0 ? defaultIdx + 1 : 0;
+      this.db.agents.splice(insertAt, 0, { ...deepChatBuiltIn });
+      changed = true;
+    }
+
+    return changed;
   }
 
   atomic<T>(fn: () => T, context = this.eventContext): T {
@@ -90,8 +154,105 @@ export class WorkspaceStore {
     }
   }
 
+  private invalidateIndexes(fields?: Iterable<WorkspaceField>): void {
+    if (!fields) {
+      this.pageIndex = null;
+      this.blocksByPageIndex = null;
+      this.backlinksIndex = null;
+      this.threadIndex = null;
+      this.messagesByThreadIndex = null;
+      return;
+    }
+    for (const field of fields) {
+      if (field === 'pages') {
+        this.pageIndex = null;
+      } else if (field === 'blocks') {
+        this.blocksByPageIndex = null;
+        this.backlinksIndex = null;
+      } else if (field === 'threads') {
+        this.threadIndex = null;
+      } else if (field === 'messages') {
+        this.messagesByThreadIndex = null;
+      }
+    }
+  }
+
+  private getPageIndex(): Map<string, Page> {
+    if (!this.pageIndex) {
+      this.pageIndex = new Map(this.db.pages.map((p) => [p.id, p]));
+    }
+    return this.pageIndex;
+  }
+
+  private getBlocksByPageIndex(): Map<string, Block[]> {
+    if (!this.blocksByPageIndex) {
+      const map = new Map<string, Block[]>();
+      for (const b of this.db.blocks) {
+        let list = map.get(b.pageId);
+        if (!list) {
+          list = [];
+          map.set(b.pageId, list);
+        }
+        list.push(b);
+      }
+      for (const list of map.values()) {
+        list.sort((a, b) => a.orderKey - b.orderKey);
+      }
+      this.blocksByPageIndex = map;
+    }
+    return this.blocksByPageIndex;
+  }
+
+  private getBacklinksIndex(): Map<string, Set<string>> {
+    if (!this.backlinksIndex) {
+      const map = new Map<string, Set<string>>();
+      for (const block of this.db.blocks) {
+        const targets = extractBacklinkIds([block]);
+        if (!targets.length) continue;
+        for (const targetId of targets) {
+          if (targetId === block.pageId) continue;
+          let sources = map.get(targetId);
+          if (!sources) {
+            sources = new Set<string>();
+            map.set(targetId, sources);
+          }
+          sources.add(block.pageId);
+        }
+      }
+      this.backlinksIndex = map;
+    }
+    return this.backlinksIndex;
+  }
+
+  private getThreadIndex(): Map<string, ChatThread> {
+    if (!this.threadIndex) {
+      this.threadIndex = new Map(this.db.threads.map((t) => [t.id, t]));
+    }
+    return this.threadIndex;
+  }
+
+  private getMessagesByThreadIndex(): Map<string, ChatMessage[]> {
+    if (!this.messagesByThreadIndex) {
+      const map = new Map<string, ChatMessage[]>();
+      for (const m of this.db.messages) {
+        let list = map.get(m.threadId);
+        if (!list) {
+          list = [];
+          map.set(m.threadId, list);
+        }
+        list.push(m);
+      }
+      for (const list of map.values()) {
+        list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      }
+      this.messagesByThreadIndex = map;
+    }
+    return this.messagesByThreadIndex;
+  }
+
   private persist(...fields: WorkspaceField[]): void {
     fields.forEach((field) => this.dirty.add(field));
+    this.invalidateIndexes(fields);
     if (!this.depth) this.flush();
   }
 
@@ -114,6 +275,7 @@ export class WorkspaceStore {
       this.db = committed;
       this.events = new WorkspaceEvents(this.db);
     }
+    this.invalidateIndexes();
     this.dirty.clear();
   }
 
@@ -131,6 +293,8 @@ export class WorkspaceStore {
       ...createSeedDatabase(), ...structuredClone(db), aiRuns: [], appliedOps: {},
       eventCursor: previous.eventCursor || 0, workspaceEvents: previous.workspaceEvents || [],
     };
+    this.ensureBuiltInAgents();
+    this.invalidateIndexes();
     this.persist(...Object.keys(this.db) as WorkspaceField[]);
   }
 
@@ -231,24 +395,24 @@ export class WorkspaceStore {
   }
 
   getPage(pageId: string): PageWithBlocks | null {
-    const page = this.db.pages.find((p) => p.id === pageId);
+    const pageMap = this.getPageIndex();
+    const page = pageMap.get(pageId);
     if (!page) return null;
-    const blocks = this.db.blocks
-      .filter((b) => b.pageId === pageId)
-      .sort((a, b) => a.orderKey - b.orderKey);
+    const blocks = (this.getBlocksByPageIndex().get(pageId) ?? []).slice();
     const children = this.db.pages
       .filter((p) => p.parentId === pageId && !p.deletedAt)
       .sort((a, b) => a.orderKey - b.orderKey);
 
-    const activePages = new Map(this.db.pages.filter((candidate) => !candidate.deletedAt).map((candidate) => [candidate.id, candidate]));
-    const linkedBy = new Set<string>();
-    for (const block of this.db.blocks) {
-      if (block.pageId !== pageId && activePages.has(block.pageId) && extractBacklinkIds([block]).includes(pageId)) linkedBy.add(block.pageId);
+    const linkedBy = this.getBacklinksIndex().get(pageId);
+    const backlinks: { pageId: string; title: string; icon: string | null }[] = [];
+    if (linkedBy) {
+      for (const sourceId of linkedBy) {
+        const linkedPage = pageMap.get(sourceId);
+        if (linkedPage && !linkedPage.deletedAt) {
+          backlinks.push({ pageId: sourceId, title: linkedPage.title, icon: linkedPage.icon });
+        }
+      }
     }
-    const backlinks = Array.from(linkedBy, (id) => {
-      const linkedPage = activePages.get(id)!;
-      return { pageId: id, title: linkedPage.title, icon: linkedPage.icon };
-    });
     return { ...page, blocks, children, backlinks };
   }
 
@@ -624,11 +788,9 @@ export class WorkspaceStore {
   }
 
   getThread(threadId: string): ChatThreadWithMessages | null {
-    const thread = this.db.threads.find((t) => t.id === threadId);
+    const thread = this.getThreadIndex().get(threadId);
     if (!thread) return null;
-    const messages = this.db.messages
-      .filter((m) => m.threadId === threadId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const messages = (this.getMessagesByThreadIndex().get(threadId) ?? []).slice();
     return { ...thread, messages };
   }
 
@@ -742,7 +904,13 @@ export class WorkspaceStore {
     description: string;
     instructions: string;
     defaultScope: 'workspace' | 'page';
+    capabilityProfile?: AgentCapabilityProfile;
   }): PersonalAgent {
+    const normalizedProfile: AgentCapabilityProfile | undefined =
+      input.capabilityProfile === 'dialogue_notes' || input.capabilityProfile === 'workspace_admin'
+        ? input.capabilityProfile
+        : undefined;
+
     if (input.id) {
       const existing = this.db.agents.find((a) => a.id === input.id);
       if (existing) {
@@ -751,6 +919,9 @@ export class WorkspaceStore {
         existing.description = input.description;
         existing.instructions = input.instructions;
         existing.defaultScope = input.defaultScope;
+        if (normalizedProfile) {
+          existing.capabilityProfile = existing.isDefault ? 'workspace_admin' : normalizedProfile;
+        }
         this.persist('agents');
         return existing;
       }
@@ -762,6 +933,7 @@ export class WorkspaceStore {
       description: input.description,
       instructions: input.instructions,
       defaultScope: input.defaultScope,
+      capabilityProfile: normalizedProfile ?? 'workspace_admin',
       createdAt: new Date().toISOString(),
     };
     this.db.agents.push(agent);

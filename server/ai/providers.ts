@@ -13,10 +13,8 @@ import type { ProviderSetup } from '../db/seed';
 import { iterateSse, parseSseJson, parseToolArguments, ProviderStreamError, requestWithTimeout } from './sse';
 import type { WorkspaceStore } from '../db/store';
 import {
-  ANTHROPIC_TOOLS_SCHEMA,
   executeWorkspaceTool,
-  GEMINI_TOOL_DECLARATIONS,
-  OPENAI_TOOLS_SCHEMA,
+  getToolSchemasForAllowed,
 } from './tools';
 
 export interface ProviderTestResult {
@@ -361,6 +359,7 @@ export interface RunAgentTurnParams {
   resumeFrom?: string;
   attachments?: AttachmentService;
   timeZone?: string;
+  allowedTools?: ReadonlySet<string> | null;
 }
 
 type Json = Record<string, unknown>;
@@ -381,6 +380,7 @@ interface ProtocolOptions {
   temperature?: number;
   fast?: boolean;
   tools: boolean;
+  allowedTools?: ReadonlySet<string> | null;
   onDelta: (text: string) => void;
 }
 
@@ -439,6 +439,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       const output = await executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal, timeZone: params.timeZone,
+        allowedTools: params.allowedTools,
       });
       receipts.push(output.receipt);
       params.callbacks.onToolResult(output.receipt);
@@ -498,13 +499,14 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       ...message.images.map(({ mimeType, base64 }) => ({ type: 'image_url', image_url: { url: 'data:' + mimeType + ';base64,' + base64 } })),
     ] : message.content,
   }))];
+  const schemas = opts.tools ? getToolSchemasForAllowed(opts.allowedTools) : null;
   return async (round: number): Promise<Round> => {
     const max = opts.maxTokens ?? ep.setup?.maxOutput;
     const body: Json = {
       model: ep.model, messages, stream: true,
       ...(max ? { [ep.def.protocol === 'openai' ? 'max_completion_tokens' : 'max_tokens']: max } : {}),
       ...(opts.temperature !== undefined && !/^(gpt-5|o[134])/.test(ep.model) ? { temperature: opts.temperature } : {}),
-      ...(opts.tools ? { tools: OPENAI_TOOLS_SCHEMA } : {}),
+      ...(schemas?.openai.length ? { tools: schemas.openai } : {}),
       ...(ep.def.id === 'openai' || ep.def.id === 'openrouter' ? { stream_options: { include_usage: true } } : {}),
       ...(ep.setup?.reasoning && ep.def.id === 'openai' ? { reasoning_effort: ep.setup.reasoning } : {}),
       ...(opts.fast && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
@@ -555,11 +557,12 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     role: message.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: message.content }, ...(message.images || []).map((image) => ({ inlineData: { mimeType: image.mimeType, data: image.base64 } }))],
   }));
+  const schemas = opts.tools ? getToolSchemasForAllowed(opts.allowedTools) : null;
   return async (round: number): Promise<Round> => {
     const max = opts.maxTokens ?? ep.setup?.maxOutput;
     const response = await retryConnect(() => connect(ep, geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse'), {
       systemInstruction: { parts: [{ text: opts.system }] }, contents,
-      ...(opts.tools ? { tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }] } : {}),
+      ...(schemas?.gemini.length ? { tools: [{ functionDeclarations: schemas.gemini }] } : {}),
       generationConfig: {
         ...(max ? { maxOutputTokens: max } : {}),
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
@@ -609,10 +612,11 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
       type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.base64 },
     }))] : message.content,
   }));
+  const schemas = opts.tools ? getToolSchemasForAllowed(opts.allowedTools) : null;
   return async (round: number): Promise<Round> => {
     const response = await retryConnect(() => connect(ep, anthropicPath(ep.base, '/messages'), {
       model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192, system: opts.system,
-      messages, stream: true, ...(opts.tools ? { tools: ANTHROPIC_TOOLS_SCHEMA } : {}),
+      messages, stream: true, ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
       ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
     }, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
     const blocks: AnthropicPart[] = [];

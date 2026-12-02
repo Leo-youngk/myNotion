@@ -162,7 +162,11 @@ export interface ChatThread {
 
 export interface ChatThreadWithMessages extends ChatThread {
   messages: ChatMessage[];
+  /** Latest AI run snapshot embedded by GET /api/threads/:id to avoid a second serial /run round-trip. */
+  latestRun?: AiRunSnapshot | null;
 }
+
+export type AgentCapabilityProfile = 'workspace_admin' | 'dialogue_notes';
 
 export interface PersonalAgent {
   id: string;
@@ -171,6 +175,7 @@ export interface PersonalAgent {
   description: string;
   instructions: string;
   defaultScope: 'workspace' | 'page';
+  capabilityProfile?: AgentCapabilityProfile;
   isDefault?: boolean;
   createdAt: string;
 }
