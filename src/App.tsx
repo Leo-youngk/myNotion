@@ -185,6 +185,7 @@ export default function App() {
   const toastTimer = useRef<number | null>(null);
   const pagerRef = useRef<HTMLDivElement | null>(null);
   const pagerAnimRef = useRef<{ stop: () => void } | null>(null);
+  const pagerScrubbingRef = useRef(false);
 
   // Pager position drives the top capsules directly — no React render per scroll frame.
   const tabProgress = useMotionValue(activeTab === 'chats' ? 1 : 0);
@@ -547,6 +548,7 @@ export default function App() {
     };
 
     const commitFromPosition = () => {
+      if (pagerAnimRef.current || pagerScrubbingRef.current) return;
       const w = pager.clientWidth;
       if (w > 0) {
         const idx = Math.round(pager.scrollLeft / w);
@@ -558,6 +560,7 @@ export default function App() {
     // `scrollsnapchange` / `scrollend` aren't fired reliably by every engine (or for every input type),
     // so a settle timer backs them up. Committing is idempotent.
     const onScroll = () => {
+      if (pagerAnimRef.current || pagerScrubbingRef.current) return;
       const w = pager.clientWidth;
       if (w > 0) tabProgress.set(Math.max(0, Math.min(1, pager.scrollLeft / w)));
       if (settleTimer !== null) window.clearTimeout(settleTimer);
@@ -612,9 +615,9 @@ export default function App() {
       pager.style.scrollSnapType = 'none';
       const controls = animate(pager.scrollLeft, targetLeft, {
         type: 'spring',
-        stiffness: 420,
-        damping: 38,
-        mass: 0.9,
+        stiffness: 380,
+        damping: 36,
+        mass: 0.85,
         restDelta: 0.5,
         onUpdate: (latest) => {
           pager.scrollLeft = latest;
@@ -644,6 +647,30 @@ export default function App() {
     scrollPagerTo(tab);
     if (!isDesktopRef.current && stackRef.current.length > 0) popAll(tab);
     else if (stackRef.current.length === 0) window.history.replaceState(window.history.state, '', tabPath(tab));
+  });
+
+  const handleTabScrubStart = useStableCallback(() => {
+    const pager = pagerRef.current;
+    if (pagerAnimRef.current) {
+      pagerAnimRef.current.stop();
+      pagerAnimRef.current = null;
+    }
+    pagerScrubbingRef.current = true;
+    if (pager) pager.style.scrollSnapType = 'none';
+  });
+
+  const handleTabScrubProgress = useStableCallback((p: number) => {
+    const clamped = Math.max(0, Math.min(1, p));
+    tabProgress.set(clamped);
+    const pager = pagerRef.current;
+    if (pager && pager.clientWidth > 0) {
+      pager.scrollLeft = clamped * pager.clientWidth;
+    }
+  });
+
+  const handleTabScrubEnd = useStableCallback((target: MainTab) => {
+    pagerScrubbingRef.current = false;
+    handleSelectTab(target);
   });
 
   const handleOpenPage = useStableCallback((pageId: string) => {
@@ -1239,11 +1266,14 @@ export default function App() {
               userInitial={data?.user.initial || 'L'}
               onSelectTab={handleSelectTab}
               onOpenSettings={handleOpenSettings}
+              onScrubStart={handleTabScrubStart}
+              onScrubProgress={handleTabScrubProgress}
+              onScrubEnd={handleTabScrubEnd}
             />
 
             {/* Swipe left/right between Home & Chats (Video 00:03-00:05, 01:53-01:54) */}
             <div ref={pagerRef} className="notion-tab-pager relative flex-1 min-h-0">
-              <div className="notion-tab-pane" aria-hidden={activeTab !== 'home'} inert={activeTab !== 'home'}>
+              <div className="notion-tab-pane" aria-hidden={activeTab !== 'home'}>
                 <HomeView
                   pages={pages}
                   recent={recent}
@@ -1259,7 +1289,7 @@ export default function App() {
                 />
               </div>
 
-              <div className="notion-tab-pane" aria-hidden={activeTab !== 'chats'} inert={activeTab !== 'chats'}>
+              <div className="notion-tab-pane" aria-hidden={activeTab !== 'chats'}>
                 <ChatsView
                   threads={threads}
                   agents={agents}

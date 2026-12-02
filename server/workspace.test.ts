@@ -330,3 +330,85 @@ test('runAgentTurn completes cleanly when model recovers from a tool error and t
   assert.equal(result.fullText, '该页面目前不存在，以上是工作区的完整总结。');
 });
 
+test('destructive tool emits pending_confirmation on short follow-up and POST /api/ai/confirm executes, cancels, and supports undo', async () => {
+  const { store, app } = fixture();
+  const login = await app.request('/api/auth/login', { method: 'POST', body: JSON.stringify({ code: 'fixture-access' }) });
+  const cookie = login.headers.get('Set-Cookie')!.split(';')[0];
+
+  const page = store.createPage({ title: '早起草稿', blocks: [paragraph('七点起床')] });
+  const thread = store.createThread({
+    title: '测试确认流程',
+    modelRef: 'openai_compatible:fixture',
+    agentId: 'agent-personal',
+    scope: { mode: 'workspace', pageIds: [] },
+  });
+
+  // 1. Short follow-up "对，删吧" offers interactive pending_confirmation card instead of failing
+  const pending = await executeWorkspaceTool(
+    store,
+    'trash_page',
+    { page_id: page.id, base_revision: page.revision },
+    { runId: 'run-confirm-1', toolCallId: 'tc-trash-1', userInstruction: '对，删吧', threadId: thread.id },
+  );
+  assert.equal(pending.receipt.status, 'pending_confirmation');
+  assert.ok(pending.receipt.summary.includes('早起草稿'));
+  assert.ok(pending.receipt.pendingArgs);
+  assert.equal(store.getPage(page.id)?.deletedAt, null);
+
+  // Persist assistant message containing the pending_confirmation receipt
+  const msg1 = store.addMessage({
+    threadId: thread.id,
+    role: 'assistant',
+    content: '请点击下方按钮确认移入回收站。',
+    status: 'complete',
+    toolReceipts: [pending.receipt],
+  });
+
+  // 2. Cancel via POST /api/ai/confirm -> receipt becomes cancelled, page remains active
+  const cancelRes = await app.request('/api/ai/confirm', {
+    method: 'POST',
+    headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messageId: msg1.id, opId: pending.receipt.opId, approve: false }),
+  });
+  assert.equal(cancelRes.status, 200);
+  const cancelJson = await cancelRes.json();
+  assert.equal(cancelJson.receipt.status, 'cancelled');
+  assert.equal(store.getPage(page.id)?.deletedAt, null);
+
+  // 3. Approve via POST /api/ai/confirm -> executes trash_page, returns reversible receipt, and undo restores page
+  const pending2 = await executeWorkspaceTool(
+    store,
+    'trash_page',
+    { page_id: page.id, base_revision: page.revision },
+    { runId: 'run-confirm-2', toolCallId: 'tc-trash-2', userInstruction: '好', threadId: thread.id },
+  );
+  assert.equal(pending2.receipt.status, 'pending_confirmation');
+  const msg2 = store.addMessage({
+    threadId: thread.id,
+    role: 'assistant',
+    content: '请确认删除。',
+    status: 'complete',
+    toolReceipts: [pending2.receipt],
+  });
+
+  const approveRes = await app.request('/api/ai/confirm', {
+    method: 'POST',
+    headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messageId: msg2.id, opId: pending2.receipt.opId, approve: true }),
+  });
+  assert.equal(approveRes.status, 200);
+  const approveJson = await approveRes.json();
+  assert.equal(approveJson.receipt.status, 'success');
+  assert.equal(approveJson.receipt.reversible, true);
+  assert.ok(store.getPage(page.id)?.deletedAt, 'confirmed trash_page must move page to trash');
+
+  // Undo immediately using the confirmed receipt's opId
+  const undoRes = await app.request('/api/ai/operations/undo', {
+    method: 'POST',
+    headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operationId: approveJson.receipt.opId }),
+  });
+  assert.equal(undoRes.status, 200);
+  assert.equal(store.getPage(page.id)?.deletedAt, null, 'undoing confirmed trash must restore the page');
+});
+

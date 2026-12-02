@@ -659,7 +659,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             )}
           </section>
-          <button type="button" onClick={() => void onLogout().catch(() => onNotify('退出失败'))} className="min-h-11 px-2 text-[14px] text-[#787774]">退出登录</button>
+          <div className="pt-2 border-t border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between gap-3">
+            <button type="button" onClick={() => void onLogout().catch(() => onNotify('退出失败'))} className="min-h-11 px-2 text-[14px] text-[#787774]">退出登录</button>
+            <div className="flex items-center gap-2.5 text-[12.5px] text-[#8F8E8A] dark:text-[#8E8C87]">
+              <span className="tabular-nums">
+                myNotion v{document.querySelector('meta[name="mynotion-release"]')?.getAttribute('content') || '2.3.0'}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  onNotify('正在检查更新并刷新缓存…');
+                  try {
+                    if ('serviceWorker' in navigator) {
+                      const regs = await navigator.serviceWorker.getRegistrations();
+                      await Promise.all(regs.map((r) => r.unregister()));
+                    }
+                    if ('caches' in window) {
+                      const keys = await caches.keys();
+                      await Promise.all(keys.map((k) => caches.delete(k)));
+                    }
+                  } catch {
+                    // ignore cache cleanup failures and still hard reload
+                  }
+                  window.location.reload();
+                }}
+                className="h-8 px-2.5 rounded-lg bg-black/[0.045] dark:bg-white/[0.06] text-[12.5px] text-[#37352F] dark:text-[#EBEBEB] inline-flex items-center gap-1 hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>刷新版本</span>
+              </button>
+            </div>
+          </div>
         </div>
       </main>
 

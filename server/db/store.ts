@@ -865,6 +865,10 @@ export class WorkspaceStore {
     return record;
   }
 
+  getMessage(messageId: string): ChatMessage | null {
+    return this.db.messages.find((m) => m.id === messageId) ?? null;
+  }
+
   updateMessage(messageId: string, patch: Partial<ChatMessage>): ChatMessage | null {
     const msg = this.db.messages.find((m) => m.id === messageId);
     if (!msg) return null;

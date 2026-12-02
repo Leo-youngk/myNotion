@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="mynotion-release" content="2.2.0" />
+    <meta name="mynotion-release" content="2.3.0" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>Notion 个人 AI 工作台</title>
     <meta name="description" content="个人 AI 知识工作台 — 高度复刻 Notion iOS 界面与交互体验，支持无限层级块编辑、全栈持久化与可执行页面读写工具的个人 AI Agent。" />
@@ -42,6 +42,17 @@
           if (sizeMap[savedSize]) {
             document.documentElement.dataset.fontSize = savedSize;
             document.documentElement.style.setProperty('--font-scale', sizeMap[savedSize]);
+          }
+          var standalone = Boolean(navigator.standalone) || Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+          var sw = window.screen ? Math.min(window.screen.width || 0, window.screen.height || 0) : 0;
+          var sh = window.screen ? Math.max(window.screen.width || 0, window.screen.height || 0) : 0;
+          var isIPhone = /iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) > 2 && sw > 0 && sw < 500);
+          var portrait = !(window.matchMedia && window.matchMedia('(orientation: landscape)').matches);
+          if (standalone && isIPhone && portrait && sh >= 812) {
+            var deficit = sh - window.innerHeight;
+            if (deficit > 10 && deficit <= 110) {
+              document.documentElement.style.setProperty('--app-height', sh + 'px');
+            }
           }
         } catch (e) {}
       })();

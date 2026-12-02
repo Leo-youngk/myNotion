@@ -102,6 +102,22 @@ export default {
       const stub = env.WORKSPACE.get(env.WORKSPACE.idFromName('personal'));
       return stub.fetch(request);
     }
-    return env.ASSETS.fetch(request);
+    const response = await env.ASSETS.fetch(request);
+    const contentType = response.headers.get('content-type') || '';
+    const isNoStoreAsset =
+      contentType.includes('text/html') ||
+      url.pathname === '/sw.js' ||
+      url.pathname === '/registerSW.js' ||
+      url.pathname === '/manifest.webmanifest';
+    if (isNoStoreAsset) {
+      const headers = new Headers(response.headers);
+      headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+    return response;
   },
 } satisfies ExportedHandler<Env>;

@@ -56,16 +56,32 @@
     --safe-bottom-fallback: 0px;
     --safe-top: max(0px, calc(max(var(--safe-top-raw), var(--safe-top-fallback)) - var(--viewport-offset-top)));
     --safe-bottom: max(var(--safe-bottom-raw), var(--safe-bottom-fallback));
-    /* Snug iOS 26 floating dock & composer bottom offset: clears the 13px Home Indicator without giant dead space (14px on 34px iPhone) */
-    --dock-bottom: max(10px, calc(var(--safe-bottom) - 20px));
-    --sheet-bottom: max(12px, calc(var(--safe-bottom) - 16px));
+    /* Snug iOS 26 floating dock & composer bottom offset: hugs bottom right above the 13px Home Indicator (12px on 34px Face ID iPhones) */
+    --dock-bottom: max(8px, calc(var(--safe-bottom) - 22px));
+    --sheet-bottom: max(12px, calc(var(--safe-bottom) - 18px));
     --modal-sheet-top: max(12px, calc(var(--safe-top) + 4px));
+    --app-height: 100vh;
     --viewport-height: 100vh;
     --viewport-offset-top: 0px;
   }
 
   @supports (height: 100dvh) {
-    :root { --viewport-height: 100dvh; }
+    :root {
+      --app-height: 100dvh;
+      --viewport-height: 100dvh;
+    }
+  }
+
+  /*
+   * iOS Standalone WebClip (black-translucent + viewport-fit=cover):
+   * `100%` and `100dvh` resolve ~59-62pt shorter than the physical screen height on cold start
+   * and after keyboard dismissal. `100vh` spans the true edge-to-edge screen; viewport.ts also
+   * locks `--app-height` to physical screen height when WebKit still reports a truncated height.
+   */
+  @media all and (display-mode: standalone) {
+    :root {
+      --app-height: 100vh;
+    }
   }
 
   .dark {
@@ -105,9 +121,8 @@
 
   html,
   body {
-    position: fixed;
-    inset: 0;
-    height: 100%;
+    width: 100%;
+    height: var(--app-height, 100dvh);
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -124,13 +139,16 @@
   }
 
   /*
-   * Full physical viewport at rest via `inset: 0` (avoids iOS Standalone WebClip truncating
-   * `100dvh`/`100vh` by ~59px, which previously left a ~60px dead strip below #root).
-   * Only switches to VisualViewport metrics while the virtual keyboard is open.
+   * Full edge-to-edge viewport via `--app-height` (never `inset: 0` on html/body/#root,
+   * which pins #root to the ~62pt-truncated layout viewport on iOS Standalone WebClips).
+   * Switches to VisualViewport metrics while the virtual keyboard is open.
    */
   #root {
     position: fixed;
-    inset: 0;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--app-height, 100dvh);
     padding-left: var(--safe-left);
     padding-right: var(--safe-right);
     overflow: hidden;

@@ -483,7 +483,44 @@ export function createApiApp(deps: AppDeps): Hono {
     });
     return result.receipt.status === 'success' ? c.json({ receipt: result.receipt }) : c.json({ error: result.receipt.summary }, 409);
   });
-  app.post('/api/ai/confirm', (c) => c.json({ error: '旧确认请求已过期，请在对话中直接下达操作指令' }, 410));
+  app.post('/api/ai/confirm', async (c) => {
+    const { messageId, opId, approve } = await c.req.json<{
+      messageId?: string;
+      opId?: string;
+      approve?: boolean;
+    }>();
+    if (!messageId || !opId) return c.json({ error: '缺少确认参数' }, 400);
+    const msg = store.getMessage(messageId);
+    const pending = msg?.toolReceipts?.find((r) => r.opId === opId && r.status === 'pending_confirmation');
+    if (!msg || !pending) return c.json({ error: '该确认请求已处理或已过期' }, 404);
+
+    if (!approve) {
+      const cancelled = { ...pending, status: 'cancelled' as const, summary: '已取消操作', pendingArgs: undefined };
+      store.updateMessage(messageId, {
+        toolReceipts: (msg.toolReceipts || []).map((r) => (r.opId === opId ? cancelled : r)),
+      });
+      return c.json({ receipt: cancelled });
+    }
+
+    const result = await executeWorkspaceTool(store, pending.toolName, pending.pendingArgs || {}, {
+      runId: 'confirm-' + opId,
+      toolCallId: crypto.randomUUID(),
+      userInstruction: '用户确认执行',
+      threadId: msg.threadId,
+      attachments,
+      source: 'user',
+      confirmed: true,
+    });
+    const finalReceipt = result.receipt;
+    store.updateMessage(messageId, {
+      toolReceipts: (msg.toolReceipts || []).map((r) => (r.opId === opId ? finalReceipt : r)),
+    });
+    return c.json({
+      receipt: finalReceipt,
+      pages: store.listActivePages(),
+      trashedPages: store.listTrashedPages(),
+    });
+  });
 
   // ---- In-editor AI (streaming) ----
   const resolveInlineModel = (requested?: string) =>

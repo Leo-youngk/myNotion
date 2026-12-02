@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
+  Check,
   ChevronRight,
   RotateCcw,
 } from 'lucide-react';
@@ -18,7 +19,9 @@ interface AiThinkingActivityProps {
   onOpenPage: (pageId: string) => void;
   onUndoReceipt: (receipt: ToolReceipt) => void;
   onConfirmTool: (receipt: ToolReceipt, approve: boolean) => void;
-  /** 'trace' renders thinking + step timeline above text; 'cards' renders created/edited page cards below text (Video 01:01) */
+  onSelectChoice?: (reply: string) => void;
+  choicesInteractive?: boolean;
+  /** 'trace' renders thinking + step timeline above text; 'cards' renders created/edited page & choice cards below text (Video 01:01) */
   section?: 'trace' | 'cards' | 'all';
 }
 
@@ -80,6 +83,7 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
   export_page: '正在准备导出页面',
   restore_backup: '正在恢复工作区备份',
   navigate_workspace: '正在跳转页面',
+  ask_user_choices: '正在生成选项',
 };
 
 const WRITE_TOOL_NAMES = new Set([
@@ -119,7 +123,7 @@ function formatElapsedZh(ms: number): string {
  * Native Notion AI Minimalist Thinking & Agent Step Timeline (Video 00:14, 00:33-01:02).
  * - Zero heavy background card box or pulsing ping rings
  * - Pure airy shimmer status line + expandable vertical hairline timeline
- * - Clean post-reply page receipt cards with "查看" button (never polluted by read-only lookup misses)
+ * - Clean post-reply page receipt cards, interactive choice cards, and 1-tap confirmation cards
  */
 export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   isStreaming,
@@ -131,10 +135,14 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   onOpenPage,
   onUndoReceipt,
   onConfirmTool,
+  onSelectChoice,
+  choicesInteractive = false,
   section = 'all',
 }) => {
   const [phaseIdx, setPhaseIdx] = useState(0);
   const [traceExpanded, setTraceExpanded] = useState(false);
+  const [pickedChoices, setPickedChoices] = useState<Record<string, string>>({});
+  const [confirmBusyOpId, setConfirmBusyOpId] = useState<string | null>(null);
 
   const phases = hasBoundPages ? THINKING_PHASES_PAGE : THINKING_PHASES_WORKSPACE;
 
@@ -164,15 +172,22 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
       ? phases[phaseIdx]
       : `已执行 ${receipts.length} 个步骤`;
 
-  // Post-reply action cards: only actual mutations, pending confirmations, or failed WRITE operations.
-  // Read-only lookup misses stay inside the collapsible step trace instead of stacking scary warning cards.
-  const writeOrConfirmReceipts = receipts.filter(
-    (r) =>
-      r.status === 'pending_confirmation' ||
-      r.workspaceChanged ||
-      r.clientAction ||
-      (r.status === 'error' && WRITE_TOOL_NAMES.has(r.toolName))
-  );
+  // Post-reply action cards: actual mutations, interactive choice prompts, pending/cancelled confirmations,
+  // or UNRECOVERED failed WRITE operations. Read-only misses and transient retries that later succeeded
+  // (e.g. revision-conflict auto-retry) stay inside the collapsible step trace cleanly.
+  const writeOrConfirmReceipts = receipts.filter((r, idx) => {
+    if (Boolean(r.choices?.options?.length) || r.status === 'pending_confirmation' || r.status === 'cancelled') {
+      return true;
+    }
+    if (r.workspaceChanged || r.clientAction) return true;
+    if (r.status === 'error' && WRITE_TOOL_NAMES.has(r.toolName)) {
+      const recoveredLater = receipts.slice(idx + 1).some(
+        (later) => later.toolName === r.toolName && later.status === 'success',
+      );
+      return !recoveredLater;
+    }
+    return false;
+  });
   const traceSteps = receipts;
 
   const showLiveTrace = isStreaming && (!hasContent || Boolean(activeToolName) || traceSteps.length > 0);
@@ -269,79 +284,160 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
         </div>
       )}
 
-      {/* 2. Native Notion Post-Reply Page Action Card (Video 01:01-01:02) */}
+      {/* 2. Native Notion Post-Reply Cards: Interactive Choices, Page Actions & Confirmations */}
       {hasCardsUi && (
         <div className="space-y-2 pt-1">
-          {writeOrConfirmReceipts.map((rec) => (
-            <motion.div
-              key={rec.opId}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={NOTION_SPRINGS.disclosure}
-              className="p-3.5 rounded-[12px] bg-[#FFFFFF] dark:bg-[#232321] border border-black/[0.09] dark:border-white/[0.10] shadow-[0_1px_4px_rgba(0,0,0,0.03)] flex flex-col gap-2.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  {rec.status === 'error' ? (
-                    <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
-                  ) : rec.pageIcon ? (
-                    <span className="text-[15px] shrink-0">{rec.pageIcon}</span>
-                  ) : null}
-                  <span className="text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] truncate">
-                    {rec.summary}
-                  </span>
-                </div>
-                {rec.revision !== undefined && (
-                  <span className="text-[11.5px] text-[#9B9A97] tabular-nums shrink-0">
-                    r{rec.revision}
-                  </span>
-                )}
-              </div>
+          {writeOrConfirmReceipts.map((rec) => {
+            if (rec.choices && rec.choices.options.length > 0) {
+              const picked = pickedChoices[rec.opId];
+              const canPick = choicesInteractive && Boolean(onSelectChoice) && !picked;
+              return (
+                <motion.div
+                  key={rec.opId}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={NOTION_SPRINGS.disclosure}
+                  data-ai-choices-card
+                  className="rounded-[14px] bg-[#FFFFFF] dark:bg-[#232321] border border-black/[0.09] dark:border-white/[0.10] shadow-[0_1px_4px_rgba(0,0,0,0.03)] overflow-hidden"
+                >
+                  <div className="px-3.5 pt-3 pb-2 text-[13.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
+                    {rec.choices.question}
+                  </div>
+                  <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                    {rec.choices.options.map((opt, idx) => {
+                      const isPicked = picked === opt.reply;
+                      return (
+                        <button
+                          key={`${rec.opId}-opt-${idx}`}
+                          type="button"
+                          disabled={!canPick}
+                          onClick={() => {
+                            if (!canPick || !onSelectChoice) return;
+                            setPickedChoices((prev) => ({ ...prev, [rec.opId]: opt.reply }));
+                            onSelectChoice(opt.reply);
+                          }}
+                          className={`notion-row w-full min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-opacity ${
+                            isPicked
+                              ? 'bg-[#2383E2]/[0.08] dark:bg-[#2383E2]/[0.14]'
+                              : canPick
+                                ? 'hover:bg-black/[0.035] dark:hover:bg-white/[0.05] cursor-pointer'
+                                : 'opacity-55 cursor-default'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[14.5px] font-medium text-[#191919] dark:text-[#EBEBEB] leading-snug">
+                              {opt.label}
+                            </div>
+                            {opt.description && (
+                              <div className="text-[12.5px] text-[#787774] dark:text-[#9B9A97] mt-0.5 leading-snug">
+                                {opt.description}
+                              </div>
+                            )}
+                          </div>
+                          {isPicked ? (
+                            <Check className="w-4 h-4 text-[#2383E2] shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-4 h-4 text-[#B4B3AF] dark:text-[#6E6D69] shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </motion.div>
+              );
+            }
 
-              {rec.status === 'success' && (rec.pageId || rec.reversible) && (
-                <div className="flex items-center gap-2">
-                  {rec.pageId && !['trash_page', 'permanently_delete_page', 'batch_trash_pages'].includes(rec.toolName) && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenPage(rec.pageId!)}
-                    className="notion-press h-[30px] px-3 rounded-[7px] text-[13.5px] font-medium text-[#37352F] dark:text-[#EBEBEB] bg-transparent border border-black/[0.12] dark:border-white/[0.14] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-                  >
-                    查看
-                  </button>
+            if (rec.status === 'cancelled') {
+              return (
+                <div
+                  key={rec.opId}
+                  className="px-3.5 py-2.5 rounded-[12px] bg-[#F7F6F4] dark:bg-[#222220] border border-black/[0.06] dark:border-white/[0.07] text-[13.5px] text-[#787774] dark:text-[#9B9A97]"
+                >
+                  {rec.summary || '已取消操作'}
+                </div>
+              );
+            }
+
+            const isBusy = confirmBusyOpId === rec.opId;
+            return (
+              <motion.div
+                key={rec.opId}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={NOTION_SPRINGS.disclosure}
+                className="p-3.5 rounded-[12px] bg-[#FFFFFF] dark:bg-[#232321] border border-black/[0.09] dark:border-white/[0.10] shadow-[0_1px_4px_rgba(0,0,0,0.03)] flex flex-col gap-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {rec.status === 'error' ? (
+                      <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
+                    ) : rec.pageIcon ? (
+                      <span className="text-[15px] shrink-0">{rec.pageIcon}</span>
+                    ) : null}
+                    <span className="text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] truncate">
+                      {rec.summary}
+                    </span>
+                  </div>
+                  {rec.revision !== undefined && (
+                    <span className="text-[11.5px] text-[#9B9A97] tabular-nums shrink-0">
+                      r{rec.revision}
+                    </span>
                   )}
-                  {(rec.reversible || (rec.reversible === undefined && rec.previousRevision !== undefined)) && (
+                </div>
+
+                {rec.status === 'success' && (rec.pageId || rec.reversible) && (
+                  <div className="flex items-center gap-2">
+                    {rec.pageId && !['trash_page', 'permanently_delete_page', 'batch_trash_pages'].includes(rec.toolName) && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenPage(rec.pageId!)}
+                        className="notion-press h-[30px] px-3 rounded-[7px] text-[13.5px] font-medium text-[#37352F] dark:text-[#EBEBEB] bg-transparent border border-black/[0.12] dark:border-white/[0.14] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                      >
+                        查看
+                      </button>
+                    )}
+                    {(rec.reversible || (rec.reversible === undefined && rec.previousRevision !== undefined)) && (
+                      <button
+                        type="button"
+                        onClick={() => onUndoReceipt(rec)}
+                        className="notion-press h-[30px] px-2.5 rounded-[7px] text-[13px] text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] inline-flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>撤销</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {rec.status === 'pending_confirmation' && (
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => onUndoReceipt(rec)}
-                      className="notion-press h-[30px] px-2.5 rounded-[7px] text-[13px] text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] inline-flex items-center gap-1"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setConfirmBusyOpId(rec.opId);
+                        onConfirmTool(rec, true);
+                      }}
+                      className="notion-press h-8 px-3.5 rounded-lg text-[13px] font-medium bg-red-600 text-white disabled:opacity-50"
                     >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>撤销</span>
+                      {isBusy ? '执行中…' : '确认执行'}
                     </button>
-                  )}
-                </div>
-              )}
-
-              {rec.status === 'pending_confirmation' && (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onConfirmTool(rec, true)}
-                    className="notion-press h-8 px-3.5 rounded-lg text-[13px] font-medium bg-red-600 text-white"
-                  >
-                    确认执行
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onConfirmTool(rec, false)}
-                    className="notion-press h-8 px-3.5 rounded-lg text-[13px] border border-black/[0.12] dark:border-white/[0.14]"
-                  >
-                    取消
-                  </button>
-                </div>
-              )}
-            </motion.div>
-          ))}
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setConfirmBusyOpId(rec.opId);
+                        onConfirmTool(rec, false);
+                      }}
+                      className="notion-press h-8 px-3.5 rounded-lg text-[13px] border border-black/[0.12] dark:border-white/[0.14] disabled:opacity-50"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+              </motion.div>
+            );
+          })}
         </div>
       )}
     </div>

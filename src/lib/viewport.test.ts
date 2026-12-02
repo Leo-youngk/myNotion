@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeDockBottomPx, computeKeyboardState, computeSafeAreaInsets } from './viewport';
+import { computeDockBottomPx, computeKeyboardState, computeSafeAreaInsets, computeStandaloneAppHeight } from './viewport';
 
 describe('computeSafeAreaInsets', () => {
   it('provides 59px Dynamic Island top and 34px bottom fallback for iPhone 15/16 standalone when env() reports 0', () => {
@@ -151,12 +151,40 @@ describe('computeKeyboardState', () => {
 });
 
 describe('computeDockBottomPx', () => {
-  it('seats the dock snugly above the Home Indicator on 34px Face ID iPhones', () => {
-    assert.equal(computeDockBottomPx(34, false), 14);
+  it('seats the dock snugly right above the Home Indicator on 34px Face ID iPhones', () => {
+    assert.equal(computeDockBottomPx(34, false), 12);
   });
 
-  it('uses 10px floor on devices without bottom safe area and 6px when keyboard is open', () => {
-    assert.equal(computeDockBottomPx(0, false), 10);
+  it('uses 8px floor on devices without bottom safe area and 6px when keyboard is open', () => {
+    assert.equal(computeDockBottomPx(0, false), 8);
     assert.equal(computeDockBottomPx(34, true), 6);
+  });
+});
+
+describe('computeStandaloneAppHeight', () => {
+  const proMaxEnv = {
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15',
+    maxTouchPoints: 5,
+    screenWidth: 440,
+    screenHeight: 956,
+    standalone: true,
+    portrait: true,
+    envTop: 62,
+    envBottom: 34,
+  };
+
+  it('restores full physical height when iOS standalone WebClip truncates viewport by status-bar height', () => {
+    assert.equal(computeStandaloneAppHeight(proMaxEnv, 894, false), 956);
+    assert.equal(
+      computeStandaloneAppHeight({ ...proMaxEnv, screenWidth: 393, screenHeight: 852 }, 793, false),
+      852,
+    );
+  });
+
+  it('returns null when height already fills screen, keyboard is open, landscape, or non-standalone', () => {
+    assert.equal(computeStandaloneAppHeight(proMaxEnv, 956, false), null);
+    assert.equal(computeStandaloneAppHeight(proMaxEnv, 560, true), null);
+    assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, portrait: false }, 400, false), null);
+    assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, standalone: false }, 894, false), null);
   });
 });

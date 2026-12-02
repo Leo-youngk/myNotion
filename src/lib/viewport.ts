@@ -91,11 +91,34 @@ export function computeKeyboardState(params: {
 
 /**
  * Floating controls sit snugly above the 13px Home Indicator when the keyboard is closed.
- * Matches CSS `--dock-bottom: max(10px, calc(var(--safe-bottom) - 20px))`.
+ * Matches CSS `--dock-bottom: max(8px, calc(var(--safe-bottom) - 22px))`.
  */
 export function computeDockBottomPx(safeBottom: number, isKeyboardOpen: boolean): number {
   if (isKeyboardOpen) return 6;
-  return Math.max(10, Math.round(safeBottom) - 20);
+  return Math.max(8, Math.round(safeBottom) - 22);
+}
+
+/**
+ * Detects the iOS Standalone WebClip bug where `innerHeight` / `#root` height is truncated by
+ * the status bar height (~47-62pt) on cold launch or after dismissing the software keyboard.
+ * Returns the physical portrait screen height in px when an explicit `--app-height` override
+ * is needed, or `null` to let CSS `100vh`/`100dvh` drive the height naturally.
+ */
+export function computeStandaloneAppHeight(
+  env: IOSDeviceEnv,
+  measuredHeight: number,
+  isKeyboardOpen: boolean,
+): number | null {
+  if (isKeyboardOpen || !env.portrait) return null;
+  const { isStandaloneFaceIdIPhone } = computeSafeAreaInsets(env);
+  if (!isStandaloneFaceIdIPhone) return null;
+  const expectedHeight = Math.max(env.screenWidth, env.screenHeight);
+  if (expectedHeight < 812) return null;
+  const deficit = expectedHeight - measuredHeight;
+  if (deficit > 10 && deficit <= 110) {
+    return expectedHeight;
+  }
+  return null;
 }
 
 export function useKeyboardOpen(): boolean {
@@ -178,12 +201,20 @@ export function installViewportController(): void {
 
   const syncSafeAreaFallbacks = () => {
     const probe = ensureProbe();
-    if (!probe) return;
     const env = readCurrentEnv(probe);
     const computed = computeSafeAreaInsets(env);
 
     setPixelVariable('--safe-top-fallback', computed.safeTopFallback);
     setPixelVariable('--safe-bottom-fallback', computed.safeBottomFallback);
+
+    const rootHeight = document.getElementById('root')?.getBoundingClientRect().height || window.innerHeight;
+    const measured = Math.min(window.innerHeight, Math.round(rootHeight));
+    const lockedHeight = computeStandaloneAppHeight(env, measured, keyboardOpen);
+    if (lockedHeight !== null) {
+      setPixelVariable('--app-height', lockedHeight);
+    } else if (!keyboardOpen) {
+      root.style.removeProperty('--app-height');
+    }
   };
 
   const update = () => {
@@ -224,10 +255,26 @@ export function installViewportController(): void {
       root.style.removeProperty('--viewport-offset-top');
     }
 
-    if (keyboardOpen !== next.open) {
+    const wasOpen = keyboardOpen;
+    if (wasOpen !== next.open) {
       keyboardOpen = next.open;
       root.toggleAttribute('data-keyboard-open', next.open);
       listeners.forEach((listener) => listener());
+    }
+
+    // Re-sync standalone full-screen height after keyboard dismissal (recovers from iOS post-keyboard 62pt shrink).
+    if (!next.open) {
+      syncSafeAreaFallbacks();
+      if (wasOpen) {
+        window.setTimeout(() => {
+          window.scrollTo(0, 0);
+          syncSafeAreaFallbacks();
+        }, 160);
+        window.setTimeout(() => {
+          window.scrollTo(0, 0);
+          syncSafeAreaFallbacks();
+        }, 340);
+      }
     }
   };
 
@@ -258,8 +305,8 @@ export function installViewportController(): void {
   document.addEventListener('focusin', schedule);
   document.addEventListener('focusout', () => {
     schedule();
-    window.setTimeout(schedule, 140);
-    window.setTimeout(schedule, 320);
+    window.setTimeout(refresh, 160);
+    window.setTimeout(refresh, 340);
   });
   viewport?.addEventListener('resize', schedule, { passive: true });
   viewport?.addEventListener('scroll', schedule, { passive: true });

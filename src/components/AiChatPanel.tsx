@@ -100,9 +100,11 @@ interface AssistantMessageProps {
   elapsedMs?: number;
   hasBoundPages: boolean;
   canInsert: boolean;
+  choicesInteractive: boolean;
   onOpenPage: (pageId: string) => void;
   onUndoReceipt: (receipt: ToolReceipt) => void;
   onConfirmTool: (messageId: string, receipt: ToolReceipt, approve: boolean) => void;
+  onSelectChoice: (reply: string) => void;
   onCopy: (text: string) => void;
   onRegenerate: () => void;
   onContinue?: () => void;
@@ -116,9 +118,11 @@ const AssistantMessage = memo(function AssistantMessage({
   elapsedMs,
   hasBoundPages,
   canInsert,
+  choicesInteractive,
   onOpenPage,
   onUndoReceipt,
   onConfirmTool,
+  onSelectChoice,
   onCopy,
   onRegenerate,
   onContinue,
@@ -167,6 +171,8 @@ const AssistantMessage = memo(function AssistantMessage({
         onOpenPage={onOpenPage}
         onUndoReceipt={onUndoReceipt}
         onConfirmTool={confirm}
+        onSelectChoice={onSelectChoice}
+        choicesInteractive={choicesInteractive}
       />
 
       {msg.status === 'complete' && msg.content && (
@@ -855,8 +861,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         toolName: receipt.toolName,
         args: receipt.pendingArgs || {},
       });
-      setMessages((prev) =>
-        prev.map((m) =>
+      setMessages((prev) => {
+        const updated = prev.map((m) =>
           m.id === messageId
             ? {
                 ...m,
@@ -865,11 +871,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 ),
               }
             : m
-        )
-      );
-      if (approve) {
+        );
+        persistLiveThread(activeThreadIdRef.current, updated);
+        return updated;
+      });
+      if (!approve) {
+        onNotify('已取消操作');
+      } else if (res.receipt.status === 'error') {
+        onNotify(res.receipt.summary || '操作执行失败');
+      } else {
         onWorkspaceMutated();
-        onNotify('已执行确认操作');
+        onNotify(res.receipt.summary || '已执行确认操作');
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '确认操作失败');
@@ -926,6 +938,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const onConfirmTool = useStableCallback((messageId: string, receipt: ToolReceipt, approve: boolean) =>
     void handleConfirmTool(messageId, receipt, approve)
   );
+  const onSelectChoice = useStableCallback((reply: string) => void handleSend(reply));
   const onInsertMessage = useStableCallback((markdown: string) => void handleInsertIntoPage(markdown));
   const onOpenPageStable = useStableCallback((pageId: string) => onOpenPage(pageId));
 
@@ -1255,7 +1268,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 </button>
               </div>
             )}
-            {visibleMessages.map((msg) => {
+            {visibleMessages.map((msg, idx) => {
               const isMsgStreaming = msg.status === 'streaming';
               if (msg.role === 'system' && msg.compactedMessages) {
                 return (
@@ -1279,9 +1292,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
                     hasBoundPages={hasBoundPages}
                     canInsert={canInsert}
+                    choicesInteractive={!isStreaming && idx === visibleMessages.length - 1}
                     onOpenPage={onOpenPageStable}
                     onUndoReceipt={onUndoReceipt}
                     onConfirmTool={onConfirmTool}
+                    onSelectChoice={onSelectChoice}
                     onCopy={onCopyMessage}
                     onRegenerate={onRegenerate}
                     onContinue={latestRun?.assistantMessageId === msg.id ? onContinue : undefined}

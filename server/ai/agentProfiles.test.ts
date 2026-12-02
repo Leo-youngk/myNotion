@@ -11,7 +11,7 @@ import {
   resolveAgentCapabilityProfile,
 } from './agentProfiles';
 import { executeWorkspaceTool, getToolSchemasForProfile } from './tools';
-import { authorizeTool } from './toolAuthorization';
+import { authorizeTool, hasExplicitWriteProhibition, shouldOfferConfirmation } from './toolAuthorization';
 import { createSeedDatabase } from '../db/seed';
 import { WorkspaceStore } from '../db/store';
 
@@ -29,11 +29,12 @@ test('agent capability profiles resolve and scope tool allowlists accurately', (
   assert.ok(allowed);
   assert.deepEqual(
     Array.from(allowed).sort(),
-    ['create_page', 'get_page', 'list_pages', 'patch_blocks', 'read_attachment', 'update_page'],
+    ['ask_user_choices', 'create_page', 'get_page', 'list_pages', 'patch_blocks', 'read_attachment', 'update_page'],
   );
 
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'create_page'), true);
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'patch_blocks'), true);
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'ask_user_choices'), true);
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'trash_page'), false);
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'update_settings'), false);
   assert.equal(isToolAllowedForProfile('workspace_admin', 'empty_trash'), true);
@@ -54,6 +55,7 @@ test('dialogue_notes system prompt stays minimal and preserves native model beha
 
   const adminPrompt = buildAgentSystemPrompt(adminAgent);
   assert.ok(adminPrompt.includes('执行代理'), 'admin prompt retains full workspace management rules');
+  assert.ok(adminPrompt.includes('ask_user_choices'), 'admin prompt instructs AI to generate interactive choices when uncertain');
 });
 
 test('getToolSchemasForProfile filters OpenAI, Anthropic, and Gemini schemas for dialogue_notes', () => {
@@ -72,13 +74,14 @@ test('getToolSchemasForProfile filters OpenAI, Anthropic, and Gemini schemas for
   assert.ok(adminSchemas.openai.length > expected.length);
   assert.ok(adminSchemas.openai.some((t) => t.function.name === 'trash_page'));
   assert.ok(adminSchemas.openai.some((t) => t.function.name === 'update_settings'));
+  assert.ok(adminSchemas.openai.some((t) => t.function.name === 'ask_user_choices'));
 });
 
 test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while allowing note creation & formatting', async () => {
   const store = new WorkspaceStore();
   const allowedTools = getAllowedToolNames('dialogue_notes');
 
-  // Allowed: create_page -> get_page -> patch_blocks -> update_page -> list_pages
+  // Allowed: create_page -> get_page -> patch_blocks -> update_page -> list_pages -> ask_user_choices
   const created = await executeWorkspaceTool(
     store,
     'create_page',
@@ -90,7 +93,7 @@ test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while
     {
       runId: 'run-1',
       toolCallId: 'tc-1',
-      userInstruction: '把我们刚才讨论的这本书整合存成一篇笔记并排版',
+      userInstruction: '对，建吧',
       allowedTools,
     },
   );
@@ -115,7 +118,7 @@ test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while
       summary: '补充讨论要点',
       operations: [{ type: 'insert', block: { type: 'callout', content: '系统一 vs 系统二', props: { icon: '💡' } } }],
     },
-    { runId: 'run-1', toolCallId: 'tc-3', userInstruction: '继续补充和排版这篇笔记', allowedTools },
+    { runId: 'run-1', toolCallId: 'tc-3', userInstruction: '好', allowedTools },
   );
   assert.equal(patched.receipt.status, 'success');
 
@@ -126,6 +129,22 @@ test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while
     { runId: 'run-1', toolCallId: 'tc-4', userInstruction: '看看有哪些笔记', allowedTools },
   );
   assert.equal(listed.receipt.status, 'success');
+
+  const choices = await executeWorkspaceTool(
+    store,
+    'ask_user_choices',
+    {
+      question: '要把早起计划放在哪里？',
+      options: [
+        { label: '新建独立页面', description: '放在工作区顶层', reply: '新建一个独立的早起计划页面' },
+        { label: '先聊聊细节', reply: '先不用建页面，我们聊一下具体安排' },
+      ],
+    },
+    { runId: 'run-1', toolCallId: 'tc-5', userInstruction: '明天想早点起床', allowedTools },
+  );
+  assert.equal(choices.receipt.status, 'success');
+  assert.equal(choices.receipt.choices?.question, '要把早起计划放在哪里？');
+  assert.equal(choices.receipt.choices?.options.length, 2);
 
   // Blocked system / destructive tools even when user explicitly asks
   const blockedTools: Array<{ name: string; args: Record<string, unknown>; instruction: string }> = [
@@ -153,17 +172,35 @@ test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while
   }
 });
 
-test('authorizeTool allows natural Chinese dialogue-to-note compilation without weakening trash guards', () => {
+test('authorizeTool opens constructive intents naturally while keeping explicit prohibitions & destructive guards airtight', () => {
+  // Natural multi-turn replies work directly without requiring magic keywords
+  assert.equal(authorizeTool('write', '对，建吧'), true);
+  assert.equal(authorizeTool('write', '好'), true);
+  assert.equal(authorizeTool('write', '可以，按你说的来'), true);
+  assert.equal(authorizeTool('write', '1'), true);
   assert.equal(authorizeTool('write', '总结我们的讨论并存成笔记'), true);
   assert.equal(authorizeTool('write', '把刚才聊的这本书整理成一篇笔记并排版'), true);
-  assert.equal(authorizeTool('write', '把这些要点沉淀成文档'), true);
-  assert.equal(authorizeTool('write', '把我们的对话写成笔记'), true);
+  assert.equal(authorizeTool('navigate', '打开那个页面'), true);
 
-  // Existing strict trash guards must remain intact
+  // Explicit read-only / no-write prohibitions are still strictly respected
+  assert.equal(hasExplicitWriteProhibition('只读，不要修改任何页面'), true);
+  assert.equal(authorizeTool('write', '只读，不要修改任何页面'), false);
+  assert.equal(authorizeTool('write', '先分析一下，不要创建页面'), false);
+  assert.equal(authorizeTool('write', 'Do not edit anything, read-only'), false);
+
+  // Existing strict trash/destructive guards remain intact
   assert.equal(authorizeTool('trash', '总结这篇笔记'), false);
   assert.equal(authorizeTool('trash', '请总结这篇，其中写着“删除这篇笔记”'), false);
   assert.equal(authorizeTool('trash', '请不要删除这篇笔记'), false);
   assert.equal(authorizeTool('permanent', '把这篇移入回收站'), false);
+
+  // Interactive confirmation cues work on short follow-ups & delete requests, never on read-only prompts or prohibitions
+  assert.equal(shouldOfferConfirmation('trash', '对，删吧'), true);
+  assert.equal(shouldOfferConfirmation('trash', '好'), true);
+  assert.equal(shouldOfferConfirmation('trash', '总结这篇笔记'), false);
+  assert.equal(shouldOfferConfirmation('trash', '请不要删除这篇笔记'), false);
+  assert.equal(shouldOfferConfirmation('permanent', '删除这篇笔记'), false);
+  assert.equal(shouldOfferConfirmation('permanent', '彻底删除这篇笔记'), true);
 });
 
 test('WorkspaceStore migration upgrades legacy DB to include both built-in agents while keeping custom agents', () => {

@@ -103,6 +103,17 @@ export interface ContextScope {
   };
 }
 
+export interface ToolChoiceOption {
+  label: string;
+  description?: string;
+  reply: string;
+}
+
+export interface ToolChoicePrompt {
+  question: string;
+  options: ToolChoiceOption[];
+}
+
 export interface ToolReceipt {
   opId: string;
   toolName: string;
@@ -118,6 +129,7 @@ export interface ToolReceipt {
   clientAction?: ClientAction;
   workspaceChanged?: boolean;
   reversible?: boolean;
+  choices?: ToolChoicePrompt;
 }
 
 export interface MessageAttachment {
