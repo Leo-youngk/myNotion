@@ -203,6 +203,7 @@ export class AgentOrchestrator {
         systemInstruction,
         history,
         signal: run.abortController.signal,
+        sessionId: `thread-${threadId}`,
         callbacks: {
           onDelta: (chunk) => {
             accumulated += chunk;

@@ -15,7 +15,8 @@ import type {
 } from './src/types/workspace';
 import { buildImportPreview } from './src/lib/workspaceLogic';
 import { RevisionConflictError, WorkspaceStore } from './server/db/store';
-import { getProvidersMetadata, runInlineSelectionEdit, testProviderConnection } from './server/ai/providers';
+import { getProvidersMetadata, pickEffectiveModelRef, streamCompletion, testProviderConnection } from './server/ai/providers';
+import { buildInlineMessages, buildInlineSystemPrompt, cleanInlineOutput, type InlineAiRequest } from './server/ai/inline';
 import { AgentOrchestrator } from './server/ai/orchestrator';
 import { executeWorkspaceTool } from './server/ai/tools';
 
@@ -55,16 +56,18 @@ async function bootstrapServer() {
       recent: store.getRecent(),
       agents: store.listAgents(),
       providers: getProvidersMetadata(),
-      defaultModelRef: store.getDefaultModelRef(),
+      defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef()),
+      fastModelRef: store.getFastModelRef(),
     };
     res.json(payload);
   });
 
   // ---- Settings ----
   app.patch('/api/settings', (req, res) => {
-    const { theme, defaultModelRef } = req.body as {
+    const { theme, defaultModelRef, fastModelRef } = req.body as {
       theme?: ThemePreference;
       defaultModelRef?: string;
+      fastModelRef?: string;
     };
     if (theme && ['system', 'dark', 'light'].includes(theme)) {
       store.setTheme(theme);
@@ -72,9 +75,13 @@ async function bootstrapServer() {
     if (typeof defaultModelRef === 'string' && defaultModelRef.includes(':')) {
       store.setDefaultModelRef(defaultModelRef);
     }
+    if (typeof fastModelRef === 'string' && (fastModelRef === '' || fastModelRef.includes(':'))) {
+      store.setFastModelRef(fastModelRef);
+    }
     res.json({
       theme: store.getTheme(),
-      defaultModelRef: store.getDefaultModelRef(),
+      defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef()),
+      fastModelRef: store.getFastModelRef(),
     });
   });
 
@@ -307,7 +314,7 @@ async function bootstrapServer() {
       const started = orchestrator.startRun({
         threadId,
         prompt,
-        modelRef,
+        modelRef: modelRef || pickEffectiveModelRef(store.getDefaultModelRef()),
         agentId: agentId || 'agent-personal',
         scope: scope || { mode: 'workspace', pageIds: [] },
         attachments,
@@ -402,7 +409,78 @@ async function bootstrapServer() {
     res.json({ receipt: exec.receipt, pages: store.listActivePages(), trashedPages: store.listTrashedPages() });
   });
 
-  // Inline Selection AI Edit
+  // ---- In-editor AI (streaming) ----
+  const resolveInlineModel = (requested?: string) =>
+    pickEffectiveModelRef(requested || store.getFastModelRef() || store.getDefaultModelRef());
+
+  const parseInlineRequest = (body: Record<string, unknown>): InlineAiRequest | null => {
+    const mode = body.mode === 'write' ? 'write' : 'edit';
+    const instruction = typeof body.instruction === 'string' ? body.instruction.slice(0, 4000) : '';
+    const selection = typeof body.selection === 'string' ? body.selection.slice(0, 40000) : undefined;
+    if (!instruction.trim()) return null;
+    if (mode === 'edit' && !selection?.trim()) return null;
+    const history = Array.isArray(body.history)
+      ? (body.history as { role?: string; content?: unknown }[])
+          .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+          .map((m) => ({ role: m.role as 'user' | 'assistant', content: (m.content as string).slice(0, 20000) }))
+      : undefined;
+    return {
+      mode,
+      instruction,
+      selection,
+      inlineOnly: Boolean(body.inlineOnly),
+      pageTitle: typeof body.pageTitle === 'string' ? body.pageTitle.slice(0, 200) : undefined,
+      before: typeof body.before === 'string' ? body.before.slice(-20000) : undefined,
+      after: typeof body.after === 'string' ? body.after.slice(0, 8000) : undefined,
+      history,
+    };
+  };
+
+  app.post('/api/ai/complete', async (req, res) => {
+    const parsed = parseInlineRequest((req.body || {}) as Record<string, unknown>);
+    if (!parsed) {
+      res.status(400).json({ error: '缺少 AI 指令或选中文本' });
+      return;
+    }
+    const modelRef = resolveInlineModel(typeof req.body.modelRef === 'string' ? req.body.modelRef : undefined);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.socket?.setNoDelay(true);
+    res.flushHeaders?.();
+
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    const send = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    send({ type: 'start', modelRef });
+    const started = Date.now();
+    try {
+      const full = await streamCompletion({
+        modelRef,
+        system: buildInlineSystemPrompt(parsed),
+        messages: buildInlineMessages(parsed),
+        signal: controller.signal,
+        fast: true,
+        sessionId: typeof req.body.sessionId === 'string' ? req.body.sessionId.slice(0, 80) : undefined,
+        temperature: parsed.mode === 'edit' ? 0.4 : 0.7,
+        maxTokens: 4096,
+        onDelta: (delta) => send({ type: 'delta', delta }),
+      });
+      send({ type: 'done', text: cleanInlineOutput(full, Boolean(parsed.inlineOnly)), elapsedMs: Date.now() - started });
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        send({ type: 'error', error: err instanceof Error ? err.message : 'AI 生成失败' });
+      }
+    } finally {
+      res.end();
+    }
+  });
+
+  // Non-streaming variant kept for compatibility with older clients.
   app.post('/api/ai/inline', async (req, res) => {
     try {
       const { modelRef, selectedText, instruction, pageTitle } = req.body as {
@@ -411,23 +489,26 @@ async function bootstrapServer() {
         instruction: string;
         pageTitle?: string;
       };
-      if (!selectedText?.trim() || !instruction?.trim()) {
+      const parsed = parseInlineRequest({ mode: 'edit', selection: selectedText, instruction, pageTitle });
+      if (!parsed) {
         res.status(400).json({ error: '缺少选中文本或编辑指令' });
         return;
       }
-      const previewText = await runInlineSelectionEdit({
-        modelRef: modelRef || store.getDefaultModelRef(),
-        selectedText,
-        instruction,
-        pageTitle: pageTitle || '文档',
+      const controller = new AbortController();
+      const full = await streamCompletion({
+        modelRef: resolveInlineModel(modelRef),
+        system: buildInlineSystemPrompt(parsed),
+        messages: buildInlineMessages(parsed),
+        signal: controller.signal,
+        onDelta: () => {},
       });
-      res.json({ previewText });
+      res.json({ previewText: cleanInlineOutput(full, false) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : '选区 AI 处理失败' });
     }
   });
 
-  // ---- Provider Protocol Test (rate-limited, no secrets exposed) ----
+  // ---- Provider Test (rate-limited, no secrets exposed) ----
   app.post('/api/providers/test', async (req, res) => {
     const ip = req.ip || 'local';
     const now = Date.now();
@@ -439,12 +520,13 @@ async function bootstrapServer() {
     recent.push(now);
     providerTestTimestamps.set(ip, recent);
 
-    const { protocol } = req.body as { protocol?: ProviderProtocol };
-    if (!protocol || !['gemini', 'openai', 'openai_compatible', 'anthropic'].includes(protocol)) {
-      res.status(400).json({ error: '不支持的协议类型' });
+    const { providerId, protocol } = req.body as { providerId?: string; protocol?: string };
+    const id = providerId || protocol;
+    if (!id) {
+      res.status(400).json({ error: '缺少服务商参数' });
       return;
     }
-    const result = await testProviderConnection(protocol);
+    const result = await testProviderConnection(id);
     res.json(result);
   });
 
@@ -582,3 +664,12 @@ bootstrapServer().catch((err) => {
   console.error('Server failed to start:', err);
   process.exit(1);
 });
+
+// Persist any debounced writes before the process goes away.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+  process.on(signal, () => {
+    store.flush();
+    process.exit(0);
+  });
+}
+process.on('beforeExit', () => store.flush());

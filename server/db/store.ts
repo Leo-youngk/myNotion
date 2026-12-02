@@ -42,6 +42,7 @@ export class WorkspaceStore {
   private db: WorkspaceDatabase;
   private filePath: string | null;
   private persistSeq = 0;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(dataFilePath: string | null = path.resolve(process.cwd(), '.data', 'workspace.json')) {
     this.filePath = dataFilePath;
@@ -65,11 +66,30 @@ export class WorkspaceStore {
     }
     const seed = createSeedDatabase();
     this.db = seed;
-    this.persist();
+    this.writeNow();
     return seed;
   }
 
   private persist(): void {
+    if (!this.filePath) return;
+    // Coalesce bursts of writes (e.g. one per streamed AI token) into a single disk write.
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.writeNow();
+    }, 250);
+  }
+
+  /** Writes pending state to disk immediately (call on shutdown). */
+  flush(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.writeNow();
+  }
+
+  private writeNow(): void {
     if (!this.filePath) return;
     let tmp = '';
     try {
@@ -77,7 +97,7 @@ export class WorkspaceStore {
       fs.mkdirSync(dir, { recursive: true });
       this.persistSeq += 1;
       tmp = `${this.filePath}.${process.pid}.${Date.now()}.${this.persistSeq}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.db, null, 2), 'utf-8');
+      fs.writeFileSync(tmp, JSON.stringify(this.db), 'utf-8');
       fs.renameSync(tmp, this.filePath);
     } catch (err) {
       console.error('Failed to persist workspace store:', err);
@@ -113,6 +133,17 @@ export class WorkspaceStore {
 
   setDefaultModelRef(modelRef: string): string {
     this.db.defaultModelRef = modelRef;
+    this.persist();
+    return modelRef;
+  }
+
+  /** Optional faster model used for inline AI editing; empty = use default model. */
+  getFastModelRef(): string {
+    return this.db.fastModelRef || '';
+  }
+
+  setFastModelRef(modelRef: string): string {
+    this.db.fastModelRef = modelRef;
     this.persist();
     return modelRef;
   }

@@ -43,9 +43,12 @@ export function normalizeSearchText(input: string): string {
 export function stripInlineMarkdown(text: string): string {
   return text
     .replace(/\[\[[a-zA-Z0-9_-]+\|([^\]]+)\]\]/g, '$1')
+    .replace(/\[([^\]]+)\]\((?:[^)\s]+)\)/g, '$1')
     .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/(^|[^*\\])\*([^*\s][^*]*?)\*/g, '$1$2')
     .replace(/~~(.*?)~~/g, '$1')
-    .replace(/`([^`]+)`/g, '$1');
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\\([\\*~`[\]_])/g, '$1');
 }
 
 export function extractSnippet(text: string, query: string, radius = 26): string {
@@ -453,9 +456,22 @@ export function parseMarkdownToBlocks(
 export function blocksToMarkdown(title: string, blocks: Block[]): string {
   const lines: string[] = [`# ${title}`, ''];
   let numCounter = 0;
+  const parentOf = new Map(blocks.map((b) => [b.id, b.parentBlockId]));
+  const depthOf = (id: string): number => {
+    let depth = 0;
+    let cur = parentOf.get(id) ?? null;
+    const seen = new Set<string>([id]);
+    while (cur && parentOf.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      depth += 1;
+      cur = parentOf.get(cur) ?? null;
+    }
+    return depth;
+  };
 
   for (const b of blocks.slice().sort((a, b2) => a.orderKey - b2.orderKey)) {
     if (b.type !== 'numbered_list') numCounter = 0;
+    const chunkStart = lines.length;
     switch (b.type) {
       case 'heading_1':
         lines.push(`# ${b.content}`, '');
@@ -515,6 +531,13 @@ export function blocksToMarkdown(title: string, blocks: Block[]): string {
       default:
         lines.push(b.content, '');
         break;
+    }
+    const depth = depthOf(b.id);
+    if (depth > 0) {
+      const pad = '    '.repeat(depth);
+      for (let i = chunkStart; i < lines.length; i++) {
+        if (lines[i]) lines[i] = pad + lines[i].replace(/\n/g, `\n${pad}`);
+      }
     }
   }
   return lines.join('\n').trim() + '\n';
