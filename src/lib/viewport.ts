@@ -3,7 +3,6 @@ import { useSyncExternalStore } from 'react';
 const listeners = new Set<() => void>();
 let keyboardOpen = false;
 let probeEl: HTMLDivElement | null = null;
-let cachedViewportRect: { width: number; height: number; safeTop: number; safeBottom: number } | null = null;
 
 export interface IOSDeviceEnv {
   ua: string;
@@ -26,8 +25,7 @@ export interface SafeAreaComputation {
 
 /**
  * Pure safe-area resolver for Face ID / Dynamic Island iPhones running in Standalone PWA mode.
- * Some iOS WebClip launches report 0px or under-reported env(safe-area-inset-top) (e.g. 47px on a
- * 59px/62px Dynamic Island screen), which causes headers to collide with the Dynamic Island.
+ * Use native insets whenever available. Some standalone launches report zero at startup.
  */
 export function computeSafeAreaInsets(env: IOSDeviceEnv): SafeAreaComputation {
   const shortSide = Math.min(env.screenWidth, env.screenHeight);
@@ -58,8 +56,8 @@ export function computeSafeAreaInsets(env: IOSDeviceEnv): SafeAreaComputation {
   const minTop = isDynamicIsland ? (longSide === 874 || longSide >= 956 ? 62 : 59) : 47;
   const minBottom = 34;
 
-  const safeTopFallback = env.envTop < minTop ? minTop : 0;
-  const safeBottomFallback = env.envBottom < 20 ? minBottom : 0;
+  const safeTopFallback = env.envTop === 0 ? minTop : 0;
+  const safeBottomFallback = env.envBottom === 0 ? minBottom : 0;
 
   return {
     isStandaloneFaceIdIPhone: true,
@@ -77,42 +75,26 @@ export function computeSafeAreaInsets(env: IOSDeviceEnv): SafeAreaComputation {
 export function computeKeyboardState(params: {
   restingHeight: number;
   visualHeight: number;
-  offsetTop: number;
+  layoutHeight: number;
   isEditableFocused: boolean;
   wasOpen: boolean;
 }): { open: boolean; nextRestingHeight: number } {
-  const { visualHeight, offsetTop, isEditableFocused, wasOpen } = params;
-  let nextRestingHeight = params.restingHeight;
-
-  if (!isEditableFocused && !wasOpen) {
-    nextRestingHeight = Math.max(nextRestingHeight, visualHeight);
-    if (visualHeight >= nextRestingHeight - 4) nextRestingHeight = visualHeight;
-  }
-
-  const covered = nextRestingHeight - visualHeight - offsetTop;
-  let open: boolean;
-  if (isEditableFocused) {
-    open = covered > (wasOpen ? 72 : 108);
-  } else {
-    // Only stay open briefly if visualViewport is still heavily compressed (e.g. closing animation)
-    open = wasOpen && covered > 130;
-  }
-
-  if (!open && wasOpen) {
-    nextRestingHeight = Math.max(visualHeight, nextRestingHeight - (covered > 0 ? 0 : Math.abs(covered)));
-    if (Math.abs(visualHeight - nextRestingHeight) <= 16) nextRestingHeight = visualHeight;
-  }
-
+  const { restingHeight, visualHeight, layoutHeight, isEditableFocused, wasOpen } = params;
+  // Safari can pan the visible rectangle while the keyboard is still covering the same height.
+  const covered = Math.max(layoutHeight, restingHeight) - visualHeight;
+  const open = (isEditableFocused || wasOpen) && covered > (wasOpen ? 72 : 108);
+  const nextRestingHeight = open
+    ? Math.max(layoutHeight, restingHeight)
+    : isEditableFocused && !wasOpen ? Math.max(visualHeight, restingHeight) : visualHeight;
   return { open, nextRestingHeight };
 }
 
 /**
- * Snug iOS 26 floating dock bottom offset: clears the 5px home indicator pill cleanly
- * without creating an oversized dead void in the bottom safe area.
+ * Floating controls clear the full native inset when the keyboard is closed.
  */
 export function computeDockBottomPx(safeBottom: number, isKeyboardOpen: boolean): number {
   if (isKeyboardOpen) return 6;
-  return Math.max(10, Math.round(safeBottom - 20));
+  return Math.max(10, Math.round(safeBottom));
 }
 
 export function useKeyboardOpen(): boolean {
@@ -143,9 +125,8 @@ function readCurrentEnv(probe: HTMLDivElement | null): IOSDeviceEnv {
   const cs = probe ? window.getComputedStyle(probe) : null;
   const envTop = cs ? parseFloat(cs.paddingTop) || 0 : 0;
   const envBottom = cs ? parseFloat(cs.paddingBottom) || 0 : 0;
-  const probeRect = probe?.getBoundingClientRect();
-  const w = probeRect?.width || window.innerWidth || 390;
-  const h = probeRect?.height || window.innerHeight || 844;
+  const w = window.innerWidth;
+  const h = window.innerHeight;
   const standalone =
     Boolean((navigator as Navigator & { standalone?: boolean }).standalone) ||
     Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
@@ -156,48 +137,26 @@ function readCurrentEnv(probe: HTMLDivElement | null): IOSDeviceEnv {
     screenWidth: window.screen?.width || w,
     screenHeight: window.screen?.height || h,
     standalone,
-    portrait: h >= w,
+    portrait: window.screen.orientation?.type.startsWith('portrait') ?? !window.matchMedia('(orientation: landscape)').matches,
     envTop,
     envBottom,
   };
 }
 
-function measureViewportRect(): { width: number; height: number; safeTop: number; safeBottom: number } {
+export function getViewportRect(): { x: number; y: number; width: number; height: number; safeTop: number; safeBottom: number } {
   if (typeof window === 'undefined') {
-    return { width: 390, height: 844, safeTop: 0, safeBottom: 0 };
+    return { x: 0, y: 0, width: 390, height: 844, safeTop: 0, safeBottom: 0 };
   }
-  const rootEl = document.getElementById('root');
-  const probe = ensureProbe();
-  const rect = (!keyboardOpen && rootEl?.getBoundingClientRect()) || probe?.getBoundingClientRect();
-  const width = Math.round(rect?.width || window.innerWidth || 390);
-  const height = Math.round(rect?.height || window.innerHeight || 844);
-
-  const env = readCurrentEnv(probe);
-  const computed = computeSafeAreaInsets(env);
-
-  // Also respect any explicit CSS fallback variables already applied on :root
-  const rootCs = window.getComputedStyle(document.documentElement);
-  const cssFallbackTop = parseFloat(rootCs.getPropertyValue('--safe-top-fallback')) || 0;
-  const cssFallbackBottom = parseFloat(rootCs.getPropertyValue('--safe-bottom-fallback')) || 0;
-
-  cachedViewportRect = {
-    width,
-    height,
-    safeTop: Math.max(computed.effectiveSafeTop, cssFallbackTop),
-    safeBottom: Math.max(computed.effectiveSafeBottom, cssFallbackBottom),
+  const rect = document.getElementById('root')?.getBoundingClientRect();
+  const computed = computeSafeAreaInsets(readCurrentEnv(ensureProbe()));
+  return {
+    x: rect?.left ?? 0,
+    y: rect?.top ?? 0,
+    width: rect?.width || window.innerWidth,
+    height: rect?.height || window.innerHeight,
+    safeTop: Math.max(0, computed.effectiveSafeTop - (keyboardOpen ? Math.max(0, window.visualViewport?.offsetTop ?? 0) : 0)),
+    safeBottom: keyboardOpen ? 0 : computed.effectiveSafeBottom,
   };
-  return cachedViewportRect;
-}
-
-/**
- * True full-screen viewport metrics (unaffected by iOS Standalone WebClip's truncated window.innerHeight).
- * Reads from the controller's cached measurement to avoid forced synchronous reflows during navigation mounts.
- */
-export function getViewportRect(): { width: number; height: number; safeTop: number; safeBottom: number } {
-  if (typeof window === 'undefined') {
-    return { width: 390, height: 844, safeTop: 0, safeBottom: 0 };
-  }
-  return cachedViewportRect ?? measureViewportRect();
 }
 
 export function installViewportController(): void {
@@ -207,7 +166,7 @@ export function installViewportController(): void {
   let frame = 0;
   let restingVvHeight = Math.round(viewport?.height ?? window.innerHeight);
   let width = window.innerWidth;
-  let managedIOSFallback = false;
+  const standalone = window.matchMedia('(display-mode: standalone)');
 
   const setPixelVariable = (key: string, value: number) => {
     const px = `${Math.round(value)}px`;
@@ -222,44 +181,21 @@ export function installViewportController(): void {
     const env = readCurrentEnv(probe);
     const computed = computeSafeAreaInsets(env);
 
-    if (computed.isStandaloneFaceIdIPhone) {
-      managedIOSFallback = true;
-      setPixelVariable('--safe-top-fallback', computed.safeTopFallback);
-      setPixelVariable('--safe-bottom-fallback', computed.safeBottomFallback);
-
-      // Guard against iOS Standalone WebClip truncating #root height by the status-bar/home-bar offset.
-      if (!keyboardOpen && env.portrait) {
-        const expectedHeight = Math.max(env.screenWidth, env.screenHeight);
-        const rootEl = document.getElementById('root');
-        const currentH = rootEl?.getBoundingClientRect().height || window.innerHeight;
-        if (expectedHeight >= 812 && currentH < expectedHeight - 20) {
-          root.style.setProperty('--app-height', `${expectedHeight}px`);
-        } else if (root.style.getPropertyValue('--app-height')) {
-          root.style.removeProperty('--app-height');
-        }
-      }
-    } else if (managedIOSFallback) {
-      managedIOSFallback = false;
-      setPixelVariable('--safe-top-fallback', 0);
-      setPixelVariable('--safe-bottom-fallback', 0);
-      root.style.removeProperty('--app-height');
-    }
+    setPixelVariable('--safe-top-fallback', computed.safeTopFallback);
+    setPixelVariable('--safe-bottom-fallback', computed.safeBottomFallback);
   };
 
   const update = () => {
     frame = 0;
-    syncSafeAreaFallbacks();
-    measureViewportRect();
-
-    const editable = Boolean(
-      document.activeElement?.closest(
-        'textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), [contenteditable="true"]'
-      )
-    );
+    const focused = document.activeElement;
+    const editable = focused instanceof HTMLElement && (focused.isContentEditable || focused.matches(
+      'textarea:not([readonly]), input:not([readonly]):is(:not([type]), [type="text"], [type="search"], [type="email"], [type="url"], [type="tel"], [type="number"], [type="password"])'
+    ));
     const height = Math.round(viewport?.height ?? window.innerHeight);
     const top = Math.max(0, Math.round(viewport?.offsetTop ?? 0));
     const zoomed = Math.abs((viewport?.scale ?? 1) - 1) > 0.02;
 
+    if (zoomed || height <= 0) return;
     if (Math.abs(window.innerWidth - width) > 2) {
       width = window.innerWidth;
       restingVvHeight = height;
@@ -270,12 +206,10 @@ export function installViewportController(): void {
       window.scrollTo(0, 0);
     }
 
-    if (zoomed) return;
-
     const next = computeKeyboardState({
       restingHeight: restingVvHeight,
       visualHeight: height,
-      offsetTop: top,
+      layoutHeight: window.innerHeight,
       isEditableFocused: editable,
       wasOpen: keyboardOpen,
     });
@@ -285,7 +219,8 @@ export function installViewportController(): void {
       setPixelVariable('--viewport-height', height);
       setPixelVariable('--viewport-offset-top', top);
     } else {
-      setPixelVariable('--viewport-offset-top', 0);
+      root.style.removeProperty('--viewport-height');
+      root.style.removeProperty('--viewport-offset-top');
     }
 
     if (keyboardOpen !== next.open) {
@@ -299,19 +234,26 @@ export function installViewportController(): void {
     if (!frame) frame = window.requestAnimationFrame(update);
   };
 
+  const refresh = () => {
+    syncSafeAreaFallbacks();
+    schedule();
+  };
+
+  syncSafeAreaFallbacks();
   update();
-  window.addEventListener('resize', schedule, { passive: true });
+  window.addEventListener('resize', refresh, { passive: true });
   window.addEventListener(
     'orientationchange',
     () => {
       restingVvHeight = Math.round(viewport?.height ?? window.innerHeight);
-      schedule();
-      window.setTimeout(schedule, 200);
+      refresh();
+      window.setTimeout(refresh, 200);
     },
     { passive: true }
   );
-  window.addEventListener('pageshow', schedule);
-  document.addEventListener('visibilitychange', schedule);
+  window.addEventListener('pageshow', refresh);
+  document.addEventListener('visibilitychange', refresh);
+  standalone.addEventListener('change', refresh);
   document.addEventListener('focusin', schedule);
   document.addEventListener('focusout', () => {
     schedule();

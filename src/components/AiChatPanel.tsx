@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   AtSign,
@@ -307,6 +307,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [draftHydrated, setDraftHydrated] = useState<string | null>(null);
   const draftKey = 'chat-draft:' + (activeThreadId ?? 'blank:' + initialScope.pageIds.join(','));
   const draftTouched = useRef(false);
+  const chatPanelRef = useRef<HTMLDivElement | null>(null);
+  const composerDockRef = useRef<HTMLDivElement | null>(null);
   const messageScrollRef = useRef<HTMLElement | null>(null);
   const stickToBottomRef = useRef(true);
   const scrollRafRef = useRef<number | null>(null);
@@ -403,6 +405,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
     // Persist any buffered deltas from the previous active thread before switching away.
     const prevThreadId = activeThreadIdRef.current;
+    if (prevThreadId !== threadId) {
+      setInput('');
+      setAttachments([]);
+    }
     if (prevThreadId && prevThreadId !== threadId && messagesRef.current.length > 0) {
       const pending = deltaBufferRef.current;
       const snapshotMsgs = pending && pending.text
@@ -510,17 +516,37 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
 
-  useEffect(() => {
-    if (!stickToBottomRef.current) return;
-    if (scrollRafRef.current !== null) return;
+  const followLatest = useCallback(() => {
+    if (!stickToBottomRef.current || scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
       const el = messageScrollRef.current;
-      if (el) {
+      if (el && stickToBottomRef.current) {
         el.scrollTop = el.scrollHeight;
       }
     });
-  }, [messages, isStreaming]);
+  }, []);
+
+  useEffect(followLatest, [messages, isStreaming, followLatest]);
+
+  useLayoutEffect(() => {
+    const panel = chatPanelRef.current;
+    const dock = composerDockRef.current;
+    const feed = messageScrollRef.current;
+    if (!panel || !dock || !feed) return;
+    const update = () => {
+      const height = `${dock.offsetHeight}px`;
+      if (panel.style.getPropertyValue('--chat-dock-height') !== height) {
+        panel.style.setProperty('--chat-dock-height', height);
+      }
+      followLatest();
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(dock, { box: 'border-box' });
+    observer.observe(feed, { box: 'border-box' });
+    return () => observer.disconnect();
+  }, [followLatest]);
 
   useEffect(() => {
     mounted.current = true;
@@ -535,7 +561,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         persistLiveThread(tid, snapshotMsgs);
       }
       unsubscribeRef.current?.();
-      if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
       if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
     };
@@ -970,6 +999,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   return (
     <div
+      ref={chatPanelRef}
       data-glass-backdrop=""
       className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]"
     >
@@ -1123,7 +1153,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
         style={{
           paddingTop: compact ? '62px' : 'calc(var(--safe-top) + 66px)',
-          paddingBottom: 'calc(var(--dock-bottom) + 98px)',
+          paddingBottom: 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 8px)',
         }}
       >
         {loadingThread && messages.length === 0 ? (
@@ -1262,7 +1292,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {/* Error banner above floating composer */}
       {errorBanner && (
         <div
-          style={{ bottom: 'calc(var(--dock-bottom) + 92px)' }}
+          style={{ bottom: 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 4px)' }}
           className="absolute inset-x-4 z-20 max-w-[720px] mx-auto px-3.5 py-2.5 rounded-xl bg-red-500/12 backdrop-blur-md border border-red-500/25 text-red-500 text-[13.5px] flex items-center justify-between gap-2"
         >
           <span className="truncate">{errorBanner}</span>
@@ -1279,6 +1309,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
       {/* Adaptive Dual-State Floating Liquid Glass Composer */}
       <div
+        ref={composerDockRef}
         data-glass-skip=""
         className="notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 px-3.5 sm:px-5 pt-6"
         style={{ paddingBottom: 'var(--dock-bottom)' }}

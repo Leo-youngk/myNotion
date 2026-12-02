@@ -144,13 +144,14 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const onGestureDismissedRef = useRef(onGestureDismissed);
   onGestureDismissedRef.current = onGestureDismissed;
 
-  // Measure true full-screen rect via getViewportRect() so iOS Standalone PWA never misaligns zoom targets.
   const computeGeometry = () => {
     const vp = getViewportRect();
     const vw = vp.width;
     const vh = vp.height;
     const top = presentation === 'modal' ? Math.max(12, vp.safeTop + 4) : 0;
-    const o = origin || defaultModalOrigin(vw, vh, vp.safeBottom);
+    const o = origin
+      ? { ...origin, x: origin.x - vp.x, y: origin.y - vp.y }
+      : defaultModalOrigin(vw, vh, vp.safeBottom);
     return {
       vw,
       vh,
@@ -167,11 +168,15 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   }
 
   useEffect(() => {
-    const onResize = () => {
+    const root = document.getElementById('root');
+    const update = () => {
       geometryRef.current = computeGeometry();
     };
-    window.addEventListener('resize', onResize, { passive: true });
-    return () => window.removeEventListener('resize', onResize);
+    update();
+    if (!root || presentation !== 'modal') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(root);
+    return () => observer.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [presentation, origin]);
 
@@ -307,6 +312,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     onTouchStart: (e) => {
       if (pullRef.current?.active) settlePull();
       if (presentation !== 'modal' || !isTop || dismissingRef.current || e.touches.length !== 1) return;
+      geometryRef.current = computeGeometry();
       const t = e.touches[0];
       pullRef.current = { startX: t.clientX, startY: t.clientY, active: false, lockedOut: false };
       tracker.reset(t.clientX, t.clientY);

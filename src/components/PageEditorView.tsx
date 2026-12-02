@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useMotionValue, useTransform } from 'motion/react';
 import {
   Check,
@@ -131,6 +131,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const titleValueRef = useRef(initialCachedPage?.title ?? '');
   const blocksRef = useRef<EditorBlocks>(initialCachedPage ? editablePage(initialCachedPage).blocks : []);
   const scrollRef = useRef<HTMLElement | null>(null);
+  const lastScrollTop = useRef(0);
+  const restoredScroll = useRef(false);
   const titleComposing = useRef(false);
   const deferredUpdate = useRef<PageWithBlocks | null>(null);
   const processDeferred = useCallback(() => {
@@ -164,19 +166,23 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   useEffect(() => () => onEditModeChange?.(false), [onEditModeChange]);
 
   const scrollKey = 'mynotion-scroll-page:' + pageId;
-  const pageReady = Boolean(page);
-  useLayoutEffect(() => {
-    const element = scrollRef.current;
-    if (!pageReady || !element) return;
-    const stored = Number(sessionStorage.getItem(scrollKey) || 0);
-    if (stored > 0) {
-      element.scrollTop = stored;
-      scrollY.set(stored);
-    } else {
-      scrollY.set(0);
-    }
-    return () => { sessionStorage.setItem(scrollKey, String(element.scrollTop)); };
-  }, [pageReady, scrollKey, scrollY]);
+  const attachEditor = useCallback((editor: NotionEditorHandle | null) => {
+    editorRef.current = editor;
+    if (!editor || restoredScroll.current) return;
+    requestAnimationFrame(() => {
+      const element = scrollRef.current;
+      if (!element || editorRef.current !== editor || restoredScroll.current) return;
+      try {
+        const stored = Number(sessionStorage.getItem(scrollKey) ?? 0);
+        if (stored > 0 && element.scrollTop === 0) element.scrollTop = stored;
+      } catch {
+        // Scroll history is optional when browser storage is unavailable.
+      }
+      lastScrollTop.current = element.scrollTop;
+      scrollY.set(element.scrollTop);
+      restoredScroll.current = true;
+    });
+  }, [scrollKey, scrollY]);
 
   const syncView = useCallback(() => {
     const { snapshot, draft } = sync.record;
@@ -187,10 +193,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     const content = draft || editablePage(base);
     const display = draft ? { ...base, title: draft.title, blocks: toPageBlocks(pageId, draft.blocks) } : base;
     if (!pageRef.current) {
-      setInitialBlocks(display.blocks);
       setLoading(false);
-    } else if (content.blocks !== blocksRef.current && JSON.stringify(content.blocks) !== JSON.stringify(blocksRef.current)) {
-      editorRef.current?.replaceContent(display.blocks);
+    }
+    if (!editorRef.current) setInitialBlocks(display.blocks);
+    else if (content.blocks !== blocksRef.current && JSON.stringify(content.blocks) !== JSON.stringify(blocksRef.current)) {
+      editorRef.current.replaceContent(display.blocks);
     }
     blocksRef.current = content.blocks;
     if (!titleComposing.current && titleValueRef.current !== content.title) {
@@ -236,8 +243,14 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     };
     const saveOnHide = () => {
       editorRef.current?.flush();
-      if (scrollRef.current) sessionStorage.setItem(scrollKey, String(scrollRef.current.scrollTop));
       void sync.flush();
+      if (restoredScroll.current) {
+        try {
+          sessionStorage.setItem(scrollKey, String(scrollRef.current?.scrollTop ?? lastScrollTop.current));
+        } catch {
+          // Browser storage can be unavailable independently of page sync.
+        }
+      }
     };
     const visibility = () => {
       if (document.visibilityState === 'hidden') saveOnHide();
@@ -579,7 +592,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         data-ui-page={pageId}
         className="notion-scroll flex-1"
         onScroll={(e) => {
-          scrollY.set(e.currentTarget.scrollTop);
+          lastScrollTop.current = e.currentTarget.scrollTop;
+          scrollY.set(lastScrollTop.current);
         }}
       >
         {activeCover && (
@@ -594,7 +608,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           </div>
         )}
 
-        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[36vh]">
+        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[calc(var(--dock-bottom)+72px)] sm:pb-24">
           <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[76px]'}`}>
             {page?.icon && (
               <button
@@ -667,7 +681,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               <Suspense fallback={<div className="h-32" />}>
                 <NotionEditor
                   key={pageId}
-                  ref={editorRef}
+                  ref={attachEditor}
                   pageId={pageId}
                   getPageTitle={getPageTitle}
                   initialBlocks={initialBlocks}

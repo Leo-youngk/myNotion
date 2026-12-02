@@ -21,7 +21,7 @@ describe('computeSafeAreaInsets', () => {
     assert.equal(res.effectiveSafeBottom, 34);
   });
 
-  it('provides 62px Dynamic Island top fallback for iPhone 16 Pro / Pro Max standalone when env() under-reports 47px', () => {
+  it('uses the native inset for standalone iPhone when Safari supplies it', () => {
     const res = computeSafeAreaInsets({
       ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X)',
       maxTouchPoints: 5,
@@ -32,9 +32,9 @@ describe('computeSafeAreaInsets', () => {
       envTop: 47,
       envBottom: 34,
     });
-    assert.equal(res.safeTopFallback, 62);
+    assert.equal(res.safeTopFallback, 0);
     assert.equal(res.safeBottomFallback, 0);
-    assert.equal(res.effectiveSafeTop, 62);
+    assert.equal(res.effectiveSafeTop, 47);
     assert.equal(res.effectiveSafeBottom, 34);
   });
 
@@ -87,7 +87,7 @@ describe('computeKeyboardState', () => {
     const res = computeKeyboardState({
       restingHeight: 852,
       visualHeight: 516,
-      offsetTop: 0,
+      layoutHeight: 852,
       isEditableFocused: true,
       wasOpen: false,
     });
@@ -99,7 +99,7 @@ describe('computeKeyboardState', () => {
     const res = computeKeyboardState({
       restingHeight: 852,
       visualHeight: 848,
-      offsetTop: 0,
+      layoutHeight: 852,
       isEditableFocused: false,
       wasOpen: true,
     });
@@ -107,21 +107,52 @@ describe('computeKeyboardState', () => {
     assert.equal(res.nextRestingHeight, 848);
   });
 
-  it('does not get stuck open if focus blurs while viewport is only slightly shrunk', () => {
+  it('retains keyboard layout after blur until the closing animation restores the viewport', () => {
     const res = computeKeyboardState({
       restingHeight: 852,
       visualHeight: 770,
-      offsetTop: 0,
+      layoutHeight: 852,
       isEditableFocused: false,
       wasOpen: true,
     });
+    assert.equal(res.open, true);
+  });
+
+  it('keeps the resting height through the first frames of a resize-content keyboard', () => {
+    const first = computeKeyboardState({
+      restingHeight: 852,
+      visualHeight: 790,
+      layoutHeight: 790,
+      isEditableFocused: true,
+      wasOpen: false,
+    });
+    const second = computeKeyboardState({
+      restingHeight: first.nextRestingHeight,
+      visualHeight: 720,
+      layoutHeight: 720,
+      isEditableFocused: true,
+      wasOpen: first.open,
+    });
+    assert.equal(first.open, false);
+    assert.equal(second.open, true);
+  });
+
+  it('can use a smaller idle viewport after Safari chrome becomes visible', () => {
+    const res = computeKeyboardState({
+      restingHeight: 852,
+      visualHeight: 740,
+      layoutHeight: 740,
+      isEditableFocused: false,
+      wasOpen: false,
+    });
     assert.equal(res.open, false);
+    assert.equal(res.nextRestingHeight, 740);
   });
 });
 
 describe('computeDockBottomPx', () => {
-  it('seats dock snugly above 34px iPhone home indicator (14px) without dead void', () => {
-    assert.equal(computeDockBottomPx(34, false), 14);
+  it('keeps the whole dock outside the 34px iPhone bottom inset', () => {
+    assert.equal(computeDockBottomPx(34, false), 34);
   });
 
   it('uses 10px floor on devices without bottom safe area and 6px when keyboard is open', () => {

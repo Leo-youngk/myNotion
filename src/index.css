@@ -54,14 +54,17 @@
     --safe-right: env(safe-area-inset-right, 0px);
     --safe-top-fallback: 0px;
     --safe-bottom-fallback: 0px;
-    --safe-top: max(var(--safe-top-raw), var(--safe-top-fallback));
+    --safe-top: max(0px, calc(max(var(--safe-top-raw), var(--safe-top-fallback)) - var(--viewport-offset-top)));
     --safe-bottom: max(var(--safe-bottom-raw), var(--safe-bottom-fallback));
-    /* Snug iOS 26 floating pill bottom offset: sits right above the Home Indicator (14px on 34px iPhone bar) */
-    --dock-bottom: max(10px, calc(var(--safe-bottom) - 20px));
-    --sheet-bottom: max(10px, calc(var(--safe-bottom) - 12px));
+    --dock-bottom: max(10px, var(--safe-bottom));
+    --sheet-bottom: max(10px, var(--safe-bottom));
     --modal-sheet-top: max(12px, calc(var(--safe-top) + 4px));
-    --viewport-height: 100dvh;
+    --viewport-height: 100vh;
     --viewport-offset-top: 0px;
+  }
+
+  @supports (height: 100dvh) {
+    :root { --viewport-height: 100dvh; }
   }
 
   .dark {
@@ -101,9 +104,9 @@
 
   html,
   body {
+    position: fixed;
+    inset: 0;
     height: 100%;
-    min-height: 100dvh;
-    min-height: -webkit-fill-available;
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -119,14 +122,12 @@
     color: var(--text-primary);
   }
 
-  /*
-   * Full physical viewport when keyboard is closed (prevents iOS Standalone WebClip from
-   * truncating #root by ~85px via window.innerHeight). Switches to VisualViewport only while keyboard is open.
-   */
+  /* Let Safari size the app frame at rest. The controller supplies the visible rectangle during typing. */
   #root {
     position: fixed;
-    inset: 0;
-    height: var(--app-height, 100%);
+    inset-inline: 0;
+    top: var(--viewport-offset-top);
+    height: var(--viewport-height);
     padding-left: var(--safe-left);
     padding-right: var(--safe-right);
     overflow: hidden;
@@ -134,17 +135,9 @@
   }
 
   :root[data-keyboard-open] {
-    /* Preserve --safe-top when keyboard opens: #root top is pinned to visual viewport top (behind Dynamic Island). */
-    --safe-top: max(var(--safe-top-raw), var(--safe-top-fallback));
     --safe-bottom: 0px;
     --dock-bottom: 6px;
     --sheet-bottom: 4px;
-  }
-
-  :root[data-keyboard-open] #root {
-    top: var(--viewport-offset-top, 0px);
-    bottom: auto;
-    height: var(--viewport-height, 100dvh);
   }
 
   /* Prevent iOS auto-zoom on form focus & eliminate 300ms tap jitter */
@@ -375,14 +368,12 @@
     position: absolute;
     inset-inline: 0;
     top: 0;
-    height: calc(var(--safe-top) + 34px);
+    height: calc(var(--safe-top) + 20px);
     pointer-events: none;
     z-index: -1;
     background: linear-gradient(
       to bottom,
-      var(--shield-surface, var(--surface-canvas)) 0%,
-      var(--shield-surface, var(--surface-canvas)) 64%,
-      color-mix(in srgb, var(--shield-surface, var(--surface-canvas)) 86%, transparent) 82%,
+      var(--shield-surface, var(--surface-canvas)) 0 var(--safe-top),
       transparent 100%
     );
   }
@@ -405,7 +396,7 @@
   .notion-bottom-fade {
     background: linear-gradient(
       to top,
-      color-mix(in srgb, var(--surface-canvas) 76%, transparent) 0%,
+      var(--surface-canvas) 0 var(--safe-bottom),
       color-mix(in srgb, var(--surface-canvas) 36%, transparent) 54%,
       transparent 100%
     );
@@ -424,7 +415,7 @@
   .notion-bottom-fade-home {
     background: linear-gradient(
       to top,
-      color-mix(in srgb, var(--surface-home) 76%, transparent) 0%,
+      var(--surface-home) 0 var(--safe-bottom),
       color-mix(in srgb, var(--surface-home) 36%, transparent) 54%,
       transparent 100%
     );
@@ -1343,6 +1334,7 @@ html .bn-default-styles {
 
 .notion-composer-input {
   grid-area: input;
+  max-height: clamp(32px, calc(var(--viewport-height) * 0.32), 128px);
   scrollbar-width: thin;
 }
 
@@ -1352,7 +1344,7 @@ html .bn-default-styles {
 
 /* Keep BlockNote slash / mention suggestion menus clear of Dynamic Island and keyboard */
 html .bn-suggestion-menu {
-  max-height: min(320px, calc(100dvh - var(--safe-top) - var(--safe-bottom) - 96px)) !important;
+  max-height: clamp(72px, calc(var(--viewport-height) - var(--safe-top) - var(--safe-bottom) - 96px), 320px) !important;
   border-radius: 14px !important;
   border: 1px solid var(--border-hairline) !important;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06) !important;

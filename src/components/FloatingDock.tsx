@@ -23,7 +23,7 @@ export function rectOf(el: Element): RectLike {
 /**
  * Native Notion iOS 26 floating 3-piece Liquid Glass dock.
  * Crisp CSS Liquid Glass + spring & gel-pull touch physics via glassPress.ts,
- * seated snugly above the Home Indicator via --dock-bottom (eliminating bottom safe-area dead space).
+ * positioned outside the Home Indicator inset via --dock-bottom.
  */
 export const FloatingDock = memo(function FloatingDock({
   composeLabel,

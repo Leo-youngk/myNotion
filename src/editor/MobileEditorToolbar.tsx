@@ -106,7 +106,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
     <div
       data-glass-skip=""
       className="sm:hidden absolute inset-x-0 bottom-0 z-[150] bg-[#F7F7F5]/96 dark:bg-[#232321]/96 backdrop-blur-md border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
-      style={{ paddingBottom: 'max(0px, calc(var(--safe-bottom) - 18px))' }}
+      style={{ paddingBottom: 'var(--safe-bottom)' }}
       onMouseDown={keepFocus}
     >
       {/* Optional compact sub-tray for '+' (Insert) or 'Aa' (Turn into) */}

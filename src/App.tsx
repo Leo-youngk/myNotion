@@ -482,6 +482,12 @@ export default function App() {
         }
         return;
       }
+      const depth = historyDepth();
+      if (depth !== null && depth > 0 && depth < cur.length && sameRoute(cur[depth - 1].route, route)) {
+        commitStack(cur.slice(0, depth));
+        if (!isDesktopRef.current) startExit(cur[cur.length - 1]);
+        return;
+      }
       if (cur.length > 0 && sameRoute(cur[cur.length - 1].route, route)) return;
       if (cur.length >= 2 && sameRoute(cur[cur.length - 2].route, route)) {
         popTop({ syncHistory: false });
