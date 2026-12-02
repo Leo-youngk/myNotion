@@ -353,7 +353,7 @@ export async function testProviderConnection(providerId: string): Promise<Provid
     const resp = await providerFetch(def, url, {
       method: 'GET',
       headers: def.protocol === 'anthropic' ? anthropicHeaders(ep) : openAiHeaders(ep),
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(10000),
     });
     if (!resp.ok) {
@@ -428,7 +428,7 @@ async function postStreaming(ep: ResolvedEndpoint, url: string, headers: Record<
     method: 'POST',
     headers,
     body: JSON.stringify(body),
-    redirect: 'error',
+    redirect: 'manual',
     signal,
   });
   if (!r.ok || !r.body) {

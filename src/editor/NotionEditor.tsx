@@ -115,6 +115,7 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
     onBlocksChangeRef.current = onBlocksChange;
     const [aiSession, setAiSession] = useState<AiSession | null>(null);
     const sessionCounter = useRef(0);
+    const focusOnCloseRef = useRef(true);
 
     const editor = useCreateBlockNote(
       {
@@ -222,7 +223,8 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
     );
 
     const openAi = useCallback(
-      (forceWrite = false) => {
+      (forceWrite = false, restoreFocus = true) => {
+        focusOnCloseRef.current = restoreFocus;
         const view = editor.prosemirrorView;
         if (!view) return;
         const sel = view.state.selection;
@@ -285,7 +287,9 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
     const closeAi = useCallback(() => {
       setAiSession(null);
       setSelectionHighlight(null);
-      requestAnimationFrame(() => editor.focus());
+      // Only return focus when AI was opened while typing; on iPhone this would otherwise pop the keyboard.
+      if (focusOnCloseRef.current) requestAnimationFrame(() => editor.focus());
+      else (document.activeElement as HTMLElement | null)?.blur();
     }, [editor]);
 
     useImperativeHandle(
@@ -300,12 +304,13 @@ export const NotionEditor = forwardRef<NotionEditorHandle, NotionEditorProps>(
           if (changeTimerRef.current) emitChange();
         },
         openAi: () => {
-          if (!editor.isFocused()) {
+          const wasFocused = editor.isFocused();
+          if (!wasFocused) {
             // Reading mode: put the cursor at the end of the document so AI writes there.
             const last = editor.document[editor.document.length - 1];
             if (last) editor.setTextCursorPosition(last, 'end');
           }
-          openAi();
+          openAi(false, wasFocused);
         },
         focus: () => editor.focus(),
         getBlocks: () => blockNoteToBlocks(editor.document as NotionBlock[]),
