@@ -28,6 +28,7 @@ import { editablePage } from '../lib/pageMerge';
 import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
+import { generateUuid } from '../lib/uuid';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 import { rectOf } from './FloatingDock';
@@ -101,8 +102,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [initialBlocks, setInitialBlocks] = useState<Block[] | null>(() => initialCachedPage?.blocks ?? null);
   const [loading, setLoading] = useState(() => !initialCachedPage);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pageDeletedRemotely, setPageDeletedRemotely] = useState(false);
   const [title, setTitle] = useState(() => initialCachedPage?.title ?? '');
-  const [isEditing, setIsEditing] = useState(false);
+  const [titleFocused, setTitleFocused] = useState(false);
+  const [editorFocused, setEditorFocused] = useState(false);
+  const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   // Defer heavy BlockNote mount slightly on mobile so iOS push slide-in stays locked at 60/120fps.
   const [editorMounted, setEditorMounted] = useState(
     () => typeof window === 'undefined' || window.innerWidth >= 768
@@ -110,6 +114,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const sync = useMemo(() => getPageSync(pageId), [pageId]);
   const [saveState, setSaveState] = useState(sync.status);
   const [conflictPage, setConflictPage] = useState<PageWithBlocks | null>(null);
+
+  const isTrashed = Boolean(page?.deletedAt);
+  const isReadOnly = isTrashed || pageDeletedRemotely;
+  const isEditing = !isReadOnly && (titleFocused || editorFocused);
 
   const [showPageActions, setShowPageActions] = useState(false);
   const [showRevisions, setShowRevisions] = useState(false);
@@ -137,15 +145,27 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const deferredUpdate = useRef<PageWithBlocks | null>(null);
   const processDeferred = useCallback(() => {
     if (titleComposing.current || editorRef.current?.isComposing() || !deferredUpdate.current) return;
-    const page = deferredUpdate.current;
+    const nextPage = deferredUpdate.current;
     deferredUpdate.current = null;
-    sync.absorb(page);
+    sync.absorb(nextPage);
   }, [sync]);
   const stableTitleRef = useCallback((element: HTMLTextAreaElement | null) => {
     titleRef.current = element;
     autoResizeTextarea(element);
   }, []);
   const getPageTitle = useCallback(() => titleValueRef.current, []);
+
+  const handleBack = useCallback(() => {
+    editorRef.current?.flush();
+    void sync.flush();
+    onBack();
+  }, [onBack, sync]);
+
+  const handleOpenPage = useCallback((targetId: string) => {
+    editorRef.current?.flush();
+    void sync.flush();
+    onOpenPage(targetId);
+  }, [onOpenPage, sync]);
 
   const ancestors = useMemo(() => getPageAncestors(allPages, pageId), [allPages, pageId]);
   const parentLabel = ancestors.length > 0 ? ancestors[ancestors.length - 1].title || '无标题' : '私人';
@@ -218,11 +238,14 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
   useEffect(() => {
     let mounted = true;
+    const cached = pageCache.getSync(pageId);
+    if (cached) sync.seedSnapshotIfEmpty(cached);
     const unsubscribe = sync.subscribe(syncView);
     const refresh = async () => {
       try {
         const latest = await api.getPage(pageId);
         if (!mounted) return;
+        setPageDeletedRemotely(false);
         pageCache.set(latest);
         if (titleComposing.current || editorRef.current?.isComposing()) {
           deferredUpdate.current = latest;
@@ -235,7 +258,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         if (!pageRef.current) {
           setLoading(false);
           setLoadError(error instanceof Error ? error.message : '加载页面失败');
-        } else if (error instanceof Error && 'status' in error && error.status === 404) sync.receiveMissing();
+        } else if (error instanceof Error && 'status' in error && error.status === 404) {
+          sync.receiveMissing();
+          setPageDeletedRemotely(true);
+        }
       }
     };
     const updated = (event: Event) => {
@@ -282,20 +308,23 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   }, [sync]);
 
   const handleTitleChange = (value: string) => {
+    if (isReadOnly) return;
     titleValueRef.current = value;
     setTitle(value);
     if (!titleComposing.current) sync.stage({ title: value, blocks: blocksRef.current }, '修改标题');
   };
 
-  const handleMetaUpdate = async (patch: Parameters<typeof api.updatePageMeta>[1]) => {
+  const handleMetaUpdate = async (patch: Parameters<typeof api.updatePageMeta>[1]): Promise<boolean> => {
     try {
       editorRef.current?.flush();
       await sync.flush();
       const updated = await api.updatePageMeta(pageId, { ...patch, baseRevision: sync.record.snapshot?.revision });
       sync.absorb(updated);
       onPageMutated(updated);
+      return true;
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更新失败');
+      return false;
     }
   };
 
@@ -333,7 +362,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     a.href = url;
     a.download = `${(title || 'page').replace(/[\\/:*?"<>|]/g, '_')}.md`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setShowPageActions(false);
     onNotify('已导出 Markdown');
   };
@@ -352,7 +381,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     if (!conflictPage || !draft) return;
     try {
       const copyTitle = (draft.title || '无标题') + '（冲突副本）';
-      const blocks = cloneBlocksWithFreshIds(draft.blocks, () => 'blk-' + crypto.randomUUID());
+      const blocks = cloneBlocksWithFreshIds(draft.blocks, () => 'blk-' + generateUuid());
       const copy = await api.createPage({
         parentId: conflictPage.parentId, title: copyTitle, icon: conflictPage.icon, blocks,
         opId: 'conflict-copy-' + draft.draftId,
@@ -366,9 +395,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   };
 
   const createSubpage = useCallback(() => {
+    if (isReadOnly) return;
     editorRef.current?.flush();
     void sync.flush().then(() => onCreateSubpage(pageId));
-  }, [sync, onCreateSubpage, pageId]);
+  }, [isReadOnly, sync, onCreateSubpage, pageId]);
 
   const askPageAi = (origin?: RectLike) => {
     if (!page) return;
@@ -383,7 +413,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   };
 
   const activeCover = COVER_PRESETS.find((c) => c.key === page?.coverKey);
-  const isFreshBlankPage = !title.trim() && blocksRef.current.length <= 1;
+  const isFreshBlankPage = !isReadOnly && !title.trim() && blocksRef.current.length <= 1;
 
   if (loading && !page) {
     return (
@@ -395,7 +425,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           {!hideBack && (
             <button
               type="button"
-              onClick={onBack}
+              onClick={handleBack}
               aria-label="返回"
               className="w-10 h-10 flex items-center justify-center rounded-full text-[#191919] dark:text-[#EBEBEB]"
             >
@@ -420,7 +450,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         <p className="text-[15px] text-[#787774] dark:text-[#9B9A97] mb-4">{loadError}</p>
         <button
           type="button"
-          onClick={onBack}
+          onClick={handleBack}
           className="h-10 px-5 rounded-xl bg-[#37352F] dark:bg-[#E6E6E4] text-white dark:text-[#191919] text-[14.5px]"
         >
           返回主页
@@ -431,6 +461,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
   return (
     <div
+      ref={setPortalContainer}
       data-glass-backdrop=""
       className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919]"
     >
@@ -451,7 +482,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             <button
               type="button"
               data-glass-press="subtle"
-              onClick={onBack}
+              onClick={handleBack}
               aria-label={`返回${parentLabel}`}
               className="notion-press shrink-0 w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
             >
@@ -496,19 +527,21 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             <div className="flex items-center gap-0.5 sm:hidden">
               <button
                 type="button"
+                disabled={titleFocused}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editorRef.current?.undo()}
+                onClick={() => { if (!titleFocused) editorRef.current?.undo(); }}
                 aria-label="撤销"
-                className="notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                className="notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] disabled:opacity-35 disabled:pointer-events-none"
               >
                 <Undo2 className="w-[18px] h-[18px]" strokeWidth={1.85} />
               </button>
               <button
                 type="button"
+                disabled={titleFocused}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editorRef.current?.redo()}
+                onClick={() => { if (!titleFocused) editorRef.current?.redo(); }}
                 aria-label="重做"
-                className="notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                className="notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] disabled:opacity-35 disabled:pointer-events-none"
               >
                 <Redo2 className="w-[18px] h-[18px]" strokeWidth={1.85} />
               </button>
@@ -517,7 +550,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   (document.activeElement as HTMLElement | null)?.blur();
-                  setIsEditing(false);
+                  setTitleFocused(false);
+                  setEditorFocused(false);
                 }}
                 aria-label="完成编辑"
                 className="notion-press h-8 px-2.5 rounded-full text-[15px] font-semibold text-[#2383E2] hover:bg-[#2383E2]/10"
@@ -587,6 +621,34 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       )}
 
+      {/* Remotely permanently deleted notice (even when no local draft exists) */}
+      {pageDeletedRemotely && saveState !== 'missing' && (
+        <div
+          role="status"
+          className="shrink-0 z-20 mx-3 sm:mx-6 mt-1.5 px-3.5 py-2 rounded-xl bg-amber-500/12 border border-amber-500/25 flex items-center justify-between gap-2 text-[13.5px] text-amber-800 dark:text-amber-300"
+        >
+          <span>此页面已在云端永久删除，当前仅显示本地缓存</span>
+          <div className="shrink-0 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={exportPageMarkdown}
+              className="h-7 px-2.5 rounded-lg bg-black/8 dark:bg-white/10 text-[12.5px] font-medium"
+            >
+              导出
+            </button>
+            {!hideBack && (
+              <button
+                type="button"
+                onClick={handleBack}
+                className="h-7 px-2.5 rounded-lg bg-amber-600 text-white text-[12.5px] font-medium"
+              >
+                返回
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Trashed page notice with one-tap restore */}
       {page?.deletedAt && (
         <div
@@ -619,6 +681,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         ref={scrollRef}
         data-ui-page={pageId}
         className="notion-scroll flex-1"
+        style={isEditing ? { scrollPaddingBottom: '132px' } : undefined}
         onScroll={(e) => {
           lastScrollTop.current = e.currentTarget.scrollTop;
           scrollY.set(lastScrollTop.current);
@@ -626,62 +689,72 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       >
         {activeCover && (
           <div className={`group relative h-[24vh] max-h-[240px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
-            <button
-              type="button"
-              onClick={() => setShowCoverPicker(true)}
-              className="absolute right-4 bottom-3 h-7 px-2.5 rounded-md bg-white/85 dark:bg-black/55 text-[#191919] dark:text-white/90 text-[12px] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
-            >
-              更换封面
-            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() => setShowCoverPicker(true)}
+                className="absolute right-4 bottom-3 h-7 px-2.5 rounded-md bg-white/85 dark:bg-black/55 text-[#191919] dark:text-white/90 text-[12px] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+              >
+                更换封面
+              </button>
+            )}
           </div>
         )}
 
-        <div className="notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] pb-[calc(var(--dock-bottom)+92px)] sm:pb-24">
+        <div
+          className={`notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] sm:pb-24 ${
+            isEditing ? 'pb-[calc(var(--dock-bottom)+156px)]' : 'pb-[calc(var(--dock-bottom)+92px)]'
+          }`}
+        >
           <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[76px]'}`}>
             {page?.icon && (
               <button
                 type="button"
-                onClick={() => setShowIconPicker(true)}
+                disabled={isReadOnly}
+                onClick={() => { if (!isReadOnly) setShowIconPicker(true); }}
                 aria-label="更换页面图标"
-                className="relative mb-2 -ml-1 w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] rounded-lg text-[54px] sm:text-[62px] leading-none flex items-center justify-center hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors"
+                className="relative mb-2 -ml-1 w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] rounded-lg text-[54px] sm:text-[62px] leading-none flex items-center justify-center hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors disabled:pointer-events-none"
               >
                 {page.icon}
               </button>
             )}
 
-            <div
-              className={`items-center flex-wrap gap-1 min-h-7 -ml-1.5 mb-1.5 text-[13.5px] text-[#9B9A97] transition-opacity ${
-                isFreshBlankPage
-                  ? 'flex opacity-100'
-                  : 'hidden sm:flex sm:opacity-0 sm:group-hover/title:opacity-100'
-              }`}
-            >
-              {!page?.icon && (
-                <button type="button" onClick={() => setShowIconPicker(true)} className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]">
-                  <Smile className="w-4 h-4" />
-                  <span>添加图标</span>
-                </button>
-              )}
-              {!page?.coverKey && (
-                <button type="button" onClick={() => setShowCoverPicker(true)} className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]">
-                  <ImageIcon className="w-4 h-4" />
-                  <span>添加封面</span>
-                </button>
-              )}
-              {isFreshBlankPage && (
-                <button
-                  type="button"
-                  onClick={() => requestAnimationFrame(() => editorRef.current?.openAi())}
-                  className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  <span>AI 帮我写</span>
-                </button>
-              )}
-            </div>
+            {!isReadOnly && (
+              <div
+                className={`items-center flex-wrap gap-1 min-h-7 -ml-1.5 mb-1.5 text-[13.5px] text-[#9B9A97] transition-opacity ${
+                  isFreshBlankPage
+                    ? 'flex opacity-100'
+                    : 'hidden sm:flex sm:opacity-0 sm:group-hover/title:opacity-100'
+                }`}
+              >
+                {!page?.icon && (
+                  <button type="button" onClick={() => setShowIconPicker(true)} className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]">
+                    <Smile className="w-4 h-4" />
+                    <span>添加图标</span>
+                  </button>
+                )}
+                {!page?.coverKey && (
+                  <button type="button" onClick={() => setShowCoverPicker(true)} className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]">
+                    <ImageIcon className="w-4 h-4" />
+                    <span>添加封面</span>
+                  </button>
+                )}
+                {isFreshBlankPage && (
+                  <button
+                    type="button"
+                    onClick={() => requestAnimationFrame(() => editorRef.current?.openAi())}
+                    className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>AI 帮我写</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <textarea
               ref={stableTitleRef}
+              readOnly={isReadOnly}
               onCompositionStart={() => { titleComposing.current = true; }}
               onCompositionEnd={(event) => { titleComposing.current = false; handleTitleChange(event.currentTarget.value); processDeferred(); }}
               value={title}
@@ -689,12 +762,12 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 handleTitleChange(e.target.value);
                 autoResizeTextarea(e.target);
               }}
-              onFocus={() => setIsEditing(true)}
-              onBlur={() => setIsEditing(false)}
+              onFocus={() => { if (!isReadOnly) setTitleFocused(true); }}
+              onBlur={() => setTitleFocused(false)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
-                  editorRef.current?.focus();
+                  if (!isReadOnly) editorRef.current?.focus();
                 }
               }}
               rows={1}
@@ -713,10 +786,12 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                   pageId={pageId}
                   getPageTitle={getPageTitle}
                   initialBlocks={initialBlocks}
+                  editable={!isReadOnly}
+                  portalContainer={portalContainer}
                   onBlocksChange={handleBlocksChange}
                   onCreateSubpage={createSubpage}
                   onNotify={onNotify}
-                  onFocusChange={setIsEditing}
+                  onFocusChange={setEditorFocused}
                   onCompositionSettled={processDeferred}
                 />
               </Suspense>
@@ -737,7 +812,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                   <button
                     key={bl.pageId}
                     type="button"
-                    onClick={() => onOpenPage(bl.pageId)}
+                    onClick={() => handleOpenPage(bl.pageId)}
                     className="w-full h-8 px-2 rounded-md flex items-center gap-2 text-left text-[14px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
                   >
                     <span>{bl.icon || '📄'}</span>
@@ -782,14 +857,16 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 万事问 AI
               </span>
             </NotionGlassButton>
-            <NotionGlassButton
-              variant="dock"
-              onClick={createSubpage}
-              aria-label="新建子页面"
-              className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
-            >
-              <NotionComposeIcon className="relative z-10 w-[19px] h-[19px]" />
-            </NotionGlassButton>
+            {!isReadOnly && (
+              <NotionGlassButton
+                variant="dock"
+                onClick={createSubpage}
+                aria-label="新建子页面"
+                className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              >
+                <NotionComposeIcon className="relative z-10 w-[19px] h-[19px]" />
+              </NotionGlassButton>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -829,84 +906,94 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       <ActionSheet open={showPageActions} title={title.trim() || '页面操作'} onClose={() => setShowPageActions(false)}>
         <div className="space-y-0.5 px-1 pb-1">
           {[
-            {
-              key: 'fav',
-              icon: <Star className={`w-[18px] h-[18px] ${page?.favorite ? 'fill-amber-400 text-amber-400' : 'text-[#787774]'}`} />,
-              label: page?.favorite ? '取消收藏' : '收藏页面',
-              run: () => {
-                if (page) void handleMetaUpdate({ favorite: !page.favorite });
-                setShowPageActions(false);
-              },
-            },
-            {
-              key: 'ai',
-              icon: <Sparkles className="w-[18px] h-[18px] text-[#787774]" />,
-              label: '在此页用 AI 写作',
-              run: () => {
-                setShowPageActions(false);
-                requestAnimationFrame(() => editorRef.current?.openAi());
-              },
-            },
-            {
-              key: 'icon',
-              icon: <Smile className="w-[18px] h-[18px] text-[#787774]" />,
-              label: '设置图标',
-              run: () => {
-                setShowPageActions(false);
-                setShowIconPicker(true);
-              },
-            },
-            {
-              key: 'cover',
-              icon: <ImageIcon className="w-[18px] h-[18px] text-[#787774]" />,
-              label: '设置封面',
-              run: () => {
-                setShowPageActions(false);
-                setShowCoverPicker(true);
-              },
-            },
-            {
-              key: 'history',
-              icon: <History className="w-[18px] h-[18px] text-[#787774]" />,
-              label: '版本历史与恢复',
-              extra: page ? <span className="ml-auto text-[12.5px] text-[#9B9A97] tabular-nums">r{page.revision}</span> : null,
-              run: () => void openRevisionsSheet(),
-            },
-            {
-              key: 'move',
-              icon: <FolderInput className="w-[18px] h-[18px] text-[#787774]" />,
-              label: '移动到…',
-              run: () => {
-                setShowPageActions(false);
-                setShowMovePicker(true);
-              },
-            },
+            ...(!isReadOnly
+              ? [
+                  {
+                    key: 'fav',
+                    icon: <Star className={`w-[18px] h-[18px] ${page?.favorite ? 'fill-amber-400 text-amber-400' : 'text-[#787774]'}`} />,
+                    label: page?.favorite ? '取消收藏' : '收藏页面',
+                    run: () => {
+                      if (page) void handleMetaUpdate({ favorite: !page.favorite });
+                      setShowPageActions(false);
+                    },
+                  },
+                  {
+                    key: 'ai',
+                    icon: <Sparkles className="w-[18px] h-[18px] text-[#787774]" />,
+                    label: '在此页用 AI 写作',
+                    run: () => {
+                      setShowPageActions(false);
+                      requestAnimationFrame(() => editorRef.current?.openAi());
+                    },
+                  },
+                  {
+                    key: 'icon',
+                    icon: <Smile className="w-[18px] h-[18px] text-[#787774]" />,
+                    label: '设置图标',
+                    run: () => {
+                      setShowPageActions(false);
+                      setShowIconPicker(true);
+                    },
+                  },
+                  {
+                    key: 'cover',
+                    icon: <ImageIcon className="w-[18px] h-[18px] text-[#787774]" />,
+                    label: '设置封面',
+                    run: () => {
+                      setShowPageActions(false);
+                      setShowCoverPicker(true);
+                    },
+                  },
+                  {
+                    key: 'history',
+                    icon: <History className="w-[18px] h-[18px] text-[#787774]" />,
+                    label: '版本历史与恢复',
+                    extra: page ? <span className="ml-auto text-[12.5px] text-[#9B9A97] tabular-nums">r{page.revision}</span> : null,
+                    run: () => void openRevisionsSheet(),
+                  },
+                  {
+                    key: 'move',
+                    icon: <FolderInput className="w-[18px] h-[18px] text-[#787774]" />,
+                    label: '移动到…',
+                    run: () => {
+                      setShowPageActions(false);
+                      setShowMovePicker(true);
+                    },
+                  },
+                  {
+                    key: 'duplicate',
+                    label: '创建页面副本',
+                    icon: <Copy className="w-[18px] h-[18px] text-[#787774]" />,
+                    run: async () => {
+                      setShowPageActions(false);
+                      try {
+                        editorRef.current?.flush();
+                        await sync.flush();
+                        const copy = await api.duplicatePage(pageId);
+                        onPageMutated(copy);
+                        onNotify('已创建副本');
+                      } catch (error) {
+                        onNotify(error instanceof Error ? error.message : '复制失败');
+                      }
+                    },
+                  },
+                ]
+              : []),
             { key: 'export', icon: <Download className="w-[18px] h-[18px] text-[#787774]" />, label: '导出 Markdown', run: exportPageMarkdown },
-            {
-              key: 'duplicate',
-              label: '创建页面副本',
-              icon: <Copy className="w-[18px] h-[18px] text-[#787774]" />,
-              run: async () => {
-                setShowPageActions(false);
-                try {
-                  editorRef.current?.flush();
-                  await sync.flush();
-                  const copy = await api.duplicatePage(pageId);
-                  onPageMutated(copy);
-                  onNotify('已创建副本');
-                } catch (error) {
-                  onNotify(error instanceof Error ? error.message : '复制失败');
-                }
-              },
-            },
             {
               key: 'link',
               icon: <Copy className="w-[18px] h-[18px] text-[#787774]" />,
               label: '复制页面链接',
-              run: () => {
-                navigator.clipboard?.writeText(`${window.location.origin}/page/${pageId}`).catch(() => {});
+              run: async () => {
                 setShowPageActions(false);
-                onNotify('已复制页面链接');
+                const url = `${window.location.origin}/page/${encodeURIComponent(pageId)}`;
+                try {
+                  if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+                  await navigator.clipboard.writeText(url);
+                  onNotify('已复制页面链接');
+                } catch {
+                  onNotify('复制失败，请手动复制地址栏链接');
+                }
               },
             },
           ].map((item) => (
@@ -922,19 +1009,23 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             </button>
           ))}
 
-          <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.07]" />
+          {!isReadOnly && (
+            <>
+              <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.07]" />
 
-          <button
-            type="button"
-            onClick={() => {
-              setShowPageActions(false);
-              onTrashPage(pageId);
-            }}
-            className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] text-red-500 hover:bg-red-500/10"
-          >
-            <Trash2 className="w-[18px] h-[18px]" />
-            <span>移入回收站</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPageActions(false);
+                  onTrashPage(pageId);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] text-red-500 hover:bg-red-500/10"
+              >
+                <Trash2 className="w-[18px] h-[18px]" />
+                <span>移入回收站</span>
+              </button>
+            </>
+          )}
         </div>
       </ActionSheet>
 
@@ -1038,10 +1129,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         <div className="space-y-0.5 px-1 pb-2">
           <button
             type="button"
-            onClick={() => {
-              void handleMetaUpdate({ parentId: null });
+            onClick={async () => {
               setShowMovePicker(false);
-              onNotify('已移动到私人根目录');
+              if (await handleMetaUpdate({ parentId: null })) {
+                onNotify('已移动到私人根目录');
+              }
             }}
             className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-[15px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
           >
@@ -1055,10 +1147,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               <button
                 key={p.id}
                 type="button"
-                onClick={() => {
-                  void handleMetaUpdate({ parentId: p.id });
+                onClick={async () => {
                   setShowMovePicker(false);
-                  onNotify(`已移动到「${p.title}」下`);
+                  if (await handleMetaUpdate({ parentId: p.id })) {
+                    onNotify(`已移动到「${p.title}」下`);
+                  }
                 }}
                 className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-[15px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >

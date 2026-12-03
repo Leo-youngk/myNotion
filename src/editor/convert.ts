@@ -46,16 +46,64 @@ function sameStyles(a: Styles, b: Styles): boolean {
   return true;
 }
 
-/** Finds the closing delimiter, skipping escaped characters. */
+/** Finds the closing delimiter, skipping escaped characters and inline backtick code spans. */
 function findClosing(src: string, from: number, delim: string): number {
   for (let i = from; i <= src.length - delim.length; i++) {
     if (src[i] === '\\') {
       i++;
       continue;
     }
+    if (src[i] === '`' && delim !== '`') {
+      let tickLen = 1;
+      while (src[i + tickLen] === '`') tickLen++;
+      const endTick = findCodeSpanClose(src, i + tickLen, tickLen);
+      if (endTick !== -1) {
+        i = endTick + tickLen - 1;
+        continue;
+      }
+    }
     if (src.startsWith(delim, i)) {
-      if (delim === '*' && (src[i + 1] === '*' || src[i - 1] === '*')) continue;
+      if (delim === '*') {
+        // Skip '**' pairs inside italic unless it's '***' (which closes both italic and bold).
+        if (src[i + 1] === '*' && src[i + 2] !== '*') {
+          i++;
+          continue;
+        }
+        if (src[i - 1] === '*' && src[i + 1] !== '*') continue;
+      }
       return i;
+    }
+  }
+  return -1;
+}
+
+/** Finds exact run of `tickLen` backticks not adjacent to another backtick. */
+function findCodeSpanClose(src: string, from: number, tickLen: number): number {
+  for (let i = from; i <= src.length - tickLen; i++) {
+    if (src[i] !== '`') continue;
+    let run = 1;
+    while (src[i + run] === '`') run++;
+    if (run === tickLen) return i;
+    i += run - 1;
+  }
+  return -1;
+}
+
+/** Finds closing ')' for a markdown link URL, balancing nested parentheses. */
+function findBalancedUrlClose(src: string, from: number): number {
+  let depth = 0;
+  for (let i = from; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      if (depth === 0) return i;
+      depth--;
+    } else if (/\s/.test(ch)) {
+      return -1;
     }
   }
   return -1;
@@ -71,18 +119,25 @@ function parseInline(src: string, styles: Styles, out: InlineItem[], allowLinks:
   while (i < src.length) {
     const ch = src[i];
 
-    if (ch === '\\' && i + 1 < src.length && /[\\*~`[\]_]/.test(src[i + 1])) {
+    if (ch === '\\' && i + 1 < src.length && /[\\*~`[\]_()]/.test(src[i + 1])) {
       buf += src[i + 1];
       i += 2;
       continue;
     }
 
     if (ch === '`') {
-      const end = src.indexOf('`', i + 1);
-      if (end > i + 1) {
+      let tickLen = 1;
+      while (src[i + tickLen] === '`') tickLen++;
+      const end = findCodeSpanClose(src, i + tickLen, tickLen);
+      if (end > i + tickLen) {
         flush();
-        pushText(out, src.slice(i + 1, end), { ...styles, code: true });
-        i = end + 1;
+        let codeText = src.slice(i + tickLen, end);
+        // CommonMark: strip one single leading and trailing space if non-blank and both ends are spaces.
+        if (codeText.length >= 2 && codeText.startsWith(' ') && codeText.endsWith(' ') && /[^ ]/.test(codeText)) {
+          codeText = codeText.slice(1, -1);
+        }
+        pushText(out, codeText, { ...styles, code: true });
+        i = end + tickLen;
         continue;
       }
     }
@@ -102,8 +157,8 @@ function parseInline(src: string, styles: Styles, out: InlineItem[], allowLinks:
     if (allowLinks && ch === '[') {
       const close = findClosing(src, i + 1, ']');
       if (close > i && src[close + 1] === '(') {
-        const urlEnd = src.indexOf(')', close + 2);
-        const href = urlEnd > 0 ? src.slice(close + 2, urlEnd).trim() : '';
+        const urlEnd = findBalancedUrlClose(src, close + 2);
+        const href = urlEnd > close + 2 ? src.slice(close + 2, urlEnd).trim() : '';
         if (href && !/\s/.test(href)) {
           flush();
           const linkItems: InlineItem[] = [];
@@ -119,19 +174,27 @@ function parseInline(src: string, styles: Styles, out: InlineItem[], allowLinks:
       }
     }
 
-    const tryWrap = (delim: string, key: 'bold' | 'italic' | 'strike'): boolean => {
+    const tryWrap = (delim: string, patch: Partial<Styles>): boolean => {
       if (!src.startsWith(delim, i)) return false;
       if (delim === '*' && src[i + 1] === '*') return false;
+      if (delim === '**' && src[i + 2] === '*') return false;
       const end = findClosing(src, i + delim.length, delim);
       if (end <= i + delim.length) return false;
       const inner = src.slice(i + delim.length, end);
       if (/^\s|\s$/.test(inner)) return false;
       flush();
-      parseInline(inner, { ...styles, [key]: true }, out, allowLinks);
+      parseInline(inner, { ...styles, ...patch }, out, allowLinks);
       i = end + delim.length;
       return true;
     };
-    if (tryWrap('**', 'bold') || tryWrap('~~', 'strike') || tryWrap('*', 'italic')) continue;
+    if (
+      tryWrap('***', { bold: true, italic: true }) ||
+      tryWrap('**', { bold: true }) ||
+      tryWrap('~~', { strike: true }) ||
+      tryWrap('*', { italic: true })
+    ) {
+      continue;
+    }
 
     buf += ch;
     i++;
@@ -150,15 +213,26 @@ export function markdownToInline(md: string): InlineItem[] {
 // ---------------------------------------------------------------------------
 
 function escapeMd(text: string): string {
-  return text.replace(/([\\*~`[])/g, '\\$1');
+  return text.replace(/([\\*~`[\]])/g, '\\$1');
+}
+
+function wrapCodeSpan(text: string): string {
+  let maxTicks = 0;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > maxTicks) maxTicks = m[0].length;
+  }
+  const fence = '`'.repeat(maxTicks + 1);
+  const pad = text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && /[^ ]/.test(text));
+  return pad ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
 }
 
 function styledToMd(t: StyledText): string {
   if (!t.text) return '';
   const s = t.styles || {};
   if (s.code) {
-    // Code spans can't nest other markers in our grammar; keep text verbatim.
-    let inner = '`' + t.text.replace(/`/g, '') + '`';
+    let inner = wrapCodeSpan(t.text);
+    if (s.strike) inner = `~~${inner}~~`;
+    if (s.italic) inner = `*${inner}*`;
     if (s.bold) inner = `**${inner}**`;
     return inner;
   }
@@ -228,7 +302,16 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
     case 'heading_1':
     case 'heading_2':
     case 'heading_3':
-      return { ...base, type: 'heading', props: { ...colorProps(p), level: Number(block.type.slice(-1)) }, content: text() } as NotionPartialBlock;
+      return {
+        ...base,
+        type: 'heading',
+        props: {
+          ...colorProps(p),
+          level: Number(block.type.slice(-1)),
+          ...(p.isToggleable ? { isToggleable: true } : {}),
+        },
+        content: text(),
+      } as NotionPartialBlock;
     case 'bullet_list':
       return { ...base, type: 'bulletListItem', props: colorProps(p), content: text() } as NotionPartialBlock;
     case 'numbered_list':
@@ -241,7 +324,7 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
         ? p.details
             .split('\n')
             .filter((l) => l.trim())
-            .map((l) => ({ type: 'paragraph', content: markdownToInline(l) }) as NotionPartialBlock)
+            .map((l) => ({ type: 'paragraph', content: markdownToInline(l), children: [] }) as NotionPartialBlock)
         : [];
       return { ...base, children: [...legacy, ...children], type: 'toggleListItem', props: colorProps(p), content: text() } as NotionPartialBlock;
     }
@@ -263,7 +346,7 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
       } as NotionPartialBlock;
     case 'table': {
       const rows = p.rows && p.rows.length > 0 ? p.rows : [['', ''], ['', '']];
-      const width = Math.max(...rows.map((r) => r.length));
+      const width = Math.max(1, ...rows.map((r) => r.length));
       return {
         ...base,
         type: 'table',
@@ -280,7 +363,13 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
       return {
         ...base,
         type: 'image',
-        props: { url: p.url || '', caption: p.caption || '', name: p.fileName || '' },
+        props: {
+          ...colorProps(p),
+          url: p.url || '',
+          caption: p.caption || '',
+          name: p.fileName || '',
+          ...(typeof p.previewWidth === 'number' && p.previewWidth > 0 ? { previewWidth: p.previewWidth } : {}),
+        },
       } as NotionPartialBlock;
     case 'attachment':
       return {
@@ -317,7 +406,7 @@ export function blocksToBlockNote(blocks: Block[]): NotionPartialBlock[] {
       .filter((b) => !visited.has(b.id) && (visited.add(b.id), true))
       .map((b) => toBn(b, build(b.id)));
   const doc = build(null);
-  return doc.length > 0 ? doc : [{ type: 'paragraph' } as NotionPartialBlock];
+  return doc.length > 0 ? doc : [{ type: 'paragraph', children: [] } as NotionPartialBlock];
 }
 
 // ---------------------------------------------------------------------------
@@ -345,7 +434,12 @@ function fromBn(bn: NotionBlock): { type: BlockType; content: string; props: Blo
   switch (b.type) {
     case 'heading': {
       const lvl = Math.min(3, Math.max(1, Number(b.props.level) || 1));
-      return { type: `heading_${lvl}` as BlockType, ...textProps(b, b.content) };
+      const r = textProps(b, b.content);
+      return {
+        type: `heading_${lvl}` as BlockType,
+        content: r.content,
+        props: b.props.isToggleable ? { ...r.props, isToggleable: true } : r.props,
+      };
     }
     case 'bulletListItem':
       return { type: 'bullet_list', ...textProps(b, b.content) };
@@ -375,17 +469,18 @@ function fromBn(bn: NotionBlock): { type: BlockType; content: string; props: Blo
       );
       return { type: 'table', content: '', props: { rows } };
     }
-    case 'image':
-      return {
-        type: 'image',
-        content: '',
-        props: {
-          url: String(b.props.url || ''),
-          caption: String(b.props.caption || ''),
-          fileName: String(b.props.name || ''),
-          ...attachmentIdFromUrl(String(b.props.url || '')),
-        },
+    case 'image': {
+      const props: BlockProps = {
+        url: String(b.props.url || ''),
+        caption: String(b.props.caption || ''),
+        fileName: String(b.props.name || ''),
+        ...attachmentIdFromUrl(String(b.props.url || '')),
       };
+      if (typeof b.props.previewWidth === 'number' && b.props.previewWidth > 0) props.previewWidth = b.props.previewWidth;
+      if (b.props.textAlignment === 'center' || b.props.textAlignment === 'right') props.align = b.props.textAlignment;
+      if (typeof b.props.backgroundColor === 'string' && b.props.backgroundColor !== 'default') props.backgroundColor = b.props.backgroundColor;
+      return { type: 'image', content: '', props };
+    }
     case 'file':
       return {
         type: 'attachment',

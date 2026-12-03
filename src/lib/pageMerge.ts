@@ -14,7 +14,21 @@ export function editablePage(page: PageWithBlocks): PageContent {
   return { title: page.title, blocks: page.blocks.map(editableBlock) };
 }
 
-const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+function canonicalValue(val: unknown): unknown {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(canonicalValue);
+  const obj = val as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(obj).sort()) {
+    const v = obj[key];
+    if (v !== undefined) sorted[key] = canonicalValue(v);
+  }
+  return sorted;
+}
+
+export const canonicalEqual = (left: unknown, right: unknown) =>
+  JSON.stringify(canonicalValue(left)) === JSON.stringify(canonicalValue(right));
+const same = canonicalEqual;
 const structure = (blocks: EditingBlock[]) => blocks.map(({ id, parentBlockId }) => [id, parentBlockId]);
 
 export function mergePageContent(base: PageContent, local: PageContent, remote: PageContent): PageContent | null {

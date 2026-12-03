@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Edit3,
   ExternalLink,
@@ -54,7 +54,10 @@ export const ChatsView = memo(function ChatsView({
   const [renameText, setRenameText] = useState('');
   const [showAllAgents, setShowAllAgents] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Partial<PersonalAgent> | null>(null);
+  const [savingAgent, setSavingAgent] = useState(false);
+  const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null);
   const longPressTimer = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const longPressFiredRef = useRef(false);
   const { ref: scrollRef, onScroll } = usePersistedScroll<HTMLDivElement>('notion_scroll_chats');
 
@@ -64,21 +67,38 @@ export const ChatsView = memo(function ChatsView({
     (a) => a.id !== defaultAgent?.id && (a.id === 'agent-deep-chat' || a.capabilityProfile === 'dialogue_notes'),
   );
 
-  const startLongPress = (thread: ChatThread) => {
-    cancelLongPress();
-    longPressFiredRef.current = false;
-    longPressTimer.current = window.setTimeout(() => {
-      longPressTimer.current = null;
-      longPressFiredRef.current = true;
-      setActionThread(thread);
-    }, 480);
-  };
-
   const cancelLongPress = () => {
     if (longPressTimer.current !== null) {
       window.clearTimeout(longPressTimer.current);
       longPressTimer.current = null;
     }
+    longPressOriginRef.current = null;
+  };
+
+  useEffect(() => () => cancelLongPress(), []);
+
+  const startLongPress = (thread: ChatThread, e: React.TouchEvent) => {
+    cancelLongPress();
+    if (e.touches.length !== 1) return;
+    longPressFiredRef.current = false;
+    longPressOriginRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    longPressTimer.current = window.setTimeout(() => {
+      longPressTimer.current = null;
+      longPressOriginRef.current = null;
+      longPressFiredRef.current = true;
+      setActionThread(thread);
+    }, 480);
+  };
+
+  const handleLongPressMove = (e: React.TouchEvent) => {
+    const origin = longPressOriginRef.current;
+    if (!origin || e.touches.length !== 1) {
+      cancelLongPress();
+      return;
+    }
+    const dx = e.touches[0].clientX - origin.x;
+    const dy = e.touches[0].clientY - origin.y;
+    if (Math.hypot(dx, dy) > 10) cancelLongPress();
   };
 
   const handleRenameSubmit = (e: React.FormEvent) => {
@@ -90,17 +110,25 @@ export const ChatsView = memo(function ChatsView({
 
   const handleAgentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingAgent?.name?.trim()) return;
-    await onSaveAgent({
-      id: editingAgent.id,
-      name: editingAgent.name.trim(),
-      icon: editingAgent.icon?.trim() || '✦',
-      description: editingAgent.description?.trim() || '',
-      instructions: editingAgent.instructions?.trim() || '',
-      defaultScope: editingAgent.defaultScope || 'workspace',
-      capabilityProfile: editingAgent.capabilityProfile || 'workspace_admin',
-    });
-    setEditingAgent(null);
+    if (!editingAgent?.name?.trim() || savingAgent) return;
+    setSavingAgent(true);
+    try {
+      await onSaveAgent({
+        id: editingAgent.id,
+        name: editingAgent.name.trim(),
+        icon: editingAgent.icon?.trim() || '✦',
+        description: editingAgent.description?.trim() || '',
+        instructions: editingAgent.instructions?.trim() || '',
+        defaultScope: editingAgent.defaultScope || 'workspace',
+        capabilityProfile:
+          editingAgent.capabilityProfile || (editingAgent.id === 'agent-deep-chat' ? 'dialogue_notes' : 'workspace_admin'),
+      });
+      setEditingAgent(null);
+    } catch {
+      // Error toast is already displayed by parent handler; keep editor open so user can retry.
+    } finally {
+      setSavingAgent(false);
+    }
   };
 
   return (
@@ -193,15 +221,15 @@ export const ChatsView = memo(function ChatsView({
                         ? 'bg-black/[0.06] dark:bg-white/[0.085]'
                         : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
                     }`}
-                    onTouchStart={() => startLongPress(thread)}
-                    onTouchEnd={cancelLongPress}
-                    onTouchMove={cancelLongPress}
-                    onTouchCancel={cancelLongPress}
                   >
                     <button
                       type="button"
                       onPointerEnter={() => threadCache.prefetch(thread.id)}
                       onPointerDown={() => threadCache.prefetch(thread.id)}
+                      onTouchStart={(e) => startLongPress(thread, e)}
+                      onTouchEnd={cancelLongPress}
+                      onTouchMove={handleLongPressMove}
+                      onTouchCancel={cancelLongPress}
                       onClick={() => {
                         if (longPressFiredRef.current) {
                           longPressFiredRef.current = false;
@@ -445,16 +473,18 @@ export const ChatsView = memo(function ChatsView({
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={savingAgent}
                 onClick={() => setEditingAgent(null)}
-                className="h-10 px-4 rounded-xl text-[14px] text-[#777773] dark:text-[#ABA9A4]"
+                className="h-10 px-4 rounded-xl text-[14px] text-[#777773] dark:text-[#ABA9A4] disabled:opacity-40"
               >
                 返回
               </button>
               <button
                 type="submit"
-                className="h-10 px-5 rounded-xl text-[14px] font-medium bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919]"
+                disabled={savingAgent}
+                className="h-10 px-5 rounded-xl text-[14px] font-medium bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] disabled:opacity-40"
               >
-                保存代理
+                {savingAgent ? '保存中…' : '保存代理'}
               </button>
             </div>
           </form>
@@ -498,9 +528,20 @@ export const ChatsView = memo(function ChatsView({
                   {!agent.isDefault && (
                     <button
                       type="button"
-                      onClick={() => onDeleteAgent(agent.id)}
+                      disabled={deletingAgentId === agent.id}
+                      onClick={async () => {
+                        if (deletingAgentId) return;
+                        setDeletingAgentId(agent.id);
+                        try {
+                          await onDeleteAgent(agent.id);
+                        } catch {
+                          // Error toast shown by parent handler
+                        } finally {
+                          setDeletingAgentId(null);
+                        }
+                      }}
                       aria-label={`删除代理 ${agent.name}`}
-                      className="shrink-0 w-9 h-9 rounded-lg flex items-center justify-center text-red-500 hover:bg-red-500/10"
+                      className="shrink-0 w-9 h-9 rounded-lg flex items-center justify-center text-red-500 hover:bg-red-500/10 disabled:opacity-40"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

@@ -4,6 +4,21 @@
 /index.html
   Cache-Control: no-cache, no-store, must-revalidate
 
+/chats
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/search
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/settings
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/page/*
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/chat/*
+  Cache-Control: no-cache, no-store, must-revalidate
+
 /sw.js
   Cache-Control: no-cache, no-store, must-revalidate
 
@@ -12,3 +27,6 @@
 
 /manifest.webmanifest
   Cache-Control: no-cache, no-store, must-revalidate
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

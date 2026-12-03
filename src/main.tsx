@@ -4,10 +4,12 @@ import './index.css';
 import { installViewportController } from './lib/viewport';
 import { installGlassPress } from './lib/glassPress';
 import { applyTypographyPreferences, loadTypographyPreferences } from './lib/typography';
+import { installPWAInstallCapture } from './hooks/usePWAInstall';
 
 applyTypographyPreferences(loadTypographyPreferences());
 installViewportController();
 installGlassPress();
+installPWAInstallCapture();
 
 createRoot(document.getElementById('root')!).render(<App />);
 
@@ -16,19 +18,28 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   const hadController = Boolean(sw.controller);
   let reloading = false;
 
+  const isEditing = () => {
+    const active = document.activeElement;
+    return (
+      active instanceof HTMLElement &&
+      (active.isContentEditable || active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')
+    );
+  };
+
   const safeReload = () => {
     if (reloading) return;
-    const active = document.activeElement;
-    const editing =
-      active instanceof HTMLElement &&
-      (active.isContentEditable || active.tagName === 'TEXTAREA' || active.tagName === 'INPUT');
-    if (editing) {
+    if (isEditing()) {
       const onDone = () => {
-        window.removeEventListener('focusout', onDone);
-        if (!reloading) {
+        // Wait a tick so moving focus from one form field to another doesn't wipe an active form.
+        window.setTimeout(() => {
+          if (reloading) return;
+          if (isEditing()) {
+            window.addEventListener('focusout', onDone, { once: true });
+            return;
+          }
           reloading = true;
           window.location.reload();
-        }
+        }, 60);
       };
       window.addEventListener('focusout', onDone, { once: true });
       return;

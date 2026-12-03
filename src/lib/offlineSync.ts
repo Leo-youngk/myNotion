@@ -2,6 +2,7 @@ import type { BlockOperation, PageWithBlocks } from '../types/workspace';
 import { api, ApiConflictError, ApiError } from './api';
 import { offlineStore } from './offlineStore';
 import { diffPageBlocks, editablePage, mergePageContent, type PageContent } from './pageMerge';
+import { generateUuid } from './uuid';
 
 export const PAGE_SYNC_EVENT = 'mynotion:page-sync';
 
@@ -27,13 +28,18 @@ interface CacheRecord {
 
 type SaveStatus = 'synced' | 'local' | 'saving' | 'offline' | 'conflict' | 'missing' | 'error';
 const prefix = 'page-sync:';
+const MAX_SESSIONS = 40;
 const sessions = new Map<string, PageSync>();
 
 export class PageSync {
   record: CacheRecord = {};
   status: SaveStatus = 'synced';
   ready: Promise<void>;
-  private writers = Promise.resolve();
+  private hydrated = false;
+  private preHydrateMutated = false;
+  private saveVersion = 0;
+  private savedVersion = 0;
+  private saveLoop: Promise<void> | null = null;
   private listeners = new Set<() => void>();
   private active: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -47,16 +53,47 @@ export class PageSync {
 
   private async hydrate() {
     try {
-      const cached = await offlineStore.read<CacheRecord>(prefix + this.pageId);
+      const cached =
+        (await offlineStore.read<CacheRecord>(prefix + this.pageId)) ||
+        ({ snapshot: await offlineStore.read<PageWithBlocks>('page:' + this.pageId) } as CacheRecord);
       if (this.disposed) return;
-      this.record = cached || { snapshot: await offlineStore.read<PageWithBlocks>('page:' + this.pageId) };
-      this.sequence = this.record.draft?.sequence || 0;
-      if (this.record.blocked) this.status = this.record.blocked;
-      else if (this.record.draft) this.status = 'local';
+
+      // Non-destructively merge IDB state with any live memory updates that arrived before hydration finished.
+      const mem = this.record;
+      const snapshot =
+        mem.snapshot && cached.snapshot
+          ? mem.snapshot.revision >= cached.snapshot.revision
+            ? mem.snapshot
+            : cached.snapshot
+          : mem.snapshot || cached.snapshot;
+
+      const draft = mem.draft || cached.draft;
+      const job = mem.draft ? mem.job : cached.job;
+      let blocked = mem.blocked ?? cached.blocked;
+      if (snapshot && !snapshot.deletedAt && blocked === 'missing' && mem.snapshot === snapshot) {
+        blocked = undefined;
+      } else if (snapshot?.deletedAt && draft) {
+        blocked = 'missing';
+      }
+
+      this.record = { snapshot, draft, job, blocked };
+      this.sequence = Math.max(this.sequence, draft?.sequence || 0);
+      if (blocked) this.status = blocked;
+      else if (draft && this.status !== 'saving') this.status = 'local';
+      this.hydrated = true;
+      if (this.preHydrateMutated) {
+        this.preHydrateMutated = false;
+        void this.saveLocal().catch(() => {});
+      }
     } catch {
+      this.hydrated = true;
       this.status = 'error';
     }
     this.publish();
+  }
+
+  isEvictable(): boolean {
+    return this.listeners.size === 0 && !this.record.draft && !this.active && !this.saveLoop;
   }
 
   subscribe(listener: () => void) {
@@ -66,18 +103,42 @@ export class PageSync {
 
   private publish() { this.listeners.forEach((listener) => listener()); }
 
-  private saveLocal(): Promise<void> {
-    const snapshot = this.record;
-    const save = async () => {
-      if (!this.disposed) await offlineStore.write(prefix + this.pageId, snapshot);
-    };
-    const pending = this.writers.then(save, save);
-    this.writers = pending.catch(() => {
-      if (this.disposed) return;
-      this.status = 'error';
-      this.publish();
-    });
-    return pending;
+  /** Coalesces rapid local writes so at most 1 IDB write is in flight + 1 pending with the latest record. */
+  private async saveLocal(): Promise<void> {
+    if (!this.hydrated) await this.ready;
+    if (this.disposed) return;
+    const targetVersion = ++this.saveVersion;
+    if (!this.saveLoop) {
+      this.saveLoop = (async () => {
+        while (!this.disposed && this.savedVersion < this.saveVersion) {
+          const writingVersion = this.saveVersion;
+          const snapshot = this.record;
+          await offlineStore.write(prefix + this.pageId, snapshot);
+          this.savedVersion = writingVersion;
+        }
+      })().finally(() => {
+        this.saveLoop = null;
+      });
+    }
+    try {
+      await this.saveLoop;
+      if (!this.disposed && this.savedVersion < targetVersion) {
+        await this.saveLocal();
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        this.status = 'error';
+        this.publish();
+      }
+      throw err;
+    }
+  }
+
+  /** Memory-only seed used during initial view mount so unread IDB drafts are never overwritten. */
+  seedSnapshotIfEmpty(page: PageWithBlocks) {
+    if (this.disposed || this.record.snapshot) return;
+    this.record = { ...this.record, snapshot: page };
+    this.publish();
   }
 
   absorb(page: PageWithBlocks) {
@@ -92,10 +153,21 @@ export class PageSync {
       this.schedule(0);
     }
     this.publish();
+    if (!this.hydrated) {
+      this.preHydrateMutated = true;
+      return;
+    }
     void this.saveLocal().catch(() => {});
   }
 
   receiveMissing() {
+    if (this.disposed) return;
+    if (!this.hydrated) {
+      void this.ready.then(() => {
+        if (!this.disposed) this.receiveMissing();
+      });
+      return;
+    }
     if (!this.record.draft) return;
     this.record = { ...this.record, blocked: 'missing' };
     this.status = 'missing';
@@ -106,11 +178,15 @@ export class PageSync {
   stage(content: PageContent, summary: string) {
     const base = this.record.draft?.base || this.record.snapshot;
     if (!base || this.disposed) return;
-    const draft: LocalDraft = { ...content, base, sequence: ++this.sequence, draftId: crypto.randomUUID(), summary };
+    const draft: LocalDraft = { ...content, base, sequence: ++this.sequence, draftId: generateUuid(), summary };
     this.record = { ...this.record, draft };
     if (!this.record.blocked && this.status !== 'saving') this.status = 'local';
     this.publish();
-    void this.saveLocal().catch(() => {});
+    if (!this.hydrated) {
+      this.preHydrateMutated = true;
+    } else {
+      void this.saveLocal().catch(() => {});
+    }
     if (!this.record.blocked) this.schedule(450);
   }
 
@@ -147,6 +223,17 @@ export class PageSync {
       draft,
       operations: diffPageBlocks(editablePage(draft.base).blocks, draft.blocks),
     };
+    // Skip no-op round-trips when neither title nor blocks actually changed relative to base.
+    if (!this.record.job && job.operations.length === 0 && job.draft.title === job.draft.base.title) {
+      const latest = this.record.draft;
+      if (latest && latest.sequence === draft.sequence) {
+        this.record = { snapshot: this.record.snapshot ?? draft.base };
+        await this.saveLocal().catch(() => {});
+        this.status = 'synced';
+        this.publish();
+      }
+      return true;
+    }
     this.record = { ...this.record, job };
     // Once a request can leave the device, persist its immutable intent for any retry.
     try {
@@ -182,7 +269,8 @@ export class PageSync {
         blocked: snapshot.deletedAt && latest?.sequence !== job.draft.sequence ? 'missing' : undefined,
       };
       this.retryDelay = 1_500;
-      await this.saveLocal();
+      // Cloud commit already succeeded — isolate local cache write errors so we don't flip a committed page into 'error'.
+      await this.saveLocal().catch(() => {});
       this.status = this.record.blocked || (this.record.draft ? 'local' : 'synced');
       this.publish();
       window.dispatchEvent(new CustomEvent(PAGE_SYNC_EVENT, { detail: snapshot }));
@@ -195,7 +283,7 @@ export class PageSync {
         const content = mergePageContent(editablePage(current.base), current, editablePage(server));
         this.record = {
           snapshot: server,
-          draft: content ? { ...current, ...content, base: server, draftId: crypto.randomUUID() } : current,
+          draft: content ? { ...current, ...content, base: server, draftId: generateUuid() } : current,
           blocked: content ? undefined : 'conflict',
         };
         this.status = content ? 'local' : 'conflict';
@@ -216,9 +304,13 @@ export class PageSync {
   }
 
   async discardDraft() {
+    clearTimeout(this.timer);
+    await this.ready;
     await this.active;
-    this.record = { snapshot: this.record.snapshot };
-    await this.saveLocal();
+    if (this.disposed) return;
+    const cleanRecord: CacheRecord = { snapshot: this.record.snapshot };
+    await offlineStore.write(prefix + this.pageId, cleanRecord);
+    this.record = cleanRecord;
     this.status = 'synced';
     this.publish();
   }
@@ -226,12 +318,27 @@ export class PageSync {
   dispose() { this.disposed = true; clearTimeout(this.timer); this.listeners.clear(); }
 }
 
+function evictIdleSessions() {
+  if (sessions.size <= MAX_SESSIONS) return;
+  for (const [id, session] of sessions) {
+    if (sessions.size <= MAX_SESSIONS) break;
+    if (session.isEvictable()) {
+      session.dispose();
+      sessions.delete(id);
+    }
+  }
+}
+
 export function getPageSync(pageId: string): PageSync {
   let sync = sessions.get(pageId);
-  if (!sync) {
-    sync = new PageSync(pageId);
+  if (sync) {
+    sessions.delete(pageId);
     sessions.set(pageId, sync);
+    return sync;
   }
+  sync = new PageSync(pageId);
+  sessions.set(pageId, sync);
+  evictIdleSessions();
   return sync;
 }
 

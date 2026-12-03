@@ -148,6 +148,28 @@ describe('computeKeyboardState', () => {
     assert.equal(res.open, false);
     assert.equal(res.nextRestingHeight, 740);
   });
+
+  it('releases keyboard lock after blur when layout height matches visual viewport or blur settles', () => {
+    const resizedChrome = computeKeyboardState({
+      restingHeight: 852,
+      visualHeight: 730,
+      layoutHeight: 730,
+      isEditableFocused: false,
+      wasOpen: true,
+    });
+    assert.equal(resizedChrome.open, false);
+    assert.equal(resizedChrome.nextRestingHeight, 730);
+
+    const settled = computeKeyboardState({
+      restingHeight: 852,
+      visualHeight: 770,
+      layoutHeight: 852,
+      isEditableFocused: false,
+      wasOpen: true,
+      blurSettled: true,
+    });
+    assert.equal(settled.open, false);
+  });
 });
 
 describe('computeDockBottomPx', () => {

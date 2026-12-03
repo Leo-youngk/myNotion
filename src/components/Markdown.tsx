@@ -40,17 +40,102 @@ interface MarkdownProps {
   onInsert?: (markdown: string) => void;
 }
 
+interface StreamingMarkdownProps extends MarkdownProps {
+  /** When false, renders the finalized blocks in the exact same wrapper (zero remount / layout jump). */
+  streaming?: boolean;
+}
+
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [
-  [rehypeHighlight, { detect: true, ignoreMissing: true }] as const,
+  // Disable highlightAuto (detect: false) to eliminate O(35 grammars) CPU spikes & language flicker on unlabeled blocks.
+  [rehypeHighlight, { detect: false, ignoreMissing: true }] as const,
   [rehypeKatex, { strict: false, throwOnError: false }] as const,
 ];
 
 const COLLAPSE_LINE_THRESHOLD = 18;
 
-// Turn workspace mentions into regular links with a custom scheme the renderer understands.
+const MENTION_RE = /\[\[([a-zA-Z0-9_-]+)\|([^\]]+)\]\]/g;
+
+function replaceMentionsOutsideInlineCodeAndMath(segment: string): string {
+  let out = '';
+  let i = 0;
+  while (i < segment.length) {
+    const ch = segment[i];
+    if (ch === '`') {
+      let ticks = 1;
+      while (segment[i + ticks] === '`') ticks++;
+      const fence = '`'.repeat(ticks);
+      const end = segment.indexOf(fence, i + ticks);
+      if (end >= 0) {
+        out += segment.slice(i, end + ticks);
+        i = end + ticks;
+        continue;
+      }
+      out += segment.slice(i);
+      break;
+    }
+    if (ch === '$') {
+      const isDouble = segment[i + 1] === '$';
+      const delim = isDouble ? '$$' : '$';
+      const end = segment.indexOf(delim, i + delim.length);
+      if (end >= 0) {
+        out += segment.slice(i, end + delim.length);
+        i = end + delim.length;
+        continue;
+      }
+    }
+    if (ch === '[' && segment[i + 1] === '[') {
+      MENTION_RE.lastIndex = i;
+      const m = MENTION_RE.exec(segment);
+      if (m && m.index === i) {
+        const safeTitle = m[2].replace(/([[\]])/g, '\\$1');
+        out += `[${safeTitle}](#page:${m[1]})`;
+        i += m[0].length;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+// Turn workspace mentions into regular links with a custom scheme while leaving fenced code, inline code, and math untouched.
 function preprocess(text: string): string {
-  return text.replace(/\[\[([a-zA-Z0-9_-]+)\|([^\]]+)\]\]/g, (_m, id: string, title: string) => `[${title}](#page:${id})`);
+  if (!text.includes('[[')) return text;
+  const lines = text.split('\n');
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let inDisplayMath = false;
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!inDisplayMath) {
+        const fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fence) {
+          const marker = fence[1];
+          const rest = fence[2];
+          if (fenceChar === null) {
+            if (marker[0] === '~' || !rest.includes('`')) {
+              fenceChar = marker[0];
+              fenceLen = marker.length;
+            }
+          } else if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
+            fenceChar = null;
+            fenceLen = 0;
+          }
+          return line;
+        }
+      }
+      if (fenceChar !== null) return line;
+      if (trimmed === '$$') {
+        inDisplayMath = !inDisplayMath;
+        return line;
+      }
+      if (inDisplayMath || !line.includes('[[')) return line;
+      return replaceMentionsOutsideInlineCodeAndMath(line);
+    })
+    .join('\n');
 }
 
 function urlTransform(url: string): string {
@@ -117,32 +202,50 @@ const CALLOUT_STYLES: Record<
   },
 };
 
-function stripCalloutPrefix(node: React.ReactNode, rawPrefixMatch: RegExp): React.ReactNode {
+/** Strips the entire first header line (including any inline bold/code/links) through the first newline or <br>. */
+function stripFirstLine(node: React.ReactNode): { result: React.ReactNode; foundBreak: boolean } {
   if (typeof node === 'string') {
-    return node.replace(rawPrefixMatch, '');
+    const nl = node.indexOf('\n');
+    if (nl >= 0) return { result: node.slice(nl + 1), foundBreak: true };
+    return { result: '', foundBreak: false };
   }
   if (Array.isArray(node)) {
-    let stripped = false;
-    return node.map((child, idx) => {
-      if (stripped) return child;
-      const text = extractNodeText(child);
-      if (rawPrefixMatch.test(text)) {
-        stripped = true;
-        return <React.Fragment key={idx}>{stripCalloutPrefix(child, rawPrefixMatch)}</React.Fragment>;
+    let found = false;
+    const out: React.ReactNode[] = [];
+    for (let i = 0; i < node.length; i++) {
+      if (found) {
+        out.push(node[i]);
+        continue;
       }
-      return child;
-    });
+      const child = node[i];
+      if (React.isValidElement(child) && child.type === 'br') {
+        found = true;
+        continue;
+      }
+      const step = stripFirstLine(child);
+      if (step.foundBreak) {
+        found = true;
+        if (step.result !== '' && step.result !== null && step.result !== undefined) {
+          out.push(<React.Fragment key={i}>{step.result}</React.Fragment>);
+        }
+      }
+    }
+    return { result: out, foundBreak: found };
   }
   if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
-    return React.cloneElement(node, undefined, stripCalloutPrefix(node.props.children, rawPrefixMatch));
+    if (node.type === 'br') return { result: null, foundBreak: true };
+    const step = stripFirstLine(node.props.children);
+    if (!step.foundBreak) return { result: null, foundBreak: false };
+    return { result: React.cloneElement(node, undefined, step.result), foundBreak: true };
   }
-  return node;
+  return { result: null, foundBreak: false };
 }
 
 const MarkdownCodeBlock: React.FC<{
   children: React.ReactNode;
   onInsert?: (markdown: string) => void;
-}> = memo(function MarkdownCodeBlock({ children, onInsert }) {
+  disableCollapse?: boolean;
+}> = memo(function MarkdownCodeBlock({ children, onInsert, disableCollapse = false }) {
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -157,7 +260,7 @@ const MarkdownCodeBlock: React.FC<{
   const displayLang = formatCodeLanguage(rawLang);
   const rawCode = useMemo(() => extractNodeText(codeEl?.props?.children ?? children).replace(/\n$/, ''), [codeEl, children]);
   const lineCount = useMemo(() => (rawCode ? rawCode.split('\n').length : 0), [rawCode]);
-  const isCollapsible = lineCount > COLLAPSE_LINE_THRESHOLD;
+  const isCollapsible = !disableCollapse && lineCount > COLLAPSE_LINE_THRESHOLD;
 
   const handleCopy = useCallback(() => {
     void copyText(rawCode).then((ok) => {
@@ -327,9 +430,9 @@ const MarkdownBlockquote: React.FC<{ children: React.ReactNode }> = memo(functio
   if (callout) {
     const style = CALLOUT_STYLES[callout.kind];
     const Icon = style.Icon;
-    const prefixRe = /^\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+[^\n]*)?\n?/i;
-    const cleanedFirst = stripCalloutPrefix(firstChild, prefixRe);
-    const hasFirstBody = extractNodeText(cleanedFirst).trim().length > 0;
+    const stripped = stripFirstLine(firstChild);
+    const cleanedFirst = stripped.foundBreak ? stripped.result : null;
+    const hasFirstBody = Boolean(cleanedFirst) && extractNodeText(cleanedFirst).trim().length > 0;
 
     return (
       <div
@@ -358,6 +461,10 @@ const MarkdownBlockquote: React.FC<{ children: React.ReactNode }> = memo(functio
 const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function MarkdownImage({ src, alt }) {
   const [failed, setFailed] = useState(false);
   const [zoomed, setZoomed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   useEffect(() => {
     if (!zoomed) return;
@@ -430,12 +537,16 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
 
 function useMarkdownComponents(
   onOpenPage?: (pageId: string) => void,
-  onInsert?: (markdown: string) => void
+  onInsert?: (markdown: string) => void,
+  disableCodeCollapse = false
 ): Components {
   return useMemo<Components>(
     () => ({
       a: ({ href, children }) => {
-        if (href?.startsWith('#page:')) {
+        if (!href) {
+          return <span className="text-[#787774] dark:text-[#9B9A97]">{children}</span>;
+        }
+        if (href.startsWith('#page:')) {
           const id = href.slice(6);
           return (
             <a
@@ -458,7 +569,11 @@ function useMarkdownComponents(
           </a>
         );
       },
-      pre: ({ children }) => <MarkdownCodeBlock onInsert={onInsert}>{children}</MarkdownCodeBlock>,
+      pre: ({ children }) => (
+        <MarkdownCodeBlock onInsert={onInsert} disableCollapse={disableCodeCollapse}>
+          {children}
+        </MarkdownCodeBlock>
+      ),
       table: ({ children }) => <MarkdownTableCard>{children}</MarkdownTableCard>,
       blockquote: ({ children }) => <MarkdownBlockquote>{children}</MarkdownBlockquote>,
       img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
@@ -482,7 +597,7 @@ function useMarkdownComponents(
         return <input type={type} checked={Boolean(checked)} readOnly />;
       },
     }),
-    [onOpenPage, onInsert]
+    [onOpenPage, onInsert, disableCodeCollapse]
   );
 }
 
@@ -491,14 +606,18 @@ const MarkdownFragment = memo(function MarkdownFragment({
   text,
   onOpenPage,
   onInsert,
+  wrapped = false,
   animateEnter = false,
+  disableCodeCollapse = false,
 }: {
   text: string;
   onOpenPage?: (pageId: string) => void;
   onInsert?: (markdown: string) => void;
+  wrapped?: boolean;
   animateEnter?: boolean;
+  disableCodeCollapse?: boolean;
 }) {
-  const components = useMarkdownComponents(onOpenPage, onInsert);
+  const components = useMarkdownComponents(onOpenPage, onInsert, disableCodeCollapse);
   const content = (
     <ReactMarkdown
       remarkPlugins={REMARK_PLUGINS}
@@ -509,8 +628,12 @@ const MarkdownFragment = memo(function MarkdownFragment({
       {preprocess(text)}
     </ReactMarkdown>
   );
-  if (animateEnter) {
-    return <div className="notion-md-stream-chunk">{content}</div>;
+  if (wrapped) {
+    return (
+      <div className={animateEnter ? 'notion-md-stream-chunk notion-md-stream-chunk-enter' : 'notion-md-stream-chunk'}>
+        {content}
+      </div>
+    );
   }
   return content;
 });
@@ -523,32 +646,36 @@ export const Markdown: React.FC<MarkdownProps> = memo(({ text, className, onOpen
 Markdown.displayName = 'Markdown';
 
 /**
- * Markdown for a reply that is still streaming:
+ * Block-memoized Markdown renderer used across the entire streaming -> complete lifecycle:
  * - Splits into top-level blocks so finished paragraphs are memoized (O(1) per token).
- * - Stabilizes unclosed syntax (**, ~~, `, ```, $$) on the active tail chunk so formatting never flickers.
- * - Gently fades in each newly revealed block for buttery ChatGPT / Notion AI feel.
+ * - Stabilizes unclosed syntax (**, ~~, `, ```, $$) on the active tail chunk while streaming.
+ * - Keeps the exact same wrapper structure upon completion so zero DOM nodes remount and scroll/code state never jumps.
  */
-export const StreamingMarkdown: React.FC<MarkdownProps> = memo(({ text, className, onOpenPage, onInsert }) => {
-  const blocks = useMemo(() => {
-    const raw = splitMarkdownBlocks(text);
-    if (raw.length === 0) return raw;
-    const lastIdx = raw.length - 1;
-    raw[lastIdx] = stabilizeStreamingMarkdown(raw[lastIdx]);
-    return raw;
-  }, [text]);
+export const StreamingMarkdown: React.FC<StreamingMarkdownProps> = memo(
+  ({ text, className, onOpenPage, onInsert, streaming = true }) => {
+    const blocks = useMemo(() => {
+      const raw = splitMarkdownBlocks(text);
+      if (!streaming || raw.length === 0) return raw;
+      const lastIdx = raw.length - 1;
+      raw[lastIdx] = stabilizeStreamingMarkdown(raw[lastIdx]);
+      return raw;
+    }, [text, streaming]);
 
-  return (
-    <div className={`notion-md ${className || ''}`}>
-      {blocks.map((block, i) => (
-        <MarkdownFragment
-          key={i}
-          text={block}
-          onOpenPage={onOpenPage}
-          onInsert={onInsert}
-          animateEnter
-        />
-      ))}
-    </div>
-  );
-});
+    return (
+      <div className={`notion-md ${className || ''}`}>
+        {blocks.map((block, i) => (
+          <MarkdownFragment
+            key={i}
+            text={block}
+            onOpenPage={onOpenPage}
+            onInsert={onInsert}
+            wrapped
+            animateEnter={streaming}
+            disableCodeCollapse={streaming && i === blocks.length - 1}
+          />
+        ))}
+      </div>
+    );
+  }
+);
 StreamingMarkdown.displayName = 'StreamingMarkdown';

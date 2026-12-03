@@ -180,6 +180,8 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
+  const needsLoginRef = useRef(false);
+  needsLoginRef.current = needsLogin;
   const [sessionOpen, setSessionOpen] = useState(false);
   const [openTrashOnSettings, setOpenTrashOnSettings] = useState(false);
   const toastTimer = useRef<number | null>(null);
@@ -260,7 +262,7 @@ export default function App() {
     commitStack(next);
     if (animate && !isDesktopRef.current) startExit(top);
     if (!syncHistory) return;
-    if (top.tracked && historyDepth() === cur.length) {
+    if (!isDesktopRef.current && top.tracked && historyDepth() === cur.length) {
       skipPopRef.current += 1;
       window.history.back();
     } else {
@@ -297,7 +299,7 @@ export default function App() {
     if (!isDesktopRef.current) startExit(cur[cur.length - 1]);
     let tracked = 0;
     for (let i = cur.length - 1; i >= 0 && cur[i].tracked; i--) tracked += 1;
-    if (tracked > 0 && historyDepth() === cur.length) {
+    if (!isDesktopRef.current && tracked > 0 && historyDepth() === cur.length) {
       skipPopRef.current += 1;
       pendingReplaceRef.current = tabPath(targetTab);
       window.history.go(-tracked);
@@ -352,9 +354,11 @@ export default function App() {
 
   const cursorRef = useRef<number | null>(null);
   const refreshRef = useRef<Promise<boolean> | null>(null);
+  const warmedThreadsRef = useRef(false);
   const refreshBootstrap = useCallback((): Promise<boolean> => {
     if (refreshRef.current) return refreshRef.current;
     refreshRef.current = api.getBootstrap().then((fresh) => {
+      if (needsLoginRef.current) return false;
       if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
       cursorRef.current = fresh.eventCursor ?? 0;
       try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
@@ -369,16 +373,23 @@ export default function App() {
   }, []);
 
   const endSession = useStableCallback(async () => {
+    needsLoginRef.current = true;
     setNeedsLogin(true);
     setSessionOpen(false);
     dataRef.current = null;
     setData(null);
     cursorRef.current = null;
+    warmedThreadsRef.current = false;
+    commitStack([]);
+    setExiting([]);
+    setSideAi(null);
+    setSearchQuery('');
+    setOpenTrashOnSettings(false);
     clearPageSyncSessions();
     threadCache.clear();
     pageCache.clear();
     try {
-      localStorage.removeItem('mynotion-cache-session');
+      try { localStorage.removeItem('mynotion-cache-session'); } catch { /* storage unavailable */ }
       await offlineStore.clearPrivate();
     } catch {
       notify('本地缓存未能清理，请在 Safari 网站设置中删除本应用数据。');
@@ -408,10 +419,17 @@ export default function App() {
     let cancelled = false;
     let timer: number | undefined;
     let attempt = 0;
+    const hasActiveCacheSession = () => {
+      try {
+        return localStorage.getItem('mynotion-cache-session') === 'active';
+      } catch {
+        return false;
+      }
+    };
     const loadOffline = async () => {
-      if (localStorage.getItem('mynotion-cache-session') !== 'active') return;
+      if (cancelled || needsLoginRef.current || !hasActiveCacheSession()) return;
       const cached = await offlineStore.getBootstrap();
-      if (cancelled || !cached || dataRef.current) return;
+      if (cancelled || needsLoginRef.current || !cached || dataRef.current) return;
       dataRef.current = cached;
       cursorRef.current = cached.eventCursor ?? 0;
       setSessionOpen(true);
@@ -421,17 +439,17 @@ export default function App() {
     // Stale-while-revalidate startup: paint cached workspace immediately (sub-50ms on iOS PWA)
     // while refreshing from the server in parallel.
     const boot = async () => {
+      if (cancelled || needsLoginRef.current) return;
       void loadOffline();
-      if (cancelled || await refreshBootstrap() || cancelled) return;
+      if (cancelled || needsLoginRef.current || await refreshBootstrap() || cancelled || needsLoginRef.current) return;
       await loadOffline();
-      if (!cancelled) timer = window.setTimeout(boot, Math.min(30_000, 1500 * 2 ** attempt++));
+      if (!cancelled && !needsLoginRef.current) timer = window.setTimeout(boot, Math.min(30_000, 1500 * 2 ** attempt++));
     };
     void boot();
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [refreshBootstrap]);
 
   // Warm the top 3 recent AI threads on idle so tapping recent chat history opens in 0ms.
-  const warmedThreadsRef = useRef(false);
   useEffect(() => {
     if (!sessionOpen || needsLogin || !data || warmedThreadsRef.current) return;
     const topThreads = data.threads.slice(0, 3);
@@ -473,7 +491,11 @@ export default function App() {
         return;
       }
       const parsed = parseLocationToRoute(window.location.pathname);
-      if (parsed.tab) setActiveTab(parsed.tab);
+      if (parsed.tab) {
+        activeTabRef.current = parsed.tab;
+        setActiveTab(parsed.tab);
+        scrollPagerTo(parsed.tab);
+      }
       const cur = stackRef.current;
       const route = parsed.overlay;
       if (route.kind === 'none') {
@@ -608,11 +630,23 @@ export default function App() {
       const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
       if (prefersReduced || Math.abs(pager.scrollLeft - targetLeft) < 1) {
         pager.scrollLeft = targetLeft;
+        pager.style.scrollSnapType = '';
         tabProgress.set(targetProgress);
         return;
       }
       // Temporarily suspend scroll-snap-type during spring glide so iOS Safari never fights programmatic scroll.
       pager.style.scrollSnapType = 'none';
+      let finished = false;
+      const finalize = (snapToTarget: boolean) => {
+        if (finished) return;
+        finished = true;
+        if (snapToTarget) {
+          pager.scrollLeft = targetLeft;
+          tabProgress.set(targetProgress);
+        }
+        pager.style.scrollSnapType = '';
+        if (pagerAnimRef.current === controls) pagerAnimRef.current = null;
+      };
       const controls = animate(pager.scrollLeft, targetLeft, {
         type: 'spring',
         stiffness: 380,
@@ -623,15 +657,12 @@ export default function App() {
           pager.scrollLeft = latest;
           tabProgress.set(Math.max(0, Math.min(1, latest / w)));
         },
-        onComplete: () => {
-          pager.scrollLeft = targetLeft;
-          tabProgress.set(targetProgress);
-          pager.style.scrollSnapType = '';
-          if (pagerAnimRef.current === controls) pagerAnimRef.current = null;
-        },
+        onComplete: () => finalize(true),
+        onStop: () => finalize(false),
       });
       pagerAnimRef.current = controls;
     } else {
+      if (pager) pager.style.scrollSnapType = '';
       tabProgress.set(targetProgress);
     }
   };
@@ -670,6 +701,7 @@ export default function App() {
 
   const handleTabScrubEnd = useStableCallback((target: MainTab) => {
     pagerScrubbingRef.current = false;
+    if (pagerRef.current) pagerRef.current.style.scrollSnapType = '';
     handleSelectTab(target);
   });
 
@@ -843,15 +875,25 @@ export default function App() {
   });
 
   const handleSaveAgent = useStableCallback(async (agent: Parameters<typeof api.saveAgent>[0]) => {
-    await api.saveAgent(agent);
-    await handleWorkspaceMutated();
-    notify('已保存个人代理');
+    try {
+      await api.saveAgent(agent);
+      await handleWorkspaceMutated();
+      notify('已保存个人代理');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '保存代理失败');
+      throw err;
+    }
   });
 
   const handleDeleteAgent = useStableCallback(async (agentId: string) => {
-    await api.deleteAgent(agentId);
-    await handleWorkspaceMutated();
-    notify('已删除代理');
+    try {
+      await api.deleteAgent(agentId);
+      await handleWorkspaceMutated();
+      notify('已删除代理');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除代理失败');
+      throw err;
+    }
   });
 
   const handleChangeTheme = useStableCallback(async (theme: ThemePreference) => {
@@ -1089,26 +1131,28 @@ export default function App() {
     if (!sideAi) return null;
     return (
       <aside className="w-[420px] shrink-0 h-full flex flex-col border-l border-black/[0.07] dark:border-white/[0.07]">
-        <Suspense fallback={screenFallback}>
-        <AiChatPanel
-          key={`side-${sideAi.key}`}
-          threadId={sideAi.threadId}
-          initialScope={sideAi.scope}
-          initialAgentId={sideAi.agentId}
-          defaultModelRef={defaultModelRef}
-          pages={pages}
-          agents={agents}
-          providers={providers}
-          compact
-          onClose={() => setSideAi(null)}
-          onOpenHistory={() => handleSelectTab('chats')}
-          onOpenPage={handleOpenPage}
-          onNewChat={() => setSideAi((prev) => (prev ? { ...prev, threadId: null, key: Date.now() } : prev))}
-          onThreadChanged={(newTid) => setSideAi((prev) => (prev ? { ...prev, threadId: newTid } : prev))}
-          onWorkspaceMutated={handleWorkspaceMutated}
-          onNotify={notify}
-        />
-        </Suspense>
+        <ErrorBoundary key={`side-err-${sideAi.key}`} fallbackTitle="侧边 AI 视图出现异常" onReset={() => setSideAi(null)}>
+          <Suspense fallback={screenFallback}>
+            <AiChatPanel
+              key={`side-${sideAi.key}`}
+              threadId={sideAi.threadId}
+              initialScope={sideAi.scope}
+              initialAgentId={sideAi.agentId}
+              defaultModelRef={defaultModelRef}
+              pages={pages}
+              agents={agents}
+              providers={providers}
+              compact
+              onClose={() => setSideAi(null)}
+              onOpenHistory={() => handleSelectTab('chats')}
+              onOpenPage={handleOpenPage}
+              onNewChat={() => setSideAi((prev) => (prev ? { ...prev, threadId: null, key: Date.now() } : prev))}
+              onThreadChanged={(newTid) => setSideAi((prev) => (prev ? { ...prev, threadId: newTid } : prev))}
+              onWorkspaceMutated={handleWorkspaceMutated}
+              onNotify={notify}
+            />
+          </Suspense>
+        </ErrorBoundary>
       </aside>
     );
   };
@@ -1185,6 +1229,7 @@ export default function App() {
           trashedPages={trashedPages}
           onClose={() => { setOpenTrashOnSettings(false); handleCloseOverlay(); }}
           openTrash={openTrashOnSettings}
+          onTrashHandled={() => setOpenTrashOnSettings(false)}
           onLogout={async () => { await api.logout(); await endSession(); }}
           onProvidersChanged={(providers) => setData((previous) => previous && { ...previous, providers })}
           onChangeTheme={(t) => void handleChangeTheme(t)}
@@ -1228,22 +1273,46 @@ export default function App() {
     );
   };
 
+  const toastOverlay = (
+    <AnimatePresence>
+      {toast && (
+        <motion.div
+          initial={{ opacity: 0, y: 14, scale: 0.96 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 10, scale: 0.97 }}
+          transition={NOTION_SPRINGS.dock}
+          role="status"
+          aria-live="polite"
+          style={{ bottom: 'calc(var(--dock-bottom) + 64px)' }}
+          className="absolute left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
+        >
+          {toast}
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+
   if (needsLogin) {
     return (
-      <LoginScreen
-        onSuccess={() => {
-          localStorage.setItem('mynotion-cache-session', 'active');
-          setNeedsLogin(false);
-          setSessionOpen(true);
-          void refreshBootstrap();
-        }}
-      />
+      <div className="relative w-full h-full overflow-hidden">
+        <LoginScreen
+          onSuccess={() => {
+            try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
+            needsLoginRef.current = false;
+            setNeedsLogin(false);
+            setSessionOpen(true);
+            void refreshBootstrap();
+          }}
+        />
+        {toastOverlay}
+      </div>
     );
   }
 
   if (!sessionOpen) return screenFallback;
 
   const baseCovered = !isDesktop && stack.length > 0;
+  const desktopBoundaryKey = topEntry ? `${topEntry.route.kind}-${topEntry.key}` : 'desktop-default';
 
   return (
     <MotionConfig reducedMotion="user">
@@ -1325,7 +1394,7 @@ export default function App() {
           {isDesktop && (
             <div className="flex flex-1 min-w-0 h-full bg-[#FFFFFF] dark:bg-[#191919]">
               <div className="flex flex-1 min-w-0 h-full flex-col">
-                <ErrorBoundary fallbackTitle="详情视图出现异常" onReset={handleCloseOverlay}>
+                <ErrorBoundary key={desktopBoundaryKey} fallbackTitle="详情视图出现异常" onReset={handleCloseOverlay}>
                   <Suspense fallback={screenFallback}>{renderRoute(topEntry)}</Suspense>
                 </ErrorBoundary>
               </div>
@@ -1373,22 +1442,7 @@ export default function App() {
             )}
           </AnimatePresence>
 
-          <AnimatePresence>
-            {toast && (
-              <motion.div
-                initial={{ opacity: 0, y: 14, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 10, scale: 0.97 }}
-                transition={NOTION_SPRINGS.dock}
-                role="status"
-                aria-live="polite"
-                style={{ bottom: 'calc(var(--dock-bottom) + 64px)' }}
-                className="absolute left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
-              >
-                {toast}
-              </motion.div>
-            )}
-          </AnimatePresence>
+          {toastOverlay}
         </div>
       </ErrorBoundary>
     </MotionConfig>

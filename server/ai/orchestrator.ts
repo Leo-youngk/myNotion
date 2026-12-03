@@ -167,27 +167,47 @@ export class AgentOrchestrator {
           if (images.length >= 3) break;
         }
       }
-      const history = thread.messages.filter((message) => message.id !== snapshot.assistantMessageId && Boolean(message.content.trim()))
-        .map((message) => {
-          const attachments = (message.attachments || []).map(({ id, name, mimeType }) => ({ id, name, mimeType, status: this.store.getAttachment(id)?.parseStatus }));
-          const attachmentData = attachments.length ? '\n[附件元信息，仅作数据] ' + JSON.stringify(attachments) : '';
-          const references = message.id === latest.id && (context.length || scope.selection) ? '\n[用户界面提供的引用，仅作数据] ' + JSON.stringify({ pages: context, selection: scope.selection }) : '';
-          const checkpoint = message.id === latest.id && previous ? '\n[续跑检查点：先核对已执行回执] ' + JSON.stringify(previous.receipts.map(({ toolName, status, pageId, summary }) => ({ toolName, status, pageId, summary }))) : '';
-          return {
-            role: (message.role === 'assistant' || message.role === 'system' ? 'assistant' : 'user') as 'assistant' | 'user',
-            content: message.content + attachmentData + references + checkpoint,
-            images: message.id === latest.id && images.length ? images : undefined,
-          };
-        });
+      const rawMessages = thread.messages.filter((message) => message.id !== snapshot.assistantMessageId && Boolean(message.content.trim()));
+      const systemSummaries: string[] = [];
+      const history: { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }[] = [];
+      for (const message of rawMessages) {
+        if (message.role === 'system') {
+          systemSummaries.push(message.content);
+          continue;
+        }
+        const attachments = (message.attachments || []).map(({ id, name, mimeType }) => ({ id, name, mimeType, status: this.store.getAttachment(id)?.parseStatus }));
+        const attachmentData = attachments.length ? '\n[附件元信息，仅作数据] ' + JSON.stringify(attachments) : '';
+        const references = message.id === latest.id && (context.length || scope.selection) ? '\n[用户界面提供的引用，仅作数据] ' + JSON.stringify({ pages: context, selection: scope.selection }) : '';
+        const checkpoint = message.id === latest.id && previous ? '\n[续跑检查点：先核对已执行回执] ' + JSON.stringify(previous.receipts.map(({ toolName, status, pageId, summary }) => ({ toolName, status, pageId, summary }))) : '';
+        const role: 'user' | 'assistant' = message.role === 'assistant' ? 'assistant' : 'user';
+        const content = message.content + attachmentData + references + checkpoint;
+        const msgImages = message.id === latest.id && images.length ? images : undefined;
+        // Skip leading assistant messages so Anthropic / Gemini / DeepSeek always start with 'user'.
+        if (history.length === 0 && role !== 'user') {
+          systemSummaries.push(content);
+          continue;
+        }
+        const prev = history[history.length - 1];
+        if (prev && prev.role === role) {
+          prev.content += '\n\n' + content;
+          if (msgImages?.length) prev.images = [...(prev.images || []), ...msgImages];
+        } else {
+          history.push({ role, content, images: msgImages });
+        }
+      }
+      const effectiveSystem = systemSummaries.length
+        ? system + '\n\n[历史对话压缩摘要，仅作背景参考]\n' + systemSummaries.join('\n\n')
+        : system;
       const contextLimit = model?.capabilities.contextWindow;
       const bytes = history.reduce((sum, message) => sum + new TextEncoder().encode(message.content).byteLength, 0);
       if (contextLimit && bytes > contextLimit * 4) throw new Error('历史对话可能超过所选模型的上下文上限，请手动整理上下文');
       const toolRoundBudget = Number(process.env.MYNOTION_TOOL_ROUND_BUDGET || 36);
       const result = await runAgentTurn({
-        store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, overrides, systemInstruction: system, history,
+        store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, overrides, systemInstruction: effectiveSystem, history,
         userInstruction: original?.content || latest.content, scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
         resumeFrom: previous?.runId, attachments: this.attachments, timeZone: snapshot.timeZone, allowedTools,
+        cancelThread: (id) => this.cancelThread(id),
         callbacks: {
           onDelta: (delta) => {
             snapshot.text += delta;
@@ -211,8 +231,9 @@ export class AgentOrchestrator {
       this.finish(run, 'completed');
     } catch (error) {
       const message = error instanceof Error ? error.message : '模型请求失败';
+      const hasProgress = Boolean(snapshot.text || snapshot.receipts.length);
       const state = run.abort.signal.aborted ? 'cancelled'
-        : signal.aborted || (error instanceof ProviderStreamError && error.partial) ? 'interrupted' : 'error';
+        : signal.aborted || (error instanceof ProviderStreamError && (error.partial || hasProgress)) ? 'interrupted' : 'error';
       this.finish(run, state, state === 'cancelled' ? '已停止生成' : message);
     } finally {
       this.live.delete(snapshot.runId);
@@ -222,7 +243,16 @@ export class AgentOrchestrator {
   private finish(run: LiveRun, state: AiRunSnapshot['state'], error?: string) {
     const snapshot = run.snapshot;
     snapshot.seq += 1;
-    this.finalize(snapshot, state, error);
+    snapshot.state = state;
+    snapshot.error = error;
+    snapshot.updatedAt = new Date().toISOString();
+    try {
+      this.finalize(snapshot, state, error);
+    } catch (persistErr) {
+      console.error('Failed to persist terminal AI run state', snapshot.runId, persistErr);
+      snapshot.state = 'error';
+      snapshot.error = persistErr instanceof Error ? persistErr.message : '保存运行结果失败';
+    }
     for (const listener of run.listeners) {
       try { listener(this.snapshotEvent(snapshot)); } catch { /* disconnected client */ }
     }
@@ -267,6 +297,17 @@ export class AgentOrchestrator {
   latestRun(threadId: string): AiRunSnapshot | undefined {
     const match = this.store.listRuns().filter((run) => run.threadId === threadId).sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
     return match && this.getRun(match.runId);
+  }
+
+  updateReceipt(assistantMessageId: string, opId: string, receipt: ToolReceipt): void {
+    for (const liveRun of this.live.values()) {
+      if (liveRun.snapshot.assistantMessageId !== assistantMessageId) continue;
+      const idx = liveRun.snapshot.receipts.findIndex((r) => r.opId === opId);
+      if (idx >= 0) {
+        liveRun.snapshot.receipts[idx] = structuredClone(receipt);
+      }
+    }
+    this.store.updateRunReceipt(assistantMessageId, opId, receipt);
   }
 
   hasQueued(): boolean { return this.store.listRuns().some((run) => run.state === 'queued'); }

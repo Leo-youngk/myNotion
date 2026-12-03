@@ -36,10 +36,21 @@ export class FilePersistence implements StorePersistence {
 export class FileAttachmentBlobs {
   constructor(private readonly dir: string) {}
 
+  private seq = 0;
+
   async put(name: string, data: Uint8Array): Promise<void> {
     const p = this.resolve(name);
     fs.mkdirSync(this.dir, { recursive: true });
-    fs.writeFileSync(p, data);
+    this.seq += 1;
+    const tmp = `${p}.${process.pid}.${Date.now()}.${this.seq}.tmp`;
+    try {
+      fs.writeFileSync(tmp, data, { flush: true });
+      fs.renameSync(tmp, p);
+    } finally {
+      if (fs.existsSync(tmp)) {
+        try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      }
+    }
   }
 
   async get(name: string): Promise<Uint8Array | null> {

@@ -1,17 +1,11 @@
 import React, { forwardRef, memo, useId } from 'react';
 import { motion } from 'motion/react';
-import type { GlassOptics } from './glass-layer';
 
 /**
  * Shared selectors kept for backdrop / skip markup compatibility.
  */
 export const NOTION_BACKDROP_SELECTOR = '[data-glass-backdrop]';
 export const NOTION_SKIP_SELECTOR = '[data-glass-skip]';
-
-export const NOTION_DOCK_OPTICS: GlassOptics = {};
-export const NOTION_HEADER_OPTICS: GlassOptics = {};
-export const NOTION_FIELD_OPTICS: GlassOptics = {};
-export const NOTION_COMPOSER_EXPANDED_OPTICS: GlassOptics = {};
 
 export interface NotionGlassButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'dock' | 'header' | 'ring';

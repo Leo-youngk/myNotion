@@ -21,9 +21,11 @@ import {
 } from './gelPhysics';
 
 const SELECTOR = '.notion-glass, .notion-glass-subtle, .notion-glass-ring, [data-glass-press]';
+const SHEEN_SELECTOR = '.notion-glass, .notion-glass-subtle, .notion-glass-ring';
 
 interface GlassState {
   el: HTMLElement;
+  hasSheen: boolean;
   springs: [GelSpring, GelSpring, GelSpring, GelSpring]; // scaleX, scaleY, translateX, translateY
   pointerId: number | null;
   downTime: number;
@@ -70,9 +72,13 @@ function tick(time: number) {
         done = false;
       }
     }
-    if (done && st.pointerId === null) {
+    if (done) {
       moving.delete(st);
-      settle(st);
+      if (st.pointerId === null) {
+        settle(st);
+      } else {
+        paint(st);
+      }
     } else {
       paint(st);
     }
@@ -103,7 +109,7 @@ function aim(st: GlassState, targets: [number, number, number, number], [stiffne
 
 function track(st: GlassState, clientX: number, clientY: number) {
   const box = st.box!;
-  if (Math.hypot(clientX - st.lastGlowX, clientY - st.lastGlowY) >= 2) {
+  if (st.hasSheen && Math.hypot(clientX - st.lastGlowX, clientY - st.lastGlowY) >= 2) {
     st.lastGlowX = clientX;
     st.lastGlowY = clientY;
     const px = ((clientX - box.left) / Math.max(box.width, 1)) * 100;
@@ -128,6 +134,7 @@ function stateFor(el: HTMLElement): GlassState {
     const spring = (value: number): GelSpring => ({ value, target: value, velocity: 0, stiffness: 0, damping: 0 });
     st = {
       el,
+      hasSheen: el.matches(SHEEN_SELECTOR),
       springs: [spring(1), spring(1), spring(0), spring(0)],
       pointerId: null,
       downTime: 0,
@@ -189,7 +196,7 @@ function onUp(e: PointerEvent) {
 function onDown(e: PointerEvent) {
   if (!e.isPrimary || e.button !== 0) return;
   const el = (e.target as Element | null)?.closest?.(SELECTOR) as HTMLElement | null;
-  if (!el || el.hasAttribute('data-glass-static') || el.hasAttribute('data-glass-host')) return;
+  if (!el || el.hasAttribute('data-glass-static')) return;
   if (el.matches(':disabled, [aria-disabled="true"]')) return;
   if (active) release();
 

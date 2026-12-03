@@ -117,17 +117,23 @@ export function stabilizeStreamingMarkdown(text: string): string {
   let openFence: string | null = null;
   let openDisplayMath = false;
   let mathBodyLines = 0;
+  let inlineStartLine = 0;
 
-  for (const line of lines) {
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
     const trimmed = line.trim();
     if (!openDisplayMath) {
-      const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      const fenceMatch = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
       if (fenceMatch) {
         const marker = fenceMatch[1];
+        const rest = fenceMatch[2];
         if (!openFence) {
-          openFence = marker;
-        } else if (marker[0] === openFence[0] && marker.length >= openFence.length) {
+          if (marker[0] === '~' || !rest.includes('`')) {
+            openFence = marker;
+          }
+        } else if (marker[0] === openFence[0] && marker.length >= openFence.length && rest.trim() === '') {
           openFence = null;
+          inlineStartLine = idx + 1;
         }
         continue;
       }
@@ -136,6 +142,7 @@ export function stabilizeStreamingMarkdown(text: string): string {
       if (trimmed === '$$') {
         openDisplayMath = !openDisplayMath;
         mathBodyLines = 0;
+        if (!openDisplayMath) inlineStartLine = idx + 1;
         continue;
       }
       if (openDisplayMath && trimmed.length > 0) {
@@ -157,27 +164,33 @@ export function stabilizeStreamingMarkdown(text: string): string {
     return text + suffix;
   }
 
-  // 3. Stabilize inline markers on the trailing line outside of inline code spans.
-  const lastNewline = text.lastIndexOf('\n');
-  const head = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : '';
-  let tail = lastNewline >= 0 ? text.slice(lastNewline + 1) : text;
+  // 3. Stabilize inline markers across the active non-fenced tail (supports multi-backtick spans and soft line breaks).
+  const head = inlineStartLine > 0 ? lines.slice(0, inlineStartLine).join('\n') + '\n' : '';
+  let tail = inlineStartLine > 0 ? lines.slice(inlineStartLine).join('\n') : text;
+  if (!tail) return text;
 
-  // Count unescaped backticks on the trailing line
-  let inCode = false;
+  let openCodeTicks = 0;
   let boldOpen = false;
   let strikeOpen = false;
 
   for (let i = 0; i < tail.length; i++) {
     const ch = tail[i];
-    if (ch === '\\') {
+    if (ch === '\\' && openCodeTicks === 0) {
       i += 1;
       continue;
     }
     if (ch === '`') {
-      inCode = !inCode;
+      let run = 1;
+      while (tail[i + run] === '`') run++;
+      if (openCodeTicks === 0) {
+        openCodeTicks = run;
+      } else if (run === openCodeTicks) {
+        openCodeTicks = 0;
+      }
+      i += run - 1;
       continue;
     }
-    if (inCode) continue;
+    if (openCodeTicks > 0) continue;
 
     if (ch === '*' && tail[i + 1] === '*') {
       boldOpen = !boldOpen;
@@ -191,12 +204,12 @@ export function stabilizeStreamingMarkdown(text: string): string {
     }
   }
 
-  if (inCode) {
-    // Only auto-close if there is actual content after the opening backtick
-    if (!tail.endsWith('`')) tail += '`';
+  if (openCodeTicks > 0) {
+    // Only auto-close if there is actual content after the opening backtick run
+    if (!tail.endsWith('`')) tail += '`'.repeat(openCodeTicks);
   } else {
-    if (strikeOpen && !tail.endsWith('~~')) tail += '~~';
-    if (boldOpen && !tail.endsWith('**')) tail += '**';
+    if (strikeOpen && !/~~\s*$/.test(tail)) tail += '~~';
+    if (boldOpen && !/\*\*\s*$/.test(tail)) tail += '**';
   }
 
   return head + tail;

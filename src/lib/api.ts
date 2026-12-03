@@ -20,6 +20,7 @@ import type {
   ThemePreference,
   ToolReceipt,
 } from '../types/workspace';
+import { generateUuid } from './uuid';
 
 export class ApiConflictError extends Error {
   currentPage: PageWithBlocks;
@@ -220,6 +221,7 @@ export const api = {
   compactThread: (threadId: string) =>
     requestJson<ChatThreadWithMessages>(`/api/threads/${encodeURIComponent(threadId)}/compact`, {
       method: 'POST',
+      timeoutMs: 120_000,
     }),
 
   saveAgent: (agent: {
@@ -261,13 +263,16 @@ export const api = {
       }
     ),
 
+  getRun: (runId: string) =>
+    requestJson<{ run: AiRunSnapshot }>(`/api/ai/runs/${encodeURIComponent(runId)}`, { timeoutMs: 8000 }),
+
   getThreadRun: (threadId: string) => requestJson<{ run: AiRunSnapshot | null }>('/api/threads/' + encodeURIComponent(threadId) + '/run'),
 
   cancelAiRun: (runId: string) =>
     requestJson<{ ok: boolean }>(`/api/ai/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
 
   undoToolOperation: (operationId: string) => requestJson<{ receipt: ToolReceipt }>('/api/ai/operations/undo', {
-    method: 'POST', body: JSON.stringify({ operationId, requestId: crypto.randomUUID() }),
+    method: 'POST', body: JSON.stringify({ operationId, requestId: generateUuid() }),
   }),
   confirmToolAction: (payload: {
     messageId: string;
@@ -277,17 +282,6 @@ export const api = {
     args: Record<string, unknown>;
   }) =>
     requestJson<{ receipt: ToolReceipt; pages?: Page[]; trashedPages?: Page[] }>('/api/ai/confirm', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  inlineAiEdit: (payload: {
-    modelRef?: string;
-    selectedText: string;
-    instruction: string;
-    pageTitle: string;
-  }) =>
-    requestJson<{ previewText: string }>('/api/ai/inline', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -342,10 +336,60 @@ export function subscribeRunEvents(
   onError?: (err: Error) => void
 ): () => void {
   let finished = false;
+  let probing = false;
   let lastSeq = initialAfterSeq;
   let retries = 0;
   let es: EventSource | null = null;
   let retryTimer: number | null = null;
+
+  const scheduleRetry = () => {
+    if (finished || retryTimer !== null) return;
+    if (retries === 0) onError?.(new Error('连接中断，正在重新订阅任务'));
+    const delayMs = Math.min(15_000, 400 * 2 ** retries);
+    retries = Math.min(retries + 1, 6);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, delayMs);
+  };
+
+  const probeAndRecover = () => {
+    if (finished || probing) return;
+    probing = true;
+    void api
+      .getRun(runId)
+      .then(({ run }) => {
+        probing = false;
+        if (finished) return;
+        if (run.state !== 'queued' && run.state !== 'running') {
+          finished = true;
+          es?.close();
+          es = null;
+          onEvent({
+            type: 'snapshot',
+            seq: lastSeq + 1,
+            runId: run.runId,
+            threadId: run.threadId,
+            timestamp: run.updatedAt || new Date().toISOString(),
+            run,
+          });
+          return;
+        }
+        scheduleRetry();
+      })
+      .catch((err: unknown) => {
+        probing = false;
+        if (finished) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+          finished = true;
+          es?.close();
+          es = null;
+          onError?.(err);
+          return;
+        }
+        scheduleRetry();
+      });
+  };
 
   const connect = () => {
     if (finished) return;
@@ -353,29 +397,34 @@ export function subscribeRunEvents(
     es = new EventSource(url);
 
     es.onmessage = (evt) => {
+      if (finished) return;
+      let parsed: AgentRunEvent;
       try {
-        const parsed = JSON.parse(evt.data) as AgentRunEvent;
-        if (parsed.type !== 'snapshot' && parsed.seq <= lastSeq) return; // strictly deduplicate on reconnect
-        lastSeq = parsed.seq;
-        retries = 0;
-        onEvent(parsed);
-        if (parsed.type === 'finish' || parsed.type === 'error' || (parsed.run && parsed.run.state !== 'queued' && parsed.run.state !== 'running')) {
-          finished = true;
-          es?.close();
-        }
+        parsed = JSON.parse(evt.data) as AgentRunEvent;
       } catch {
-        // ignore malformed SSE data
+        // ignore malformed SSE frame
+        return;
       }
+      if (parsed.type !== 'snapshot' && parsed.seq <= lastSeq) return; // strictly deduplicate on reconnect
+      lastSeq = Math.max(lastSeq, parsed.seq);
+      retries = 0;
+      const isTerminal =
+        parsed.type === 'finish' ||
+        parsed.type === 'error' ||
+        Boolean(parsed.run && parsed.run.state !== 'queued' && parsed.run.state !== 'running');
+      if (isTerminal) {
+        finished = true;
+        es?.close();
+        es = null;
+      }
+      onEvent(parsed);
     };
 
     es.onerror = () => {
       if (finished) return;
       es?.close();
       es = null;
-      if (retries === 0) onError?.(new Error('连接中断，正在重新订阅任务'));
-      const delayMs = Math.min(15_000, 400 * 2 ** retries);
-      retries = Math.min(retries + 1, 6);
-      retryTimer = window.setTimeout(connect, delayMs);
+      probeAndRecover();
     };
   };
 
@@ -423,5 +472,6 @@ export function subscribeRunEvents(
     window.removeEventListener('online', onOnline);
     if (retryTimer !== null) window.clearTimeout(retryTimer);
     es?.close();
+    es = null;
   };
 }

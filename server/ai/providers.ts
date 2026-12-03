@@ -139,6 +139,7 @@ const PROVIDERS: ProviderDef[] = [
     models: () => parseModelList(process.env.GEMINI_MODELS, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']),
     vision: true,
     contextWindow: 1000000,
+    proxied: true,
   },
   {
     id: 'openai',
@@ -241,8 +242,12 @@ function endpoint(modelRef: string, overrides: ProviderOverrides = {}): Endpoint
 export function assertModelReady(modelRef: string, overrides?: ProviderOverrides) { endpoint(modelRef, overrides); }
 export function isKnownProvider(id: string): boolean { return Boolean(getProviderDef(id)); }
 
-function headers(ep: Endpoint, sessionId?: string): Record<string, string> {
-  const common = { 'Content-Type': 'application/json', Accept: 'text/event-stream', 'User-Agent': 'myNotion/2.0' };
+function headers(ep: Endpoint, sessionId: string | undefined, isStream: boolean): Record<string, string> {
+  const common: Record<string, string> = {
+    Accept: isStream ? 'text/event-stream' : 'application/json',
+    'User-Agent': 'myNotion/2.0',
+    ...(isStream ? { 'Content-Type': 'application/json' } : {}),
+  };
   if (ep.def.protocol === 'gemini') return { ...common, 'x-goog-api-key': ep.key };
   if (ep.def.protocol === 'anthropic') return { ...common, 'x-api-key': ep.key, 'anthropic-version': '2023-06-01' };
   return { ...common, Authorization: 'Bearer ' + ep.key, ...(ep.def.id === 'opencode_go' ? { 'x-opencode-session': sessionId || processSessionId } : {}) };
@@ -255,10 +260,11 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal]);
   try {
+    const isStream = body !== undefined;
     const response = await requestWithTimeout(providerFetch(ep.def, url, {
-      method: body === undefined ? 'GET' : 'POST',
-      body: body === undefined ? undefined : JSON.stringify(body),
-      headers: headers(ep, sessionId), redirect: 'manual', signal: linked,
+      method: isStream ? 'POST' : 'GET',
+      body: isStream ? JSON.stringify(body) : undefined,
+      headers: headers(ep, sessionId, isStream), redirect: 'manual', signal: linked,
     }), signal, 30_000, '模型接口连接超时');
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
@@ -312,7 +318,7 @@ export async function testProviderConnection(providerId: string, overrides: Prov
     await streamCompletion({
       modelRef: selected, overrides, system: 'Reply with OK.',
       messages: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(35_000),
-      maxTokens: 64, onDelta: () => {}, fast: true,
+      maxTokens: 512, onDelta: () => {}, fast: true,
     });
     return { ok: true, protocol, latencyMs: Date.now() - start, message: '已收到所选模型的完整流式回复', detectedModels };
   } catch (error) {
@@ -360,6 +366,7 @@ export interface RunAgentTurnParams {
   attachments?: AttachmentService;
   timeZone?: string;
   allowedTools?: ReadonlySet<string> | null;
+  cancelThread?: (threadId: string) => void;
 }
 
 type Json = Record<string, unknown>;
@@ -418,8 +425,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       params.callbacks.onUsage?.(usage);
     }
     if (!result.calls.length) {
-      if (!result.text.trim()) throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
-      return { fullText, receipts, usage };
+      const hasInteractiveOrActionCard = receipts.some(
+        (r) => Boolean(r.choices?.options?.length) || r.status === 'pending_confirmation' || r.workspaceChanged || Boolean(r.clientAction),
+      );
+      if (!fullText.trim() && !hasInteractiveOrActionCard) {
+        throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
+      }
+      return { fullText: fullText.trimEnd(), receipts, usage };
     }
     if (result.text && !result.text.endsWith('\n')) {
       fullText += '\n\n';
@@ -437,7 +449,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       const output = await executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal, timeZone: params.timeZone,
-        allowedTools: params.allowedTools,
+        allowedTools: params.allowedTools, cancelThread: params.cancelThread,
       });
       receipts.push(output.receipt);
       params.callbacks.onToolResult(output.receipt);
@@ -511,6 +523,7 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     };
     const response = await retryConnect(() => connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
     const calls = new Map<number, { id: string; name: string; raw: string }>();
+    const idToIdx = new Map<string, number>();
     let text = '', reasoning = '', stop = '', done = false;
     let usage: AiUsage | undefined;
     for await (const payload of iterateSse(response, opts.signal)) {
@@ -527,9 +540,21 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       const reasoningChunk = choice?.delta?.reasoning_content ?? (choice?.delta as { reasoning?: string } | undefined)?.reasoning;
       if (reasoningChunk) reasoning += reasoningChunk;
       for (const fragment of choice?.delta?.tool_calls || []) {
-        const idx = typeof fragment.index === 'number' ? fragment.index : 0;
+        let idx: number;
+        if (typeof fragment.index === 'number') {
+          idx = fragment.index;
+        } else if (fragment.id && idToIdx.has(fragment.id)) {
+          idx = idToIdx.get(fragment.id)!;
+        } else if (fragment.id) {
+          idx = calls.size;
+        } else {
+          idx = calls.size > 0 ? calls.size - 1 : 0;
+        }
         const call = calls.get(idx) || { id: 'call_' + idx, name: '', raw: '' };
-        if (fragment.id) call.id = fragment.id;
+        if (fragment.id) {
+          call.id = fragment.id;
+          idToIdx.set(fragment.id, idx);
+        }
         if (fragment.function?.name) call.name += fragment.function.name;
         if (fragment.function?.arguments) call.raw += fragment.function.arguments;
         calls.set(idx, call);

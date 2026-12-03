@@ -49,6 +49,7 @@ interface AiInlinePanelProps {
   pageTitle: string;
   sessionKey: string;
   isMobile: boolean;
+  portalContainer?: HTMLElement | null;
   onClose: () => void;
   onApplied: (message: string) => void;
 }
@@ -124,6 +125,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   pageTitle,
   sessionKey,
   isMobile,
+  portalContainer,
   onClose,
   onApplied,
 }) => {
@@ -152,9 +154,17 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   const inlineOnly = session.target.kind === 'inline';
   const selectionText = session.target.kind === 'cursor' ? '' : session.target.text;
 
+  const cancelPendingRaf = () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  };
+
   const run = useCallback(
     (instruction: string, history: { role: 'user' | 'assistant'; content: string }[]) => {
       abortRef.current?.();
+      cancelPendingRaf();
       instructionRef.current = instruction;
       historyRef.current = history;
       setPhase('streaming');
@@ -163,11 +173,16 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
       setActiveIndex(0);
       pendingTextRef.current = '';
       startedAtRef.current = performance.now();
+      const effectiveSelection = isEdit
+        ? selectionText
+        : includeBlockChip
+          ? session.blockSnippet || undefined
+          : undefined;
       abortRef.current = streamInlineAi(
         {
           mode: session.mode,
           instruction,
-          selection: (includeBlockChip ? selectionText || session.blockSnippet : selectionText) || undefined,
+          selection: effectiveSelection || undefined,
           inlineOnly,
           pageTitle: includePageChip ? pageTitle : '',
           before: includePageChip ? session.before : '',
@@ -186,10 +201,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
             }
           },
           onDone: (finalText) => {
-            if (rafRef.current !== null) {
-              cancelAnimationFrame(rafRef.current);
-              rafRef.current = null;
-            }
+            cancelPendingRaf();
             setElapsedMs(performance.now() - startedAtRef.current);
             setResult(finalText);
             const direct = /^(?:请)?(?:帮我)?直接(?:把|将)?/.test(instruction.trim());
@@ -204,6 +216,8 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
             requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
           },
           onError: (msg) => {
+            cancelPendingRaf();
+            if (pendingTextRef.current) setResult(pendingTextRef.current);
             setError(msg);
             setPhase('error');
             abortRef.current = null;
@@ -211,7 +225,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         }
       );
     },
-    [session, selectionText, inlineOnly, pageTitle, sessionKey, includePageChip, includeBlockChip, editor, onApplied, onClose]
+    [session, isEdit, selectionText, inlineOnly, pageTitle, sessionKey, includePageChip, includeBlockChip, editor, onApplied, onClose]
   );
 
   useEffect(() => {
@@ -225,7 +239,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
     }
     return () => {
       abortRef.current?.();
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      cancelPendingRaf();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -249,6 +263,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   };
 
   const submitInput = () => {
+    if (phase === 'streaming') return;
     const text = input.trim();
     if (!text) return;
     if (isEdit && /^(?:请)?(?:帮我)?(?:直接)?(?:删除|删掉|移除)[这该当所选]/.test(text)) {
@@ -277,6 +292,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   const stop = () => {
     abortRef.current?.();
     abortRef.current = null;
+    cancelPendingRaf();
     setResult(pendingTextRef.current);
     setPhase(pendingTextRef.current.trim() ? 'result' : 'prompt');
   };
@@ -341,6 +357,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
       else onClose();
       return;
     }
+    if (phase === 'streaming') return;
     if (e.key === 'ArrowDown' && menu.length > 0) {
       e.preventDefault();
       setActiveIndex((i) => (i + 1) % menu.length);
@@ -386,7 +403,11 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   }, [phase, menu, suggestions]);
 
   const placeholder =
-    phase === 'result' ? '告诉 AI 接下来怎么改…' : '万事问 AI';
+    phase === 'streaming'
+      ? '正在思考并生成…'
+      : phase === 'result'
+        ? '告诉 AI 接下来怎么改…'
+        : '万事问 AI';
 
   const renderItem = (item: MenuItem, index: number) => (
     <button
@@ -410,12 +431,15 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
   );
 
   const showMenu = menu.length > 0 && (!isMobile || phase === 'result' || showPresetsOnMobile || Boolean(input.trim()));
-  const rootTarget = isMobile && typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
+  const rootTarget = isMobile
+    ? portalContainer || (typeof document !== 'undefined' ? document.getElementById('root') || document.body : null)
+    : null;
 
   const panel = (
     <motion.div
       ref={panelRef}
       data-glass-skip=""
+      data-mobile-sheet={isMobile ? '' : undefined}
       initial={{ opacity: 0, y: 12, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={NOTION_SPRINGS.actionSheet}
@@ -450,8 +474,8 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         </div>
       )}
 
-      {/* Streaming / result preview */}
-      {(phase === 'streaming' || phase === 'result') && (
+      {/* Streaming / result / partial-error preview */}
+      {(phase === 'streaming' || phase === 'result' || (phase === 'error' && Boolean(result.trim()))) && (
         <div className="notion-ai-preview mb-2 rounded-2xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#262624] shadow-[0_6px_24px_rgba(15,15,15,0.08)] px-3.5 py-2.5 max-h-[34vh] overflow-y-auto">
           {result ? (
             inlineOnly ? (
@@ -490,38 +514,46 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
               <span className="shrink-0 inline-flex items-center gap-1 max-w-[170px] h-7 px-2 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#37352F] dark:text-[#E3E3E0]">
                 <Pilcrow className="w-3 h-3 shrink-0 text-[#8F8E8A]" />
                 <span className="truncate">{session.blockSnippet}</span>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setIncludeBlockChip(false)}
-                  aria-label="移除段落上下文"
-                  className="text-[#8F8E8A] hover:text-inherit ml-0.5"
-                >
-                  <X className="w-3 h-3" />
-                </button>
+                {!isEdit && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setIncludeBlockChip(false)}
+                    aria-label="移除段落上下文"
+                    className="text-[#8F8E8A] hover:text-inherit ml-0.5"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </span>
             )}
           </div>
         )}
 
-        {/* Input Row */}
+        {/* Input Row — keep input mounted during streaming so Escape & iOS keyboard stay alive */}
         <div className="flex items-center gap-2 px-3 py-2.5">
           {!isMobile && (
             <NotionAiAvatar size={22} mood={phase === 'streaming' ? 'writing' : 'idle'} className="shrink-0" />
           )}
-          {phase === 'streaming' ? (
-            <span className="flex-1 notion-shimmer-text text-[15px] font-medium">正在思考并生成…</span>
-          ) : (
+          <div className="relative flex-1 min-w-0 flex items-center">
+            {phase === 'streaming' && (
+              <span className="pointer-events-none absolute inset-0 flex items-center notion-shimmer-text text-[15px] font-medium">
+                正在思考并生成…
+              </span>
+            )}
             <input
               ref={inputRef}
-              value={input}
+              value={phase === 'streaming' ? '' : input}
+              readOnly={phase === 'streaming'}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={onKeyDown}
-              placeholder={placeholder}
+              placeholder={phase === 'streaming' ? '' : placeholder}
               aria-label="AI 指令"
-              className="flex-1 min-w-0 bg-transparent text-[16px] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] focus:outline-none"
+              className={`w-full min-w-0 bg-transparent text-[16px] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] focus:outline-none ${
+                phase === 'streaming' ? 'opacity-0 caret-transparent' : ''
+              }`}
             />
-          )}
+          </div>
         </div>
 
         {/* Bottom Controls Row (Video 01:26-01:36): [ + ] ... [ 自动 ] [ ↑ Blue ] */}
@@ -579,13 +611,24 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
         {error && phase === 'error' && (
           <div className="mx-3 mb-2.5 px-3 py-2 rounded-lg bg-[#EB5757]/10 text-[#EB5757] text-[13px] flex items-center justify-between gap-2">
             <span className="min-w-0 break-words">{error}</span>
-            <button
-              type="button"
-              onClick={() => run(instructionRef.current || input || '继续写作', historyRef.current)}
-              className="shrink-0 font-medium hover:underline"
-            >
-              重试
-            </button>
+            <div className="shrink-0 flex items-center gap-2">
+              {result.trim() && (
+                <button
+                  type="button"
+                  onClick={() => accept(isEdit ? prefer : 'replace')}
+                  className="font-medium text-[#191919] dark:text-[#EBEBEB] hover:underline"
+                >
+                  插入已生成
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => run(instructionRef.current || input || '继续写作', historyRef.current)}
+                className="font-medium hover:underline"
+              >
+                重试
+              </button>
+            </div>
           </div>
         )}
       </div>

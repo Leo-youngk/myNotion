@@ -107,3 +107,54 @@ test('colors are kept losslessly via props.rich while content stays plain markdo
   const content = (again[0] as { content: { styles: { textColor?: string } }[] }).content;
   assert.equal(content[0].styles.textColor, 'red');
 });
+
+test('inline markdown handles bold+italic, balanced URL parentheses, multi-backtick code spans, and escaped brackets', () => {
+  const bi = markdownToInline('***粗斜体***');
+  assert.equal(bi.length, 1);
+  assert.ok(bi[0].type === 'text' && bi[0].styles.bold && bi[0].styles.italic && bi[0].text === '粗斜体');
+
+  const wikiLink = '参考 [函数](https://en.wikipedia.org/wiki/Function_(mathematics)) 说明';
+  assert.equal(roundTrip(wikiLink), wikiLink);
+
+  const multiTick = '代码 ``a ` b`` 保留';
+  assert.equal(roundTrip(multiTick), multiTick);
+
+  const bracketed = '数组 [foo \\[0\\]](https://example.com) 结束';
+  const parsedBracket = markdownToInline(bracketed);
+  const linkNode = parsedBracket.find((n) => n.type === 'link');
+  assert.ok(linkNode && linkNode.type === 'link' && linkNode.href === 'https://example.com');
+  assert.equal(roundTrip(bracketed), bracketed);
+});
+
+test('image previewWidth and toggleable heading props survive BlockNote round-trip', () => {
+  const now = new Date().toISOString();
+  const blocks: Block[] = [
+    {
+      id: 'h1',
+      pageId: 'p',
+      parentBlockId: null,
+      orderKey: 1000,
+      type: 'heading_2',
+      content: '可折叠标题',
+      props: { isToggleable: true },
+      updatedAt: now,
+    },
+    {
+      id: 'img1',
+      pageId: 'p',
+      parentBlockId: null,
+      orderKey: 2000,
+      type: 'image',
+      content: '',
+      props: { url: '/api/attachments/att-1', fileName: 'pic.png', caption: '图注', previewWidth: 420, align: 'center' },
+      updatedAt: now,
+    },
+  ];
+  const bn = blocksToBlockNote(blocks) as unknown as NotionBlock[];
+  const back = blockNoteToBlocks(
+    bn.map((b) => ({ ...b, children: [] })) as unknown as NotionBlock[]
+  );
+  assert.equal(back[0].props.isToggleable, true);
+  assert.equal(back[1].props.previewWidth, 420);
+  assert.equal(back[1].props.align, 'center');
+});

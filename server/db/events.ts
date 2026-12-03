@@ -10,7 +10,7 @@ export class WorkspaceEvents {
   private snapshots = new Map<string, string>();
 
   constructor(db: WorkspaceDatabase) {
-    this.capture(db, new Set(['pages', 'blocks', 'threads', 'agents', 'attachments', 'theme', 'recent']));
+    this.capture(db, new Set(['pages', 'threads', 'agents', 'attachments', 'theme', 'recent']));
   }
 
   append(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, context: EventContext) {
@@ -53,13 +53,6 @@ export class WorkspaceEvents {
         entityId: page.id, revision: page.revision, page,
       }), (page) => ({ type: 'page.deleted', entityId: page.id }));
     }
-    if (fields.has('blocks')) {
-      const revisions = new Map(db.pages.map((page) => [page.id, page.revision]));
-      const event = (block: WorkspaceDatabase['blocks'][number], type: 'block.created' | 'block.updated' | 'block.deleted'): Change => ({
-        type, entityId: block.id, pageId: block.pageId, revision: revisions.get(block.pageId) || 0,
-      });
-      diff('block:', db.blocks, (block, prior) => event(block, prior ? 'block.updated' : 'block.created'), (block) => event(block, 'block.deleted'));
-    }
     if (fields.has('threads')) {
       diff('thread:', db.threads, (thread) => ({ type: 'thread.updated', entityId: thread.id, thread }),
         (thread) => ({ type: 'thread.deleted', entityId: thread.id }));
@@ -77,7 +70,19 @@ export class WorkspaceEvents {
         theme: db.theme, defaultModelRef: db.defaultModelRef, fastModelRef: db.fastModelRef || '',
       } });
     }
-    if (fields.has('recent')) changes.push({ type: 'recent.updated', entityId: 'workspace', recent: db.recent.slice() });
+    if (fields.has('recent')) {
+      const activePages = new Map(db.pages.filter((p) => !p.deletedAt).map((p) => [p.id, p]));
+      const threads = new Map(db.threads.map((t) => [t.id, t]));
+      const hydrated = db.recent.flatMap((r) => {
+        if (r.kind === 'page') {
+          const p = activePages.get(r.targetId);
+          return p ? [{ ...r, title: p.title || '无标题', icon: p.icon }] : [];
+        }
+        const t = threads.get(r.targetId);
+        return t ? [{ ...r, title: t.title || '新对话', icon: null }] : [];
+      }).sort((a, b) => b.lastOpenedAt.localeCompare(a.lastOpenedAt));
+      changes.push({ type: 'recent.updated', entityId: 'workspace', recent: hydrated });
+    }
     return changes;
   }
 }

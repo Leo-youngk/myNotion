@@ -6,6 +6,7 @@ import { RevisionConflictError, type WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { WorkspaceDatabase } from '../db/seed';
 import { getAllowedToolNames } from './agentProfiles';
+import { resolveModelRef } from './providers';
 import { authorizePageTarget, authorizeTool, shouldOfferConfirmation, type ToolIntent } from './toolAuthorization';
 
 class NeedsConfirmationError extends Error {
@@ -31,6 +32,7 @@ interface ToolContext {
   allowedTools?: ReadonlySet<string> | null;
   /** True only when invoked after the user explicitly tapped "确认执行" on a confirmation card. */
   confirmed?: boolean;
+  cancelThread?: (threadId: string) => void;
 }
 
 export interface ToolExecutionResult {
@@ -220,8 +222,14 @@ function operations(input: unknown): BlockOperation[] {
   return records(input, 500).map((op) => {
     const blockId = typeof (op.blockId ?? op.block_id) === 'string' ? String(op.blockId ?? op.block_id) : '';
     switch (op.type) {
-      case 'insert':
-        return { type: 'insert', afterBlockId: typeof (op.afterBlockId ?? op.after_block_id) === 'string' ? String(op.afterBlockId ?? op.after_block_id) : undefined, block: block((op.block || op) as Arguments) };
+      case 'insert': {
+        const rawAfter = op.afterBlockId ?? op.after_block_id;
+        const afterBlockId = rawAfter === null ? null : typeof rawAfter === 'string' ? rawAfter : undefined;
+        const blockSource = (op.block && typeof op.block === 'object' && !Array.isArray(op.block))
+          ? (op.block as Arguments)
+          : ({ ...op, type: op.blockType ?? op.block_type ?? 'paragraph' } as Arguments);
+        return { type: 'insert', afterBlockId, block: block(blockSource) };
+      }
       case 'replace_all': return { type: 'replace_all', blocks: records(op.blocks, 3_000).map(block) };
       case 'reorder': return { type: 'reorder', blockIds: ids(op.blockIds, 3_000) };
       case 'delete':
@@ -459,23 +467,45 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     }
     case 'patch_blocks': {
       const pageId = value(args, 'page_id');
-      const applied = store.applyPageOps(pageId, { baseRevision: revisionOf(args), operations: operations(args.operations), opId, actor: 'ai', summary: typeof args.summary === 'string' ? args.summary : undefined });
+      const baseRevision = revisionOf(args);
+      const current = requirePage(store, pageId);
+      if (current.revision !== baseRevision) throw new RevisionConflictError(current);
+      const parsedOps = operations(args.operations);
+      let knownIds = new Set(current.blocks.map((b) => b.id));
+      for (const op of parsedOps) {
+        if (op.type === 'replace_all') {
+          knownIds = new Set(op.blocks.map((b) => b.id).filter((bid): bid is string => typeof bid === 'string' && bid.length > 0));
+        } else if (op.type === 'insert') {
+          if (op.block.id) knownIds.add(op.block.id);
+        } else if (op.type === 'update') {
+          if (!knownIds.has(op.blockId)) throw new Error('未找到指定内容块 ' + op.blockId);
+        } else if (op.type === 'delete') {
+          if (!knownIds.has(op.blockId)) throw new Error('未找到指定内容块 ' + op.blockId);
+          knownIds.delete(op.blockId);
+        }
+      }
+      const applied = store.applyPageOps(pageId, { baseRevision, operations: parsedOps, opId, actor: 'ai', summary: typeof args.summary === 'string' ? args.summary : undefined });
       return pageResult('已修改「' + applied.page.title + '」', applied.page, applied.previousRevision);
     }
     case 'trash_page':
     case 'batch_trash_pages': {
-      const selected = (name === 'trash_page' ? [args] : records(args.targets)).map((input) => {
-        const page = targetPage(input, 'trash');
+      const targetInputs = name === 'trash_page' ? [args] : records(args.targets);
+      // Validate existence and revisions for every target first so stale revisions throw RevisionConflictError before offering confirmation.
+      for (const input of targetInputs) {
+        const page = requirePage(store, value(input, 'page_id'), false);
         if (page.revision !== revisionOf(input)) throw new RevisionConflictError(page);
-        return page;
-      });
+      }
+      const selected = targetInputs.map((input) => targetPage(input, 'trash'));
       for (const page of selected) store.trashPage(page.id);
       return success('已移入回收站 ' + selected.length + ' 个指定页面', { page_ids: selected.map((page) => page.id) },
         selected.length === 1 ? { pageId: selected[0].id, pageTitle: selected[0].title, previousRevision: selected[0].revision } : {});
     }
     case 'permanently_delete_page': {
-      const page = targetPage(args, 'permanent');
-      store.permanentlyDeletePage(page.id, true, revisionOf(args));
+      const page = requirePage(store, value(args, 'page_id'), true);
+      const rev = revisionOf(args);
+      if (page.revision !== rev) throw new RevisionConflictError(page);
+      targetPage(args, 'permanent');
+      store.permanentlyDeletePage(page.id, true, rev);
       return success('已永久删除「' + page.title + '」', { page_id: page.id }, { pageId: page.id, previousRevision: page.revision });
     }
     case 'empty_trash': {
@@ -530,9 +560,16 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       const threadId = value(args, 'thread_id');
       const scope = args.page_ids ? { mode: 'page' as const, pageIds: ids(args.page_ids) } : undefined;
       scope?.pageIds.forEach((pageId) => requirePage(store, pageId));
+      let modelRef: string | undefined;
+      if (typeof args.model_ref === 'string') {
+        if (args.model_ref !== '' && !resolveModelRef(args.model_ref)) {
+          throw new Error('无效的模型标识 ' + args.model_ref);
+        }
+        modelRef = args.model_ref;
+      }
       const updated = store.updateThread(threadId, {
         title: typeof args.title === 'string' ? args.title : undefined, pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
-        modelRef: typeof args.model_ref === 'string' ? args.model_ref : undefined, scope,
+        modelRef, scope,
       });
       return success('已更新对话', { thread_id: updated.id });
     }
@@ -558,7 +595,10 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
           throw new Error('对话与用户指定的删除范围不匹配');
         }
       }
-      threadIds.forEach((id) => store.deleteThread(id));
+      for (const id of threadIds) {
+        if (id !== context.threadId) context.cancelThread?.(id);
+        store.deleteThread(id);
+      }
       return success('已删除 ' + threadIds.length + ' 条对话', { thread_ids: threadIds });
     }
     case 'list_agents': return success('列出代理', { agents: store.listAgents() });
@@ -630,10 +670,19 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     case 'get_settings':
       return success('读取应用设置', { theme: store.getTheme(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
     case 'update_settings': {
+      if (typeof args.default_model === 'string' && args.default_model !== '' && !resolveModelRef(args.default_model)) {
+        throw new Error('无效的默认模型标识 ' + args.default_model);
+      }
+      if (typeof args.editor_model === 'string' && args.editor_model !== '' && !resolveModelRef(args.editor_model)) {
+        throw new Error('无效的编辑器模型标识 ' + args.editor_model);
+      }
+      if (typeof args.current_model === 'string' && args.current_model !== '' && !resolveModelRef(args.current_model)) {
+        throw new Error('无效的当前对话模型标识 ' + args.current_model);
+      }
       if (args.theme === 'system' || args.theme === 'light' || args.theme === 'dark') store.setTheme(args.theme);
-      if (typeof args.default_model === 'string' && (args.default_model === '' || args.default_model.includes(':'))) store.setDefaultModelRef(args.default_model);
-      if (typeof args.editor_model === 'string' && (args.editor_model === '' || args.editor_model.includes(':'))) store.setFastModelRef(args.editor_model);
-      if (context.threadId && typeof args.current_model === 'string' && args.current_model.includes(':')) store.updateThread(context.threadId, { modelRef: args.current_model });
+      if (typeof args.default_model === 'string') store.setDefaultModelRef(args.default_model);
+      if (typeof args.editor_model === 'string') store.setFastModelRef(args.editor_model);
+      if (context.threadId && typeof args.current_model === 'string' && args.current_model !== '') store.updateThread(context.threadId, { modelRef: args.current_model });
       return success('已更新指定应用设置', { theme: store.getTheme(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
     }
     case 'import_markdown': {
@@ -694,16 +743,18 @@ const reversible = new Set(['create_page', 'duplicate_page', 'trash_page', 'batc
 
 function validatePendingConfirmationTarget(store: WorkspaceStore, name: string, args: Arguments): void {
   if (name === 'trash_page') {
-    requirePage(store, value(args, 'page_id'), false);
-    revisionOf(args);
+    const page = requirePage(store, value(args, 'page_id'), false);
+    if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
   } else if (name === 'batch_trash_pages') {
     for (const input of records(args.targets)) {
-      requirePage(store, value(input, 'page_id'), false);
-      revisionOf(input);
+      const page = requirePage(store, value(input, 'page_id'), false);
+      if (page.revision !== revisionOf(input)) throw new RevisionConflictError(page);
     }
   } else if (name === 'permanently_delete_page') {
-    requirePage(store, value(args, 'page_id'), true);
-    revisionOf(args);
+    const page = requirePage(store, value(args, 'page_id'), true);
+    if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
+  } else if (name === 'empty_trash') {
+    if (store.listTrashedPages().length === 0) throw new Error('回收站已经是空的');
   } else if (name === 'delete_threads') {
     for (const id of ids(args.thread_ids)) {
       if (!store.getThread(id)) throw new Error('对话不存在');
@@ -712,6 +763,9 @@ function validatePendingConfirmationTarget(store: WorkspaceStore, name: string, 
     if (!store.listAgents().some((a) => a.id === value(args, 'agent_id'))) throw new Error('代理不存在');
   } else if (name === 'delete_attachment') {
     parsedAttachment(store, value(args, 'attachment_id'));
+  } else if (name === 'restore_backup') {
+    const att = parsedAttachment(store, value(args, 'attachment_id'));
+    if (!att.extractedText) throw new Error('请指定已上传并解析的有效工作区备份');
   }
 }
 

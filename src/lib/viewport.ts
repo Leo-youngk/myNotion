@@ -78,8 +78,15 @@ export function computeKeyboardState(params: {
   layoutHeight: number;
   isEditableFocused: boolean;
   wasOpen: boolean;
+  blurSettled?: boolean;
 }): { open: boolean; nextRestingHeight: number } {
-  const { restingHeight, visualHeight, layoutHeight, isEditableFocused, wasOpen } = params;
+  const { restingHeight, visualHeight, layoutHeight, isEditableFocused, wasOpen, blurSettled } = params;
+  // Once focus has left editable elements and either the visual viewport matches layoutHeight
+  // (no overlay keyboard remains — e.g. Safari chrome expanded or WebClip truncated height)
+  // or the post-blur settle window elapsed, release keyboardOpen and re-baseline restingHeight.
+  if (!isEditableFocused && wasOpen && (blurSettled || layoutHeight - visualHeight <= 16)) {
+    return { open: false, nextRestingHeight: visualHeight };
+  }
   // Safari can pan the visible rectangle while the keyboard is still covering the same height.
   const covered = Math.max(layoutHeight, restingHeight) - visualHeight;
   const open = (isEditableFocused || wasOpen) && covered > (wasOpen ? 72 : 108);
@@ -178,7 +185,7 @@ export function getViewportRect(): { x: number; y: number; width: number; height
     y: rect?.top ?? 0,
     width: rect?.width || window.innerWidth,
     height: rect?.height || window.innerHeight,
-    safeTop: Math.max(0, computed.effectiveSafeTop - (keyboardOpen ? Math.max(0, window.visualViewport?.offsetTop ?? 0) : 0)),
+    safeTop: computed.effectiveSafeTop,
     safeBottom: keyboardOpen ? 0 : computed.effectiveSafeBottom,
   };
 }
@@ -188,6 +195,10 @@ export function installViewportController(): void {
   const root = document.documentElement;
   const viewport = window.visualViewport;
   let frame = 0;
+  let needsSafeAreaSync = true;
+  let blurAt = 0;
+  let blurTimer1 = 0;
+  let blurTimer2 = 0;
   let restingVvHeight = Math.round(viewport?.height ?? window.innerHeight);
   let width = window.innerWidth;
   const standalone = window.matchMedia('(display-mode: standalone)');
@@ -219,10 +230,14 @@ export function installViewportController(): void {
 
   const update = () => {
     frame = 0;
+    const shouldSyncSafeArea = needsSafeAreaSync;
+    needsSafeAreaSync = false;
+
     const focused = document.activeElement;
     const editable = focused instanceof HTMLElement && (focused.isContentEditable || focused.matches(
       'textarea:not([readonly]), input:not([readonly]):is(:not([type]), [type="text"], [type="search"], [type="email"], [type="url"], [type="tel"], [type="number"], [type="password"])'
     ));
+    if (editable) blurAt = 0;
     const height = Math.round(viewport?.height ?? window.innerHeight);
     const top = Math.max(0, Math.round(viewport?.offsetTop ?? 0));
     const zoomed = Math.abs((viewport?.scale ?? 1) - 1) > 0.02;
@@ -238,12 +253,14 @@ export function installViewportController(): void {
       window.scrollTo(0, 0);
     }
 
+    const blurSettled = !editable && blurAt > 0 && performance.now() - blurAt >= 320;
     const next = computeKeyboardState({
       restingHeight: restingVvHeight,
       visualHeight: height,
       layoutHeight: window.innerHeight,
       isEditableFocused: editable,
       wasOpen: keyboardOpen,
+      blurSettled,
     });
     restingVvHeight = next.nextRestingHeight;
 
@@ -262,15 +279,17 @@ export function installViewportController(): void {
       listeners.forEach((listener) => listener());
     }
 
-    // Re-sync standalone full-screen height after keyboard dismissal (recovers from iOS post-keyboard 62pt shrink).
-    if (!next.open) {
+    // Re-sync standalone full-screen height only when needed (never on every visualViewport scroll frame).
+    if (!next.open && (wasOpen || shouldSyncSafeArea)) {
       syncSafeAreaFallbacks();
       if (wasOpen) {
-        window.setTimeout(() => {
+        window.clearTimeout(blurTimer1);
+        window.clearTimeout(blurTimer2);
+        blurTimer1 = window.setTimeout(() => {
           window.scrollTo(0, 0);
           syncSafeAreaFallbacks();
         }, 160);
-        window.setTimeout(() => {
+        blurTimer2 = window.setTimeout(() => {
           window.scrollTo(0, 0);
           syncSafeAreaFallbacks();
         }, 340);
@@ -283,7 +302,7 @@ export function installViewportController(): void {
   };
 
   const refresh = () => {
-    syncSafeAreaFallbacks();
+    needsSafeAreaSync = true;
     schedule();
   };
 
@@ -302,11 +321,17 @@ export function installViewportController(): void {
   window.addEventListener('pageshow', refresh);
   document.addEventListener('visibilitychange', refresh);
   standalone.addEventListener('change', refresh);
-  document.addEventListener('focusin', schedule);
-  document.addEventListener('focusout', () => {
+  document.addEventListener('focusin', () => {
+    blurAt = 0;
     schedule();
-    window.setTimeout(refresh, 160);
-    window.setTimeout(refresh, 340);
+  });
+  document.addEventListener('focusout', () => {
+    blurAt = performance.now();
+    schedule();
+    window.clearTimeout(blurTimer1);
+    window.clearTimeout(blurTimer2);
+    blurTimer1 = window.setTimeout(refresh, 160);
+    blurTimer2 = window.setTimeout(refresh, 340);
   });
   viewport?.addEventListener('resize', schedule, { passive: true });
   viewport?.addEventListener('scroll', schedule, { passive: true });
@@ -323,25 +348,42 @@ export function installViewportController(): void {
   document.addEventListener('gesturechange', blockGestureZoom, { passive: false });
   document.addEventListener('gestureend', blockGestureZoom, { passive: false });
 
+  // Only attach a non-passive touchmove listener while 2+ fingers are down so single-finger scrolling
+  // stays on the compositor's passive fast path at 120Hz.
+  let pinchBlocking = false;
+  const blockPinchTouchMove = (event: TouchEvent) => {
+    if (event.touches.length > 1 && !isZoomAllowedTarget(event.target)) {
+      event.preventDefault();
+    }
+  };
+  const detachPinchBlocker = (event: TouchEvent) => {
+    if (pinchBlocking && event.touches.length <= 1) {
+      pinchBlocking = false;
+      document.removeEventListener('touchmove', blockPinchTouchMove);
+    }
+  };
   document.addEventListener(
-    'touchmove',
+    'touchstart',
     (event: TouchEvent) => {
-      if (event.touches.length > 1 && !isZoomAllowedTarget(event.target)) {
-        event.preventDefault();
+      if (!pinchBlocking && event.touches.length > 1) {
+        pinchBlocking = true;
+        document.addEventListener('touchmove', blockPinchTouchMove, { passive: false });
       }
     },
-    { passive: false }
+    { passive: true },
   );
+  document.addEventListener('touchend', detachPinchBlocker, { passive: true });
+  document.addEventListener('touchcancel', detachPinchBlocker, { passive: true });
 
   // Also block accidental trackpad pinch-zoom when launched as an installed standalone PWA
   window.addEventListener(
     'wheel',
     (event: WheelEvent) => {
       if (!event.ctrlKey || isZoomAllowedTarget(event.target)) return;
-      const standalone =
+      const isStandalone =
         Boolean((navigator as Navigator & { standalone?: boolean }).standalone) ||
         Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
-      if (standalone) {
+      if (isStandalone) {
         event.preventDefault();
       }
     },

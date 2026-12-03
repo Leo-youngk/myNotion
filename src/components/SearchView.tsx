@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, Search, X } from 'lucide-react';
 import type { RecentItem, SearchResultItem } from '../types/workspace';
 import { api } from '../lib/api';
@@ -44,7 +44,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onOpenThread,
 }) => {
   const [query, setQuery] = useState(initialQuery);
+  const restoredForQueryRef = useRef<string | null>(null);
+  const initialQueryRef = useRef(initialQuery);
   const [indexVersion, setIndexVersion] = useState(0);
+
+  useEffect(() => {
+    setQuery(initialQuery);
+  }, [initialQuery]);
+
   useEffect(() => {
     const refresh = () => setIndexVersion((version) => version + 1);
     window.addEventListener('mynotion:workspace-index', refresh);
@@ -59,13 +66,24 @@ export const SearchView: React.FC<SearchViewProps> = ({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    try {
-      const saved = Number(sessionStorage.getItem('notion_scroll_search') || '0');
-      if (saved > 0) el.scrollTop = saved;
-    } catch {
-      // ignore
+    if (query === initialQueryRef.current && restoredForQueryRef.current !== query) {
+      if (titleMatches.length > 0 || contentMatches.length > 0) {
+        restoredForQueryRef.current = query;
+        try {
+          const saved = Number(sessionStorage.getItem('notion_scroll_search') || '0');
+          if (saved > 0) el.scrollTop = saved;
+        } catch {
+          // ignore
+        }
+      }
     }
-  }, [titleMatches.length, contentMatches.length]);
+  }, [query, titleMatches.length, contentMatches.length, scrollRef]);
+
+  useEffect(() => {
+    if (query !== initialQueryRef.current || filter !== 'all') {
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    }
+  }, [query, filter, scrollRef]);
 
   useEffect(() => {
     onQueryChange(query);
@@ -87,7 +105,10 @@ export const SearchView: React.FC<SearchViewProps> = ({
           setContentMatches(res.contentMatches);
         }
       } catch {
-        // ignore aborted or transient search error
+        if (!cancelled && !controller.signal.aborted) {
+          setTitleMatches([]);
+          setContentMatches([]);
+        }
       } finally {
         if (!cancelled) setSearching(false);
       }

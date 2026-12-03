@@ -44,20 +44,42 @@ export function createLayerMotion(initialProgress = 0): LayerMotion {
 }
 
 export function presentLayer(layer: LayerMotion, presentation: Presentation): Promise<void> {
+  if (layer.progress.get() >= 0.998) {
+    layer.progress.set(1);
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
     animate(layer.progress, 1, {
       ...(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
-      onComplete: () => resolve(),
+      onComplete: done,
+      onStop: done,
     });
   });
 }
 
 export function dismissLayer(layer: LayerMotion, presentation: Presentation): Promise<void> {
+  if (layer.progress.get() <= 0.002) {
+    layer.progress.set(0);
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
     animate(layer.progress, 0, {
       ...(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
       restDelta: 0.002,
-      onComplete: () => resolve(),
+      onComplete: done,
+      onStop: done,
     });
   });
 }
@@ -108,6 +130,8 @@ function useVelocityTracker() {
       if (s.length < 2) return { vx: 0, vy: 0 };
       const a = s[0];
       const b = s[s.length - 1];
+      // If the user paused their finger for >90ms before releasing, flick velocity has decayed to 0.
+      if (performance.now() - b.t > 90) return { vx: 0, vy: 0 };
       const dt = Math.max(16, b.t - a.t);
       return { vx: ((b.x - a.x) / dt) * 1000, vy: ((b.y - a.y) / dt) * 1000 };
     },
@@ -140,9 +164,17 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const dragY = useMotionValue(0);
   const dragShrink = useMotionValue(0);
   const dismissingRef = useRef(false);
+  const mountedRef = useRef(true);
   const tracker = useVelocityTracker();
   const onGestureDismissedRef = useRef(onGestureDismissed);
   onGestureDismissedRef.current = onGestureDismissed;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const computeGeometry = () => {
     const vp = getViewportRect();
@@ -173,7 +205,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       geometryRef.current = computeGeometry();
     };
     update();
-    if (!root || presentation !== 'modal') return;
+    if (!root) return;
     const observer = new ResizeObserver(update);
     observer.observe(root);
     return () => observer.disconnect();
@@ -181,7 +213,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   }, [presentation, origin]);
 
   useEffect(() => {
-    if (animateIn && progress.get() < 1) void presentLayer(layer, presentation);
+    if (animateIn && isTop && progress.get() < 1) void presentLayer(layer, presentation);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -229,10 +261,12 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   const onPushTouchStart = (e: React.TouchEvent) => {
     if (edgeRef.current?.active) onPushTouchEnd();
     if (presentation !== 'push' || !isTop || dismissingRef.current || e.touches.length !== 1) return;
+    geometryRef.current = computeGeometry();
     const t = e.touches[0];
+    const targetEl = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement;
     if (
       t.clientX > EDGE_ZONE_PX ||
-      (e.target as Element).closest('input, textarea, [contenteditable], table, pre, [draggable="true"]')
+      targetEl?.closest('input, textarea, [contenteditable], table, pre, [draggable="true"]')
     ) {
       edgeRef.current = null;
       return;
@@ -272,11 +306,18 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     const shouldDismiss = vx > 460 || (travelled > 0.32 && vx > -220);
     if (shouldDismiss) {
       dismissingRef.current = true;
+      let fired = false;
+      const done = () => {
+        if (fired || !mountedRef.current) return;
+        fired = true;
+        onGestureDismissedRef.current();
+      };
       animate(progress, 0, {
         ...NOTION_SPRINGS.iosPush,
         velocity: -vx / vw,
         restDelta: 0.002,
-        onComplete: () => onGestureDismissedRef.current(),
+        onComplete: done,
+        onStop: done,
       });
     } else {
       animate(progress, 1, { ...NOTION_SPRINGS.iosSnapBack, velocity: -vx / vw });
@@ -295,11 +336,18 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     const vh = geometryRef.current!.vh;
     if (vy > 520 || (pulled > 92 && vy > -200)) {
       dismissingRef.current = true;
+      let fired = false;
+      const done = () => {
+        if (fired || !mountedRef.current) return;
+        fired = true;
+        onGestureDismissedRef.current();
+      };
       animate(progress, 0, {
         ...NOTION_SPRINGS.iosZoom,
         velocity: -Math.max(0, vy) / vh,
         restDelta: 0.002,
-        onComplete: () => onGestureDismissedRef.current(),
+        onComplete: done,
+        onStop: done,
       });
     } else {
       animate(dragX, 0, NOTION_SPRINGS.iosZoomSnapBack);
@@ -344,7 +392,9 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     },
     onTouchEnd: settlePull,
     onTouchCancel: () => {
+      const wasActive = Boolean(pullRef.current?.active);
       pullRef.current = null;
+      if (!wasActive || dismissingRef.current || !isTop) return;
       animate(dragX, 0, NOTION_SPRINGS.iosZoomSnapBack);
       animate(dragY, 0, NOTION_SPRINGS.iosZoomSnapBack);
       animate(dragShrink, 0, NOTION_SPRINGS.iosZoomSnapBack);
@@ -403,7 +453,9 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       onTouchMove={onPushTouchMove}
       onTouchEnd={onPushTouchEnd}
       onTouchCancel={() => {
+        const wasActive = Boolean(edgeRef.current?.active);
         edgeRef.current = null;
+        if (!wasActive || dismissingRef.current || !isTop) return;
         animate(progress, 1, NOTION_SPRINGS.iosSnapBack);
       }}
       style={{ zIndex, height: '100%', x: pushX, scale: pushScale }}

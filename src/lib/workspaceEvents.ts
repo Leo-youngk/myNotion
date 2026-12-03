@@ -21,7 +21,7 @@ export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEv
         next.recent = next.recent.filter((item) => item.kind !== 'page' || item.targetId !== page.id);
       } else {
         next.pages = upsert(next.pages, page).sort((a, b) => a.orderKey - b.orderKey || a.createdAt.localeCompare(b.createdAt));
-        if (event.type === 'page.restored') next.trashedPages = next.trashedPages.filter((item) => item.id !== page.id);
+        next.trashedPages = next.trashedPages.filter((item) => item.id !== page.id);
         if (current && (current.title !== page.title || current.icon !== page.icon)) {
           next.recent = next.recent.map((item) => item.kind === 'page' && item.targetId === page.id ? { ...item, title: page.title || '无标题', icon: page.icon } : item);
         }
@@ -45,7 +45,16 @@ export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEv
     } else if (event.type === 'settings.updated') {
       Object.assign(next, event.settings);
     } else if (event.type === 'recent.updated') {
-      next.recent = event.recent;
+      const activePages = new Map(next.pages.map((p) => [p.id, p]));
+      const activeThreads = new Map(next.threads.map((t) => [t.id, t]));
+      next.recent = event.recent.flatMap((item) => {
+        if (item.kind === 'page') {
+          const p = activePages.get(item.targetId);
+          return p ? [{ ...item, title: p.title || '无标题', icon: p.icon }] : [];
+        }
+        const t = activeThreads.get(item.targetId);
+        return t ? [{ ...item, title: t.title || '新对话' }] : [];
+      });
     }
   }
   return next;

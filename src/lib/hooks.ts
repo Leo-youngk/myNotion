@@ -78,7 +78,7 @@ export function lazyWithReload<T extends ComponentType<any>>(factory: () => Prom
         } catch {
           // ignore
         }
-        if (Date.now() - last > 30_000) {
+        if (navigator.onLine !== false && Date.now() - last > 30_000) {
           try {
             sessionStorage.setItem(RELOAD_FLAG, String(Date.now()));
           } catch {

@@ -20,7 +20,8 @@ import { AiInlinePanel, type AiSession, type AiTarget } from './AiInlinePanel';
 import { MobileEditorToolbar } from './MobileEditorToolbar';
 import { blockNoteToBlocks, blocksToBlockNote, fingerprintBlocks } from './convert';
 import { consumeBlockNavigation, getRegisteredPages, INSERT_MARKDOWN_EVENT, OPEN_BLOCK_EVENT } from './pagesRegistry';
-import { notionSchema, type NotionBlock, type NotionEditor as Editor } from './schema';
+import { canonicalEqual, editableBlock, mergePageContent } from '../lib/pageMerge';
+import { notionSchema, type NotionBlock, type NotionEditor as Editor, type NotionPartialBlock } from './schema';
 
 export type EditorBlocks = ReturnType<typeof blockNoteToBlocks>;
 
@@ -50,11 +51,45 @@ interface NotionEditorProps {
   /** Read lazily so typing the page title doesn't re-render the editor. */
   getPageTitle: () => string;
   initialBlocks: Block[];
+  editable?: boolean;
+  portalContainer?: HTMLElement | null;
   onBlocksChange: (blocks: EditorBlocks) => void;
   onCreateSubpage: () => void;
   onNotify: (msg: string) => void;
   onFocusChange?: (focused: boolean) => void;
   onCompositionSettled?: () => void;
+}
+
+const TEXT_PROP_DEFAULTS = {
+  textColor: 'default',
+  backgroundColor: 'default',
+  textAlignment: 'left',
+} as const;
+
+function withBlockNoteDefaults(block: NotionPartialBlock): NotionPartialBlock {
+  const b = block as unknown as { type?: string; props?: Record<string, unknown> };
+  const props = b.props || {};
+  switch (b.type) {
+    case 'paragraph':
+    case 'bulletListItem':
+    case 'numberedListItem':
+    case 'toggleListItem':
+    case 'quote':
+      return { ...block, props: { ...TEXT_PROP_DEFAULTS, ...props } } as NotionPartialBlock;
+    case 'heading':
+      return { ...block, props: { ...TEXT_PROP_DEFAULTS, isToggleable: false, ...props } } as NotionPartialBlock;
+    case 'checkListItem':
+      return { ...block, props: { ...TEXT_PROP_DEFAULTS, checked: false, ...props } } as NotionPartialBlock;
+    case 'callout':
+      return { ...block, props: { icon: '💡', textColor: 'default', backgroundColor: 'default', ...props } } as NotionPartialBlock;
+    case 'image':
+      return {
+        ...block,
+        props: { backgroundColor: 'default', textAlignment: 'left', url: '', caption: '', name: '', ...props },
+      } as NotionPartialBlock;
+    default:
+      return block;
+  }
 }
 
 function useIsDark(): boolean {
@@ -119,14 +154,34 @@ const AiToolbarButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
 };
 
 const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
-  ({ pageId, getPageTitle, initialBlocks, onBlocksChange, onCreateSubpage, onNotify, onFocusChange, onCompositionSettled }, ref) => {
+  (
+    {
+      pageId,
+      getPageTitle,
+      initialBlocks,
+      editable = true,
+      portalContainer = null,
+      onBlocksChange,
+      onCreateSubpage,
+      onNotify,
+      onFocusChange,
+      onCompositionSettled,
+    },
+    ref
+  ) => {
     const isDark = useIsDark();
     const isMobile = useIsMobile();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const lastFingerprintRef = useRef<string>('');
+    const lastEmittedBlocksRef = useRef<EditorBlocks>([]);
     const changeTimerRef = useRef<number | null>(null);
+    const compositionEndRafRef = useRef<number | null>(null);
     const onBlocksChangeRef = useRef(onBlocksChange);
     onBlocksChangeRef.current = onBlocksChange;
+    const onFocusChangeRef = useRef(onFocusChange);
+    onFocusChangeRef.current = onFocusChange;
+    const editableRef = useRef(editable);
+    editableRef.current = editable;
     const [aiSession, setAiSession] = useState<AiSession | null>(null);
     const [isFocused, setIsFocused] = useState(false);
     const sessionCounter = useRef(0);
@@ -160,32 +215,58 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
 
     // Baseline fingerprint so the initial render doesn't trigger a save.
     useEffect(() => {
-      lastFingerprintRef.current = fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[]));
+      const initial = blockNoteToBlocks(editor.document as NotionBlock[]);
+      lastEmittedBlocksRef.current = initial;
+      lastFingerprintRef.current = fingerprintBlocks(initial);
     }, [editor]);
+
+    // Close inline AI and reset focus state if the page becomes read-only (e.g. moved to trash).
+    useEffect(() => {
+      if (!editable) {
+        setAiSession(null);
+        setSelectionHighlight(null);
+        setIsFocused(false);
+      }
+    }, [editable]);
+
+    // Keep parent edit mode active while inline AI sheet is open so mobile reading dock stays hidden.
+    const effectiveActive = editable && (isFocused || Boolean(aiSession));
+    useEffect(() => {
+      onFocusChangeRef.current?.(effectiveActive);
+    }, [effectiveActive]);
 
     const pendingRemote = useRef<Block[] | null>(null);
     const applyingRemote = useRef(false);
-    const emitChange = useCallback(() => {
-      if (changeTimerRef.current) {
-        window.clearTimeout(changeTimerRef.current);
-        changeTimerRef.current = null;
-      }
-      const blocks = blockNoteToBlocks(editor.document as NotionBlock[]);
-      const fp = fingerprintBlocks(blocks);
-      if (fp === lastFingerprintRef.current) return;
-      lastFingerprintRef.current = fp;
-      onBlocksChangeRef.current(blocks);
-    }, [editor]);
+    const emitChange = useCallback(
+      (force = false) => {
+        if (changeTimerRef.current) {
+          window.clearTimeout(changeTimerRef.current);
+          changeTimerRef.current = null;
+        }
+        if (!force && editor.prosemirrorView.composing) return;
+        const blocks = blockNoteToBlocks(editor.document as NotionBlock[]);
+        const fp = fingerprintBlocks(blocks);
+        if (fp === lastFingerprintRef.current) return;
+        lastFingerprintRef.current = fp;
+        lastEmittedBlocksRef.current = blocks;
+        onBlocksChangeRef.current(blocks);
+      },
+      [editor]
+    );
 
     const handleChange = useCallback(() => {
-      if (applyingRemote.current || editor.prosemirrorView.composing || changeTimerRef.current) return;
-      changeTimerRef.current = window.setTimeout(emitChange, 85);
+      if (!editableRef.current || applyingRemote.current || editor.prosemirrorView.composing || changeTimerRef.current) return;
+      changeTimerRef.current = window.setTimeout(() => emitChange(), 85);
     }, [editor, emitChange]);
 
     useEffect(
       () => () => {
-        // Flush on unmount so navigating away never drops the last keystrokes.
-        if (changeTimerRef.current) emitChange();
+        if (compositionEndRafRef.current !== null) {
+          cancelAnimationFrame(compositionEndRafRef.current);
+          compositionEndRafRef.current = null;
+        }
+        // Always flush un-emitted edits on unmount so navigating away never drops the last keystrokes.
+        if (editableRef.current) emitChange(true);
         setSelectionHighlight(null);
       },
       [emitChange]
@@ -254,6 +335,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
 
     const openAi = useCallback(
       (forceWrite = false, restoreFocus = true, autoPrompt?: string) => {
+        if (!editableRef.current) return;
         focusOnCloseRef.current = restoreFocus;
         const view = editor.prosemirrorView;
         if (!view) return;
@@ -262,41 +344,52 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         let session: AiSession;
         const id = ++sessionCounter.current;
 
+        let editTarget: AiTarget | null = null;
+        let editBlocks: NotionBlock[] = [];
+        let editRange: Range | null = null;
+
         if (!sel.empty && !forceWrite) {
           const selection = editor.getSelection();
-          const blocks = selection?.blocks || [cursorBlock];
+          editBlocks = (selection?.blocks || [cursorBlock]) as NotionBlock[];
           const domSel = window.getSelection();
-          const range = domSel && domSel.rangeCount > 0 ? domSel.getRangeAt(0).cloneRange() : null;
-          let target: AiTarget;
-          if (blocks.length <= 1) {
-            target = {
+          editRange = domSel && domSel.rangeCount > 0 ? domSel.getRangeAt(0).cloneRange() : null;
+          const inlineText = view.state.doc.textBetween(sel.from, sel.to, '\n');
+          const isNodeSelection = 'node' in sel && Boolean((sel as { node?: unknown }).node);
+          if (editBlocks.length <= 1 && !isNodeSelection && inlineText.trim().length > 0) {
+            editTarget = {
               kind: 'inline',
-              blockId: blocks[0].id,
+              blockId: editBlocks[0].id,
               from: sel.from,
               to: sel.to,
-              text: view.state.doc.textBetween(sel.from, sel.to, '\n'),
+              text: inlineText,
             };
           } else {
-            target = {
-              kind: 'blocks',
-              blockIds: blocks.map((b) => b.id),
-              text: editor.blocksToMarkdownLossy(blocks),
-            };
+            const blocksMd = editor.blocksToMarkdownLossy(editBlocks);
+            if (blocksMd.trim().length > 0) {
+              editTarget = {
+                kind: 'blocks',
+                blockIds: editBlocks.map((b) => b.id),
+                text: blocksMd,
+              };
+            }
           }
-          const first = blocks[0].id;
-          const last = blocks[blocks.length - 1].id;
+        }
+
+        if (editTarget) {
+          const first = editBlocks[0].id;
+          const last = editBlocks[editBlocks.length - 1].id;
           const ctx = contextAround(first, last, false);
-          const snippet = target.text.replace(/\s+/g, ' ').trim().slice(0, 42);
+          const snippet = editTarget.text.replace(/\s+/g, ' ').trim().slice(0, 42);
           session = {
             id,
             mode: 'edit',
-            target,
+            target: editTarget,
             top: anchorTop(editor.getSelectionBoundingBox() || blockRect(last)),
             blockSnippet: snippet || undefined,
             autoPrompt,
             ...ctx,
           };
-          setSelectionHighlight(range);
+          setSelectionHighlight(editRange);
         } else {
           const isEmpty =
             Array.isArray(cursorBlock.content) &&
@@ -324,7 +417,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       setAiSession(null);
       setSelectionHighlight(null);
       // Only return focus when AI was opened while typing; on iPhone this would otherwise pop the keyboard.
-      if (focusOnCloseRef.current) requestAnimationFrame(() => editor.focus());
+      if (focusOnCloseRef.current && editableRef.current) requestAnimationFrame(() => editor.focus());
       else (document.activeElement as HTMLElement | null)?.blur();
     }, [editor]);
 
@@ -348,13 +441,22 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         pendingRemote.current = blocks;
         return;
       }
+      if (changeTimerRef.current) {
+        window.clearTimeout(changeTimerRef.current);
+        changeTimerRef.current = null;
+      }
       const next = blocksToBlockNote(blocks) as NotionBlock[];
-      const flatten = (nodes: readonly NotionBlock[], parent: string | null = null): { block: NotionBlock; parent: string | null }[] =>
-        nodes.flatMap((node) => [{ block: node, parent }, ...flatten(node.children as NotionBlock[], node.id)]);
+      const flatten = (nodes: readonly NotionBlock[] | undefined, parent: string | null = null): { block: NotionBlock; parent: string | null }[] =>
+        (Array.isArray(nodes) ? nodes : []).flatMap((node) => [
+          { block: node, parent },
+          ...flatten(node.children as NotionBlock[] | undefined, node.id),
+        ]);
       const current = flatten(editor.document as NotionBlock[]);
       const incoming = flatten(next);
       const sameTree = incoming.length === current.length
         && incoming.every((item, index) => item.block.id === current[index].block.id && item.parent === current[index].parent);
+      const currentWs = sameTree ? blockNoteToBlocks(editor.document as NotionBlock[]) : [];
+      const incomingById = sameTree ? new Map(blocks.map((b) => [b.id, editableBlock(b)])) : null;
       const cursor = editor.isFocused() ? editor.getTextCursorPosition().block : null;
       applyingRemote.current = true;
       try {
@@ -362,9 +464,12 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           if (sameTree) {
             transaction.setMeta('addToHistory', false);
             incoming.forEach(({ block }, index) => {
-              const { children, ...fields } = block;
-              const { children: oldChildren, ...previous } = current[index].block;
-              if (JSON.stringify(fields) !== JSON.stringify(previous)) editor.updateBlock(block.id, fields);
+              const curWs = currentWs[index];
+              const incWs = incomingById?.get(block.id);
+              if (curWs && incWs && canonicalEqual(curWs, incWs)) return;
+              const { children, ...fields } = withBlockNoteDefaults(block as NotionPartialBlock) as Record<string, unknown>;
+              void children;
+              editor.updateBlock(block.id, fields as NotionPartialBlock);
             });
           } else {
             transaction.setMeta('addToHistory', false);
@@ -372,7 +477,9 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             if (cursor && editor.getBlock(cursor.id)) editor.setTextCursorPosition(cursor.id, 'start');
           }
         });
-        lastFingerprintRef.current = fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[]));
+        const applied = blockNoteToBlocks(editor.document as NotionBlock[]);
+        lastEmittedBlocksRef.current = applied;
+        lastFingerprintRef.current = fingerprintBlocks(applied);
       } finally {
         applyingRemote.current = false;
       }
@@ -384,9 +491,10 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         replaceContent,
         isComposing: () => editor.prosemirrorView.composing,
         flush: () => {
-          if (!editor.prosemirrorView.composing && changeTimerRef.current) emitChange();
+          if (editableRef.current && !editor.prosemirrorView.composing) emitChange();
         },
         openAi: (autoPrompt?: string) => {
+          if (!editableRef.current) return;
           const wasFocused = editor.isFocused();
           if (!wasFocused) {
             // Reading mode: put the cursor at the end of the document so AI writes there.
@@ -395,8 +503,11 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           }
           openAi(false, wasFocused, autoPrompt);
         },
-        focus: () => editor.focus(),
+        focus: () => {
+          if (editableRef.current) editor.focus();
+        },
         undo: () => {
+          if (!editableRef.current) return;
           try {
             editor.undo();
           } catch {
@@ -404,6 +515,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           }
         },
         redo: () => {
+          if (!editableRef.current) return;
           try {
             editor.redo();
           } catch {
@@ -441,19 +553,20 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     // "Insert into page" from the AI chat: drop parsed markdown after the cursor block (or at the end).
     useEffect(() => {
       const onInsert = (e: Event) => {
+        if (!editableRef.current) return;
         const detail = (e as CustomEvent<{ pageId: string; markdown: string; handled: boolean }>).detail;
         if (!detail || detail.pageId !== pageId || detail.handled) return;
         const blocks = editor.tryParseMarkdownToBlocks(detail.markdown);
         if (blocks.length === 0) return;
-        let ref = editor.document[editor.document.length - 1];
+        let refBlock = editor.document[editor.document.length - 1];
         try {
-          if (editor.isFocused()) ref = editor.getTextCursorPosition().block;
+          if (editor.isFocused()) refBlock = editor.getTextCursorPosition().block;
         } catch {
           // no cursor yet
         }
-        const isEmptyPara = ref && ref.type === 'paragraph' && Array.isArray(ref.content) && ref.content.length === 0;
-        if (isEmptyPara) editor.replaceBlocks([ref], blocks);
-        else editor.insertBlocks(blocks, ref, 'after');
+        const isEmptyPara = refBlock && refBlock.type === 'paragraph' && Array.isArray(refBlock.content) && refBlock.content.length === 0;
+        if (isEmptyPara) editor.replaceBlocks([refBlock], blocks);
+        else editor.insertBlocks(blocks, refBlock, 'after');
         detail.handled = true;
       };
       window.addEventListener(INSERT_MARKDOWN_EVENT, onInsert);
@@ -462,7 +575,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
 
     // Space on an empty line or Ctrl/⌘+J opens AI, like Notion.
     const onKeyDownCapture = (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (aiSession) return;
+      if (!editable || aiSession) return;
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
         e.preventDefault();
@@ -471,6 +584,9 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         return;
       }
       if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        if (!editor.isFocused()) return;
+        const target = e.target;
+        if (!(target instanceof Element) || !target.closest('.ProseMirror')) return;
         const view = editor.prosemirrorView;
         if (!view || !view.state.selection.empty) return;
         const block = editor.getTextCursorPosition().block;
@@ -570,11 +686,28 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       <div
         ref={wrapperRef}
         onCompositionEnd={() => {
-          requestAnimationFrame(() => {
+          if (compositionEndRafRef.current !== null) cancelAnimationFrame(compositionEndRafRef.current);
+          compositionEndRafRef.current = requestAnimationFrame(() => {
+            compositionEndRafRef.current = null;
             if (pendingRemote.current) {
               const server = pendingRemote.current;
               pendingRemote.current = null;
-              if (fingerprintBlocks(blockNoteToBlocks(editor.document as NotionBlock[])) === lastFingerprintRef.current) replaceContent(server);
+              const localBlocks = blockNoteToBlocks(editor.document as NotionBlock[]);
+              if (fingerprintBlocks(localBlocks) === lastFingerprintRef.current) {
+                replaceContent(server);
+              } else {
+                const merged = mergePageContent(
+                  { title: '', blocks: lastEmittedBlocksRef.current },
+                  { title: '', blocks: localBlocks },
+                  { title: '', blocks: server.map(editableBlock) }
+                );
+                if (merged) {
+                  const now = new Date().toISOString();
+                  replaceContent(merged.blocks.map((b, i) => ({ ...b, pageId, orderKey: (i + 1) * 1000, updatedAt: now })));
+                  // Ensure the merged local+remote blocks are emitted to PageSync.
+                  lastFingerprintRef.current = '';
+                }
+              }
             }
             emitChange();
             onCompositionSettled?.();
@@ -583,46 +716,45 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         className="notion-editor relative"
         onKeyDownCapture={onKeyDownCapture}
         onFocusCapture={() => {
-          setIsFocused(true);
-          onFocusChange?.(true);
+          if (editable) setIsFocused(true);
         }}
         onBlurCapture={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
             setIsFocused(false);
-            onFocusChange?.(false);
           }
         }}
       >
         <BlockNoteView
           editor={editor}
+          editable={editable}
           theme={isDark ? 'dark' : 'light'}
           onChange={handleChange}
           formattingToolbar={false}
           slashMenu={false}
           // Notion iOS shows no drag handle beside blocks; on touch, blocks move with the toolbar's up/down buttons.
-          sideMenu={!isMobile}
-          tableHandles={!isMobile}
+          sideMenu={editable && !isMobile}
+          tableHandles={editable && !isMobile}
           data-mynotion-editor=""
         >
-          <FormattingToolbarController formattingToolbar={aiSession || isMobile ? HiddenToolbar : formattingToolbar} />
+          <FormattingToolbarController formattingToolbar={!editable || aiSession || isMobile ? HiddenToolbar : formattingToolbar} />
           <SuggestionMenuController triggerCharacter="/" getItems={getSlashItems} />
           <SuggestionMenuController triggerCharacter="@" getItems={getMentionItems} />
         </BlockNoteView>
 
-        {isMobile && isFocused && !aiSession && (
+        {editable && isMobile && isFocused && !aiSession && (
           <MobileEditorToolbar
             editor={editor}
+            portalContainer={portalContainer}
             onOpenAi={(autoPrompt) => openAi(false, true, autoPrompt)}
             onCreateSubpage={onCreateSubpage}
             onDismissKeyboard={() => {
               (document.activeElement as HTMLElement | null)?.blur();
               setIsFocused(false);
-              onFocusChange?.(false);
             }}
           />
         )}
 
-        {aiSession && (
+        {editable && aiSession && (
           <AiInlinePanel
             key={aiSession.id}
             session={aiSession}
@@ -630,6 +762,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             pageTitle={getPageTitle()}
             sessionKey={pageId}
             isMobile={isMobile}
+            portalContainer={portalContainer}
             onClose={closeAi}
             onApplied={onNotify}
           />

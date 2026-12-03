@@ -26,7 +26,7 @@ export const LoginScreen: React.FC<{ onSuccess: () => void }> = ({ onSuccess }) 
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex flex-col items-center justify-center px-8 bg-[#FFFFFF] dark:bg-[#191919] text-[#37352F] dark:text-[#E6E6E4]"
+      className="absolute inset-0 z-[100] flex flex-col items-center justify-center px-8 bg-[#FFFFFF] dark:bg-[#191919] text-[#37352F] dark:text-[#E6E6E4]"
       style={{ paddingTop: 'var(--safe-top)', paddingBottom: 'var(--safe-bottom)' }}
     >
       <form onSubmit={submit} className="w-full max-w-[320px] flex flex-col items-center">

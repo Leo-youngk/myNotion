@@ -19,6 +19,7 @@ import type {
   RecentItem,
   SearchResultItem,
   ThemePreference,
+  ToolReceipt,
 } from '../../src/types/workspace';
 import {
   applyBlockOperations,
@@ -146,7 +147,7 @@ export class WorkspaceStore {
       this.flush();
       return result;
     } catch (error) {
-      if (this.dirty.size) this.restoreCommitted(memoryBackup);
+      this.restoreCommitted(memoryBackup);
       throw error;
     } finally {
       this.depth = 0;
@@ -288,14 +289,77 @@ export class WorkspaceStore {
 
   replaceDatabase(db: WorkspaceDatabase, preserveThreadId?: string): void {
     if (!db || !Array.isArray(db.pages) || !Array.isArray(db.blocks)) throw new Error('备份数据格式无效');
+    const seed = createSeedDatabase();
+    const cloned = structuredClone(db);
+    const arrayField = <T>(val: T[] | undefined): T[] => (Array.isArray(val) ? val : []);
+    const pages = arrayField(cloned.pages);
+    const blocks = arrayField(cloned.blocks);
+    const revisions = arrayField(cloned.revisions);
+    let threads = arrayField(cloned.threads);
+    let messages = arrayField(cloned.messages);
+    const agents = arrayField(cloned.agents);
+    const attachments = arrayField(cloned.attachments);
+    const recent = arrayField(cloned.recent);
+
+    const assertNonEmptyIds = (items: Array<{ id?: unknown }>, label: string) => {
+      for (const item of items) {
+        if (!item || typeof item.id !== 'string' || !item.id.trim()) {
+          throw new Error(`备份包含无效的 ${label} ID`);
+        }
+      }
+    };
+    assertNonEmptyIds(pages, 'page');
+    assertNonEmptyIds(blocks, 'block');
+    assertNonEmptyIds(revisions, 'revision');
+    assertNonEmptyIds(threads, 'thread');
+    assertNonEmptyIds(messages, 'message');
+    assertNonEmptyIds(agents, 'agent');
+    assertNonEmptyIds(attachments, 'attachment');
+
     const previous = this.db;
+    const keptBlobPaths = new Set(attachments.map((a) => a.storagePath));
+    const orphanedBlobs = previous.attachments
+      .map((a) => a.storagePath)
+      .filter((path) => path && !keptBlobPaths.has(path));
+    const pendingBlobDeletes = [...new Set([...(previous.pendingBlobDeletes || []), ...orphanedBlobs])];
+
+    let aiRuns: AiRunSnapshot[] = [];
+    if (preserveThreadId) {
+      const keptThread = previous.threads.find((t) => t.id === preserveThreadId);
+      if (keptThread) {
+        threads = [keptThread, ...threads.filter((t) => t.id !== preserveThreadId)];
+        messages = [
+          ...messages.filter((m) => m.threadId !== preserveThreadId),
+          ...previous.messages.filter((m) => m.threadId === preserveThreadId),
+        ];
+        aiRuns = (previous.aiRuns || []).filter((r) => r.threadId === preserveThreadId);
+      }
+    }
+
     this.db = {
-      ...createSeedDatabase(), ...structuredClone(db), aiRuns: [], appliedOps: {},
-      eventCursor: previous.eventCursor || 0, workspaceEvents: previous.workspaceEvents || [],
+      ...seed,
+      theme: cloned.theme === 'light' || cloned.theme === 'dark' || cloned.theme === 'system' ? cloned.theme : previous.theme,
+      defaultModelRef: typeof cloned.defaultModelRef === 'string' ? cloned.defaultModelRef : previous.defaultModelRef,
+      fastModelRef: typeof cloned.fastModelRef === 'string' ? cloned.fastModelRef : previous.fastModelRef,
+      pages,
+      blocks,
+      revisions,
+      threads,
+      messages,
+      agents,
+      attachments,
+      recent,
+      aiRuns,
+      appliedOps: {},
+      toolOperations: {},
+      providerVault: previous.providerVault,
+      pendingBlobDeletes,
+      eventCursor: previous.eventCursor || 0,
+      workspaceEvents: previous.workspaceEvents || [],
     };
     this.ensureBuiltInAgents();
     this.invalidateIndexes();
-    this.persist(...Object.keys(this.db) as WorkspaceField[]);
+    this.persist(...(Object.keys(this.db) as WorkspaceField[]));
   }
 
   private nextId(prefix: string): string {
@@ -503,12 +567,23 @@ export class WorkspaceStore {
     });
 
     if (input.opId) {
-      this.db.appliedOps = { ...this.db.appliedOps, [input.opId]: { pageId: id, revision: 1, createdAt: now } };
+      this.recordAppliedOp(input.opId, { pageId: id, revision: 1, createdAt: now });
     }
 
     this.touchRecent('page', id);
     this.persist('pages', 'blocks', 'revisions', 'appliedOps');
     return this.getPage(id)!;
+  }
+
+  private recordAppliedOp(opId: string, entry: { pageId: string; revision: number; createdAt: string; fingerprint?: string }) {
+    const next = { ...this.db.appliedOps, [opId]: entry };
+    const entries = Object.entries(next);
+    if (entries.length > 500) {
+      entries.sort((a, b) => b[1].createdAt.localeCompare(a[1].createdAt));
+      this.db.appliedOps = Object.fromEntries(entries.slice(0, 500));
+    } else {
+      this.db.appliedOps = next;
+    }
   }
 
   duplicatePage(pageId: string, title?: string, actor: 'user' | 'ai' = 'user', opId?: string): PageWithBlocks {
@@ -558,6 +633,11 @@ export class WorkspaceStore {
     if (!page) throw new PageUnavailableError();
     if (patch.baseRevision !== undefined && patch.baseRevision !== page.revision) throw new RevisionConflictError(this.getPage(pageId)!);
 
+    if (patch.title !== undefined) page.title = patch.title;
+    if (patch.icon !== undefined) page.icon = patch.icon;
+    if (patch.coverKey !== undefined) page.coverKey = patch.coverKey;
+    if (patch.favorite !== undefined) page.favorite = patch.favorite;
+
     if (patch.parentId !== undefined && patch.parentId !== page.parentId) {
       if (patch.parentId !== null && !this.db.pages.some((p) => p.id === patch.parentId && !p.deletedAt)) throw new Error('目标父页面不存在');
       if (wouldCreateCycle(this.db.pages, pageId, patch.parentId)) throw new Error('不能将页面移动到自身或其子页面下');
@@ -570,10 +650,6 @@ export class WorkspaceStore {
       }
       if (patch.parentId) this.addSubpageLink(patch.parentId, page, patch.actor);
     }
-    if (patch.title !== undefined) page.title = patch.title;
-    if (patch.icon !== undefined) page.icon = patch.icon;
-    if (patch.coverKey !== undefined) page.coverKey = patch.coverKey;
-    if (patch.favorite !== undefined) page.favorite = patch.favorite;
 
     const now = new Date().toISOString();
     page.revision += 1;
@@ -656,7 +732,7 @@ export class WorkspaceStore {
     }
 
     if (input.opId) {
-      this.db.appliedOps = { ...this.db.appliedOps, [input.opId]: { pageId, revision: page.revision, createdAt: now, fingerprint } };
+      this.recordAppliedOp(input.opId, { pageId, revision: page.revision, createdAt: now, fingerprint });
     }
 
     this.persist('pages', 'blocks', 'revisions', 'appliedOps');
@@ -802,6 +878,7 @@ export class WorkspaceStore {
     scope: ContextScope;
     linkedPageId?: string | null;
   }): ChatThread {
+    if (!this.depth) return this.atomic(() => this.createThread(input));
     const now = new Date().toISOString();
     const thread: ChatThread = {
       id: input.id || this.nextId('thread'),
@@ -817,7 +894,6 @@ export class WorkspaceStore {
       updatedAt: now,
     };
     this.db.threads.unshift(thread);
-    this.persist('threads');
     this.touchRecent('thread', thread.id);
     this.persist('threads');
     return thread;
@@ -843,11 +919,18 @@ export class WorkspaceStore {
   }
 
   deleteThread(threadId: string): void {
+    if (!this.depth) return this.atomic(() => this.deleteThread(threadId));
+    const deletedRunIds = new Set((this.db.aiRuns || []).filter((run) => run.threadId === threadId).map((run) => run.runId));
     this.db.threads = this.db.threads.filter((t) => t.id !== threadId);
     this.db.messages = this.db.messages.filter((m) => m.threadId !== threadId);
     this.db.recent = this.db.recent.filter((r) => !(r.kind === 'thread' && r.targetId === threadId));
     this.db.aiRuns = (this.db.aiRuns || []).filter((run) => run.threadId !== threadId);
-    this.persist('threads', 'messages', 'recent', 'aiRuns');
+    if (deletedRunIds.size && this.db.toolOperations) {
+      this.db.toolOperations = Object.fromEntries(
+        Object.entries(this.db.toolOperations).filter(([, op]) => !deletedRunIds.has(op.taskId)),
+      );
+    }
+    this.persist('threads', 'messages', 'recent', 'aiRuns', 'toolOperations');
   }
 
   addMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: string }): ChatMessage {
@@ -878,11 +961,18 @@ export class WorkspaceStore {
   }
 
   compactThread(threadId: string, summaryText: string): ChatThreadWithMessages {
+    if (!this.depth) return this.atomic(() => this.compactThread(threadId, summaryText));
     const thread = this.getThread(threadId);
     if (!thread) throw new Error('对话不存在');
     if (thread.state === 'streaming') throw new Error('请等待当前生成结束再整理上下文');
     if (thread.messages.length <= 2) return thread;
-    const original = thread.messages.slice();
+    const flattenCompacted = (items: ChatMessage[]): ChatMessage[] =>
+      items.flatMap((m) => {
+        if (m.compactedMessages?.length) return flattenCompacted(m.compactedMessages);
+        const { compactedMessages: _nested, ...rest } = m;
+        return [rest];
+      });
+    const original = flattenCompacted(thread.messages);
     this.db.messages = this.db.messages.filter((m) => m.threadId !== threadId);
     this.addMessage({
       threadId,
@@ -891,7 +981,6 @@ export class WorkspaceStore {
       status: 'complete',
       compactedMessages: original,
     });
-    this.persist('messages', 'threads');
     return this.getThread(threadId)!;
   }
 
@@ -1113,9 +1202,25 @@ export class WorkspaceStore {
   saveRun(run: AiRunSnapshot): void {
     const retained = (this.db.aiRuns || []).filter((prior) => prior.runId !== run.runId);
     const active = retained.filter((prior) => prior.state === 'running' || prior.state === 'queued');
-    const terminal = retained.filter((prior) => prior.state !== 'running' && prior.state !== 'queued');
+    const terminal = retained
+      .filter((prior) => prior.state !== 'running' && prior.state !== 'queued')
+      .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
     this.db.aiRuns = [...terminal.slice(-399), ...active, structuredClone(run)];
     this.persist('aiRuns');
+  }
+
+  updateRunReceipt(assistantMessageId: string, opId: string, receipt: ToolReceipt): void {
+    const runs = this.db.aiRuns || [];
+    let changed = false;
+    for (const run of runs) {
+      if (run.assistantMessageId !== assistantMessageId) continue;
+      const idx = run.receipts.findIndex((r) => r.opId === opId);
+      if (idx >= 0) {
+        run.receipts[idx] = structuredClone(receipt);
+        changed = true;
+      }
+    }
+    if (changed) this.persist('aiRuns');
   }
 
   getToolOperation(id: string): ToolOperationRecord | undefined {
@@ -1123,7 +1228,14 @@ export class WorkspaceStore {
   }
 
   recordToolOperation(id: string, record: ToolOperationRecord): void {
-    this.db.toolOperations = { ...this.db.toolOperations, [id]: structuredClone(record) };
+    const next = { ...this.db.toolOperations, [id]: structuredClone(record) };
+    const entries = Object.entries(next);
+    if (entries.length > 500) {
+      entries.sort((a, b) => b[1].executedAt.localeCompare(a[1].executedAt));
+      this.db.toolOperations = Object.fromEntries(entries.slice(0, 500));
+    } else {
+      this.db.toolOperations = next;
+    }
     this.persist('toolOperations');
   }
 

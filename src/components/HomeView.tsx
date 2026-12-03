@@ -84,6 +84,7 @@ export const HomeView = memo(function HomeView({
   const [actionPage, setActionPage] = useState<Page | null>(null);
   const [moveTargetPage, setMoveTargetPage] = useState<Page | null>(null);
   const longPressTimer = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const longPressFiredRef = useRef(false);
   const { ref: scrollRef, onScroll } = usePersistedScroll<HTMLDivElement>('notion_scroll_home');
 
@@ -122,22 +123,39 @@ export const HomeView = memo(function HomeView({
     setExpandedIds((prev) => ({ ...prev, [pageId]: !prev[pageId] }));
   };
 
-  const startLongPress = (page: Page) => {
+  const cancelLongPress = () => {
+    if (longPressTimer.current !== null) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+    longPressOriginRef.current = null;
+  };
+
+  useEffect(() => () => cancelLongPress(), []);
+
+  const startLongPress = (page: Page, e: React.TouchEvent) => {
     cancelLongPress();
+    if (e.touches.length !== 1) return;
     longPressFiredRef.current = false;
+    longPressOriginRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
     longPressTimer.current = window.setTimeout(() => {
       longPressTimer.current = null;
+      longPressOriginRef.current = null;
       longPressFiredRef.current = true;
       navigator.vibrate?.(10);
       setActionPage(page);
     }, 440);
   };
 
-  const cancelLongPress = () => {
-    if (longPressTimer.current !== null) {
-      window.clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
+  const handleLongPressMove = (e: React.TouchEvent) => {
+    const origin = longPressOriginRef.current;
+    if (!origin || e.touches.length !== 1) {
+      cancelLongPress();
+      return;
     }
+    const dx = e.touches[0].clientX - origin.x;
+    const dy = e.touches[0].clientY - origin.y;
+    if (Math.hypot(dx, dy) > 10) cancelLongPress();
   };
 
   const tap = (fn: () => void) => () => {
@@ -149,10 +167,16 @@ export const HomeView = memo(function HomeView({
   };
 
   const copyPageLink = (page: Page) => {
-    const url = `${window.location.origin}/page/${page.id}`;
-    navigator.clipboard?.writeText(url).catch(() => {});
-    onNotify('已复制页面链接');
+    const url = `${window.location.origin}/page/${encodeURIComponent(page.id)}`;
     setActionPage(null);
+    if (!navigator.clipboard?.writeText) {
+      onNotify('当前环境不支持自动复制');
+      return;
+    }
+    navigator.clipboard
+      .writeText(url)
+      .then(() => onNotify('已复制页面链接'))
+      .catch(() => onNotify('复制页面链接失败'));
   };
 
   const renderPageTree = (list: Page[], depth = 0): React.ReactNode => {
@@ -171,15 +195,15 @@ export const HomeView = memo(function HomeView({
                 ? 'bg-black/[0.06] dark:bg-white/[0.085]'
                 : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
             }`}
-            onTouchStart={() => startLongPress(page)}
-            onTouchEnd={cancelLongPress}
-            onTouchMove={cancelLongPress}
-            onTouchCancel={cancelLongPress}
           >
             <button
               type="button"
               onPointerEnter={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
               onPointerDown={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
+              onTouchStart={(e) => startLongPress(page, e)}
+              onTouchEnd={cancelLongPress}
+              onTouchMove={handleLongPressMove}
+              onTouchCancel={cancelLongPress}
               onClick={tap(() => onOpenPage(page.id))}
               onContextMenu={(e) => {
                 e.preventDefault();

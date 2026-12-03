@@ -38,7 +38,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center bg-[#FFFFFF] dark:bg-[#202020] text-[#272725] dark:text-[#EBEBEB]">
+        <div
+          className="h-full w-full flex-1 flex flex-col items-center justify-center p-6 text-center bg-[#FFFFFF] dark:bg-[#202020] text-[#272725] dark:text-[#EBEBEB]"
+          style={{ paddingTop: 'calc(var(--safe-top) + 24px)', paddingBottom: 'calc(var(--safe-bottom) + 24px)' }}
+        >
           <div className="max-w-[320px] space-y-3">
             <h2 className="text-[17px] font-semibold">
               {this.props.fallbackTitle || '当前视图暂时中断'}

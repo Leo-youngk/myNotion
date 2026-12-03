@@ -42,41 +42,56 @@ export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandl
     }
     if (!res.ok || !res.body) {
       const data = await res.json().catch(() => ({}) as { error?: string });
-      handlers.onError((data as { error?: string }).error || `请求失败 (${res.status})`);
+      if (!controller.signal.aborted) {
+        handlers.onError((data as { error?: string }).error || `请求失败 (${res.status})`);
+      }
       return;
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    const processChunk = (chunk: string) => {
+      if (controller.signal.aborted) return;
+      const line = chunk.split(/\r?\n/).find((l) => l.startsWith('data:'));
+      if (!line) return;
+      let ev: { type: string; delta?: string; text?: string; error?: string; modelRef?: string; elapsedMs?: number };
+      try {
+        ev = JSON.parse(line.slice(5).trim());
+      } catch {
+        return;
+      }
+      if (controller.signal.aborted) return;
+      if (ev.type === 'start') handlers.onStart?.(ev.modelRef || '');
+      else if (ev.type === 'delta' && ev.delta) {
+        full += ev.delta;
+        handlers.onDelta(ev.delta, full);
+      } else if (ev.type === 'done') {
+        finished = true;
+        handlers.onDone(ev.text ?? full, ev.elapsedMs ?? 0);
+      } else if (ev.type === 'error') {
+        finished = true;
+        handlers.onError(ev.error || 'AI 生成失败');
+      }
+    };
     try {
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (controller.signal.aborted) break;
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
         let idx: number;
-        while ((idx = buffer.indexOf('\n\n')) >= 0) {
+        while ((idx = buffer.search(/\r?\n\r?\n/)) >= 0) {
+          const sepLen = buffer.startsWith('\r\n\r\n', idx) ? 4 : 2;
           const chunk = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          const line = chunk.split('\n').find((l) => l.startsWith('data:'));
-          if (!line) continue;
-          let ev: { type: string; delta?: string; text?: string; error?: string; modelRef?: string; elapsedMs?: number };
-          try {
-            ev = JSON.parse(line.slice(5).trim());
-          } catch {
-            continue;
-          }
-          if (ev.type === 'start') handlers.onStart?.(ev.modelRef || '');
-          else if (ev.type === 'delta' && ev.delta) {
-            full += ev.delta;
-            handlers.onDelta(ev.delta, full);
-          } else if (ev.type === 'done') {
-            finished = true;
-            handlers.onDone(ev.text ?? full, ev.elapsedMs ?? 0);
-          } else if (ev.type === 'error') {
-            finished = true;
-            handlers.onError(ev.error || 'AI 生成失败');
-          }
+          buffer = buffer.slice(idx + sepLen);
+          processChunk(chunk);
         }
+      }
+      if (buffer.trim() && !controller.signal.aborted) {
+        processChunk(buffer);
       }
       if (!finished && !controller.signal.aborted) handlers.onError('模型流提前中断，已保留收到的文本');
     } catch (err) {

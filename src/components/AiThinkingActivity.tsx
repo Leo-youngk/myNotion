@@ -18,8 +18,8 @@ interface AiThinkingActivityProps {
   hasBoundPages: boolean;
   onOpenPage: (pageId: string) => void;
   onUndoReceipt: (receipt: ToolReceipt) => void;
-  onConfirmTool: (receipt: ToolReceipt, approve: boolean) => void;
-  onSelectChoice?: (reply: string) => void;
+  onConfirmTool: (receipt: ToolReceipt, approve: boolean) => void | Promise<void>;
+  onSelectChoice?: (reply: string) => void | boolean | Promise<boolean | void>;
   choicesInteractive?: boolean;
   /** 'trace' renders thinking + step timeline above text; 'cards' renders created/edited page & choice cards below text (Video 01:01) */
   section?: 'trace' | 'cards' | 'all';
@@ -165,6 +165,46 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
       setTraceExpanded(false);
     }
   }, [isStreaming, receipts.length]);
+
+  // Clear confirmation busy spinner as soon as receipt leaves pending_confirmation.
+  useEffect(() => {
+    if (!confirmBusyOpId) return;
+    const stillPending = receipts.some((r) => r.opId === confirmBusyOpId && r.status === 'pending_confirmation');
+    if (!stillPending) setConfirmBusyOpId(null);
+  }, [confirmBusyOpId, receipts]);
+
+  const handleConfirmClick = (rec: ToolReceipt, approve: boolean) => {
+    setConfirmBusyOpId(rec.opId);
+    void Promise.resolve(onConfirmTool(rec, approve))
+      .catch(() => {})
+      .finally(() => {
+        setConfirmBusyOpId((cur) => (cur === rec.opId ? null : cur));
+      });
+  };
+
+  const handlePickChoice = (opId: string, reply: string) => {
+    if (!onSelectChoice) return;
+    setPickedChoices((prev) => ({ ...prev, [opId]: reply }));
+    void Promise.resolve(onSelectChoice(reply))
+      .then((ok) => {
+        if (ok === false) {
+          setPickedChoices((prev) => {
+            if (prev[opId] !== reply) return prev;
+            const next = { ...prev };
+            delete next[opId];
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        setPickedChoices((prev) => {
+          if (prev[opId] !== reply) return prev;
+          const next = { ...prev };
+          delete next[opId];
+          return next;
+        });
+      });
+  };
 
   const activeLabel = activeToolName
     ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务'
@@ -312,9 +352,8 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                           type="button"
                           disabled={!canPick}
                           onClick={() => {
-                            if (!canPick || !onSelectChoice) return;
-                            setPickedChoices((prev) => ({ ...prev, [rec.opId]: opt.reply }));
-                            onSelectChoice(opt.reply);
+                            if (!canPick) return;
+                            handlePickChoice(rec.opId, opt.reply);
                           }}
                           className={`notion-row w-full min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-opacity ${
                             isPicked
@@ -414,10 +453,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => {
-                        setConfirmBusyOpId(rec.opId);
-                        onConfirmTool(rec, true);
-                      }}
+                      onClick={() => handleConfirmClick(rec, true)}
                       className="notion-press h-8 px-3.5 rounded-lg text-[13px] font-medium bg-red-600 text-white disabled:opacity-50"
                     >
                       {isBusy ? '执行中…' : '确认执行'}
@@ -425,10 +461,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => {
-                        setConfirmBusyOpId(rec.opId);
-                        onConfirmTool(rec, false);
-                      }}
+                      onClick={() => handleConfirmClick(rec, false)}
                       className="notion-press h-8 px-3.5 rounded-lg text-[13px] border border-black/[0.12] dark:border-white/[0.14] disabled:opacity-50"
                     >
                       取消

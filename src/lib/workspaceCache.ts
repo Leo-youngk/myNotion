@@ -4,6 +4,7 @@ import type {
   ChatThread,
   ChatThreadWithMessages,
   PageWithBlocks,
+  ToolReceipt,
 } from '../types/workspace';
 import { api } from './api';
 import { offlineStore } from './offlineStore';
@@ -12,9 +13,37 @@ const MAX_CACHED_THREADS = 40;
 const MAX_CACHED_PAGES = 40;
 const PREFETCH_COOLDOWN_MS = 1_500;
 
+function mergeToolReceipts(
+  localReceipts: readonly ToolReceipt[] | undefined,
+  incomingReceipts: readonly ToolReceipt[] | undefined,
+): ToolReceipt[] | undefined {
+  if (!localReceipts?.length && !incomingReceipts?.length) return incomingReceipts ? [...incomingReceipts] : localReceipts ? [...localReceipts] : undefined;
+  const confirmedOriginals = new Set<string>();
+  for (const r of [...(localReceipts || []), ...(incomingReceipts || [])]) {
+    const m = /^confirm-(.+):confirmed$/.exec(r.opId);
+    if (m) confirmedOriginals.add(m[1]);
+  }
+  const byOp = new Map<string, ToolReceipt>();
+  const order: string[] = [];
+  const put = (r: ToolReceipt) => {
+    if (r.status === 'pending_confirmation' && confirmedOriginals.has(r.opId)) return;
+    const prev = byOp.get(r.opId);
+    if (!prev) {
+      order.push(r.opId);
+      byOp.set(r.opId, r);
+      return;
+    }
+    if (prev.status !== 'pending_confirmation' && r.status === 'pending_confirmation') return;
+    byOp.set(r.opId, r);
+  };
+  for (const r of localReceipts || []) put(r);
+  for (const r of incomingReceipts || []) put(r);
+  return order.map((id) => byOp.get(id)!);
+}
+
 /**
  * Pure message reconciliation for stale-while-revalidate chat history:
- * - Respects thread compaction snapshots directly.
+ * - Respects thread compaction snapshots directly (including repeated compactions).
  * - Prevents stale cached responses from truncating an active or just-finished assistant turn.
  * - Preserves chronological order by `createdAt`.
  */
@@ -25,10 +54,9 @@ export function mergeThreadMessages(
   if (!local.length) return incoming.slice();
   if (!incoming.length) return local.slice();
 
-  // If incoming contains a compacted summary message that local doesn't have, trust the compacted timeline.
-  const incomingCompacted = incoming.some((m) => m.role === 'system' && Array.isArray(m.compactedMessages));
-  const localCompacted = local.some((m) => m.role === 'system' && Array.isArray(m.compactedMessages));
-  if (incomingCompacted && !localCompacted) {
+  // If incoming contains a newer compacted summary message that local doesn't have, trust the compacted timeline.
+  const incomingCompacted = incoming.find((m) => m.role === 'system' && Array.isArray(m.compactedMessages));
+  if (incomingCompacted && !local.some((m) => m.id === incomingCompacted.id)) {
     return incoming.slice();
   }
 
@@ -52,10 +80,7 @@ export function mergeThreadMessages(
       next.content.length >= prev.content.length || (nextTerminal && !prevTerminal && next.content.length > 0)
         ? next.content
         : prev.content;
-    const pickReceipts =
-      (next.toolReceipts?.length ?? 0) >= (prev.toolReceipts?.length ?? 0)
-        ? next.toolReceipts
-        : prev.toolReceipts;
+    const pickReceipts = mergeToolReceipts(prev.toolReceipts, next.toolReceipts);
     const pickStatus = nextTerminal ? next.status : prevTerminal ? prev.status : next.status;
 
     byId.set(next.id, {
@@ -65,7 +90,7 @@ export function mergeThreadMessages(
       status: pickStatus,
       toolReceipts: pickReceipts,
       usage: next.usage ?? prev.usage,
-      error: next.error ?? prev.error,
+      error: pickStatus === 'complete' ? undefined : (next.error ?? prev.error),
     });
   }
 
@@ -127,10 +152,19 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
       a.revision !== b.revision ||
       a.title !== b.title ||
       a.icon !== b.icon ||
+      a.coverKey !== b.coverKey ||
       a.favorite !== b.favorite ||
       a.parentId !== b.parentId ||
       a.orderKey !== b.orderKey
     ) {
+      return true;
+    }
+  }
+
+  for (let i = 0; i < next.trashedPages.length; i++) {
+    const a = prev.trashedPages[i];
+    const b = next.trashedPages[i];
+    if (a.id !== b.id || a.revision !== b.revision || a.title !== b.title || a.deletedAt !== b.deletedAt) {
       return true;
     }
   }
@@ -144,7 +178,8 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
       a.title !== b.title ||
       a.pinned !== b.pinned ||
       a.state !== b.state ||
-      a.agentId !== b.agentId
+      a.agentId !== b.agentId ||
+      a.modelRef !== b.modelRef
     ) {
       return true;
     }
@@ -159,16 +194,35 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
       a.icon !== b.icon ||
       a.description !== b.description ||
       a.capabilityProfile !== b.capabilityProfile ||
+      a.defaultScope !== b.defaultScope ||
       a.instructions !== b.instructions
     ) {
       return true;
     }
   }
 
+  for (let i = 0; i < next.providers.length; i++) {
+    const a = prev.providers[i];
+    const b = next.providers[i];
+    if (
+      a.id !== b.id ||
+      a.configured !== b.configured ||
+      a.baseUrlDisplay !== b.baseUrlDisplay ||
+      a.models.length !== b.models.length
+    ) {
+      return true;
+    }
+    for (let j = 0; j < b.models.length; j++) {
+      if (a.models[j].id !== b.models[j].id || a.models[j].label !== b.models[j].label) {
+        return true;
+      }
+    }
+  }
+
   for (let i = 0; i < next.recent.length; i++) {
     const a = prev.recent[i];
     const b = next.recent[i];
-    if (a.targetId !== b.targetId || a.lastOpenedAt !== b.lastOpenedAt || a.title !== b.title) {
+    if (a.targetId !== b.targetId || a.lastOpenedAt !== b.lastOpenedAt || a.title !== b.title || a.icon !== b.icon) {
       return true;
     }
   }
@@ -176,12 +230,15 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
   return false;
 }
 
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number, onEvict?: (evicted: K) => void) {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
   if (map.size > max) {
     const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
+    if (oldest !== undefined) {
+      map.delete(oldest);
+      onEvict?.(oldest);
+    }
   }
 }
 
@@ -203,7 +260,7 @@ class ThreadCache {
 
   set(thread: ChatThreadWithMessages, persistToIdb = true): ChatThreadWithMessages {
     const merged = mergeThreadRecord(this.entries.get(thread.id), thread);
-    lruSet(this.entries, thread.id, merged, MAX_CACHED_THREADS);
+    lruSet(this.entries, thread.id, merged, MAX_CACHED_THREADS, (evicted) => this.fetchedAt.delete(evicted));
     if (persistToIdb) {
       void offlineStore.setThread(merged);
     }
@@ -238,18 +295,19 @@ class ThreadCache {
       state: meta.state ?? existing?.state ?? 'idle',
       linkedPageId: meta.linkedPageId !== undefined ? meta.linkedPageId : existing?.linkedPageId ?? null,
       createdAt: existing?.createdAt || now,
-      updatedAt: now,
+      // Preserve server updatedAt when available so client clock skew cannot mask fresher server metadata.
+      updatedAt: meta.updatedAt ?? existing?.updatedAt ?? now,
       messages: messages.slice(),
       latestRun: latestRun !== undefined ? latestRun : existing?.latestRun,
     };
-    lruSet(this.entries, threadId, record, MAX_CACHED_THREADS);
+    lruSet(this.entries, threadId, record, MAX_CACHED_THREADS, (evicted) => this.fetchedAt.delete(evicted));
     void offlineStore.setThread(record);
     return record;
   }
 
   /** Replace cached messages cleanly (used after server-side compactThread). */
   replaceExact(thread: ChatThreadWithMessages): ChatThreadWithMessages {
-    lruSet(this.entries, thread.id, thread, MAX_CACHED_THREADS);
+    lruSet(this.entries, thread.id, thread, MAX_CACHED_THREADS, (evicted) => this.fetchedAt.delete(evicted));
     this.fetchedAt.set(thread.id, Date.now());
     void offlineStore.setThread(thread);
     return thread;
@@ -294,7 +352,7 @@ class ThreadCache {
     if (mem) return mem;
     const cached = await offlineStore.getThread(threadId);
     if (cached && !this.entries.has(threadId)) {
-      lruSet(this.entries, threadId, cached, MAX_CACHED_THREADS);
+      lruSet(this.entries, threadId, cached, MAX_CACHED_THREADS, (evicted) => this.fetchedAt.delete(evicted));
     }
     return this.entries.get(threadId) ?? cached;
   }
@@ -324,7 +382,7 @@ class PageMemoryCache {
   set(page: PageWithBlocks): void {
     const existing = this.entries.get(page.id);
     if (existing && existing.revision > page.revision) return;
-    lruSet(this.entries, page.id, page, MAX_CACHED_PAGES);
+    lruSet(this.entries, page.id, page, MAX_CACHED_PAGES, (evicted) => this.fetchedAt.delete(evicted));
   }
 
   remove(pageId: string): void {

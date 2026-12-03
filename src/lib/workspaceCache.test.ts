@@ -134,6 +134,57 @@ test('hasBootstrapChanged detects cursor, thread, page, and agent mutations with
   const renamedThread = structuredClone(sample);
   renamedThread.threads[0].title = '重命名后的对话';
   assert.equal(hasBootstrapChanged(sample, renamedThread), true);
+
+  const modelChanged = structuredClone(sample);
+  modelChanged.threads[0].modelRef = 'anthropic:claude-sonnet-4';
+  assert.equal(hasBootstrapChanged(sample, modelChanged), true);
+
+  const providerAdded = structuredClone(sample);
+  providerAdded.providers = [
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      protocol: 'openai_compatible',
+      baseUrlDisplay: 'https://api.openai.com/v1',
+      envVarHint: 'OPENAI_API_KEY',
+      configured: true,
+      models: [],
+    },
+  ];
+  assert.equal(hasBootstrapChanged(sample, providerAdded), true);
+});
+
+test('mergeThreadMessages handles second compaction cleanly and prefers terminal receipts over pending_confirmation', () => {
+  const firstCompacted: ChatMessage[] = [
+    msg({ id: 'sys-1', role: 'system', content: '第一次摘要', compactedMessages: [msg({ id: 'u1', role: 'user', content: '旧1' })] }),
+    msg({ id: 'u2', role: 'user', content: '新问题' }),
+  ];
+  const secondCompacted: ChatMessage[] = [
+    msg({ id: 'sys-2', role: 'system', content: '第二次摘要', compactedMessages: firstCompacted }),
+  ];
+  const merged = mergeThreadMessages(firstCompacted, secondCompacted);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, 'sys-2');
+
+  const localConfirmed: ChatMessage[] = [
+    msg({
+      id: 'a-confirm',
+      status: 'complete',
+      content: '已处理',
+      toolReceipts: [{ opId: 'confirm-op1:confirmed', toolName: 'trash_page', status: 'success', summary: '已移入回收站' }],
+    }),
+  ];
+  const stalePending: ChatMessage[] = [
+    msg({
+      id: 'a-confirm',
+      status: 'complete',
+      content: '已处理',
+      toolReceipts: [{ opId: 'op1', toolName: 'trash_page', status: 'pending_confirmation', summary: '待确认' }],
+    }),
+  ];
+  const mergedReceipts = mergeThreadMessages(localConfirmed, stalePending);
+  assert.equal(mergedReceipts[0].toolReceipts?.length, 1);
+  assert.equal(mergedReceipts[0].toolReceipts?.[0].status, 'success');
 });
 
 test('GET /api/threads/:id embeds latestRun and hydrates live streaming text in a single O(1) request', async () => {

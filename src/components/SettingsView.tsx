@@ -43,6 +43,7 @@ interface SettingsViewProps {
   trashedPages: Page[];
   onClose: () => void;
   openTrash?: boolean;
+  onTrashHandled?: () => void;
   onLogout: () => Promise<void>;
   onProvidersChanged: (providers: ProviderMetadata[]) => void;
   onChangeTheme: (theme: ThemePreference) => void;
@@ -62,6 +63,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   trashedPages,
   onClose,
   openTrash,
+  onTrashHandled,
   onLogout,
   onProvidersChanged,
   onChangeTheme,
@@ -104,7 +106,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const trashSection = useRef<HTMLElement | null>(null);
   const backupInput = useRef<HTMLInputElement | null>(null);
-  useEffect(() => { if (openTrash) trashSection.current?.scrollIntoView({ block: 'start' }); }, [openTrash]);
+  useEffect(() => {
+    if (!openTrash) return;
+    trashSection.current?.scrollIntoView({ block: 'start' });
+    onTrashHandled?.();
+  }, [openTrash, onTrashHandled]);
   useEffect(() => { void recoverableDrafts().then(setRecovery).catch(() => {}); }, [trashedPages]);
 
   const openProvider = (provider: ProviderMetadata) => {
@@ -191,12 +197,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleSelectImportFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    const files: { name: string; content: string }[] = [];
-    for (const file of Array.from(fileList).slice(0, 20)) {
-      const content = await file.text();
-      files.push({ name: file.name, content });
-    }
     try {
+      const files: { name: string; content: string }[] = [];
+      for (const file of Array.from(fileList).slice(0, 20)) {
+        const content = await file.text();
+        files.push({ name: file.name, content });
+      }
       const res = await api.previewImport(files);
       setImportPreview(res.items);
     } catch (err) {
@@ -663,11 +669,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button type="button" onClick={() => void onLogout().catch(() => onNotify('退出失败'))} className="min-h-11 px-2 text-[14px] text-[#787774]">退出登录</button>
             <div className="flex items-center gap-2.5 text-[12.5px] text-[#8F8E8A] dark:text-[#8E8C87]">
               <span className="tabular-nums">
-                myNotion v{document.querySelector('meta[name="mynotion-release"]')?.getAttribute('content') || '2.3.0'}
+                myNotion v{document.querySelector('meta[name="mynotion-release"]')?.getAttribute('content') || '2.4.0'}
               </span>
               <button
                 type="button"
                 onClick={async () => {
+                  if (navigator.onLine === false) {
+                    onNotify('当前处于离线模式，联网后再刷新版本');
+                    return;
+                  }
                   onNotify('正在检查更新并刷新缓存…');
                   try {
                     if ('serviceWorker' in navigator) {

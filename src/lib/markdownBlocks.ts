@@ -8,16 +8,26 @@ export function splitMarkdownBlocks(text: string): string[] {
   const blocks: string[] = [];
   let current: string[] = [];
   let fenceChar: string | null = null;
+  let fenceLen = 0;
   let inDisplayMath = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!inDisplayMath) {
-      const fence = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      const fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
       if (fence) {
-        const ch = fence[1][0];
-        if (fenceChar === null) fenceChar = ch;
-        else if (ch === fenceChar) fenceChar = null;
+        const marker = fence[1];
+        const rest = fence[2];
+        const ch = marker[0];
+        if (fenceChar === null) {
+          if (ch === '~' || !rest.includes('`')) {
+            fenceChar = ch;
+            fenceLen = marker.length;
+          }
+        } else if (ch === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
+          fenceChar = null;
+          fenceLen = 0;
+        }
       }
     }
     if (fenceChar === null && trimmed === '$$') {

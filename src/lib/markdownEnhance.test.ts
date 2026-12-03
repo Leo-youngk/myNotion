@@ -59,3 +59,16 @@ test('formatCodeLanguage and tableRowsToTsv produce clean outputs', () => {
   ]);
   assert.equal(tsv, '名称\t耗时 (ms)\n启动\t120');
 });
+
+test('splitMarkdownBlocks and stabilizeStreamingMarkdown honor CommonMark nested fence lengths and multi-backtick spans', () => {
+  const nestedMd = '前文\n\n````markdown\n```ts\nconst a = 1;\n```\n\n仍在外部代码块内\n````\n\n后文';
+  const chunks = splitMarkdownBlocks(nestedMd);
+  assert.equal(chunks.length, 3);
+  assert.ok(chunks[1].startsWith('````markdown') && chunks[1].endsWith('````'));
+
+  const unclosedNested = '````markdown\n```ts\nconst a = 1;\n```';
+  assert.equal(stabilizeStreamingMarkdown(unclosedNested), `${unclosedNested}\n\`\`\`\``);
+
+  assert.equal(stabilizeStreamingMarkdown('行内 ``a ` b'), '行内 ``a ` b``');
+  assert.equal(stabilizeStreamingMarkdown('**第一行\n第二行'), '**第一行\n第二行**');
+});

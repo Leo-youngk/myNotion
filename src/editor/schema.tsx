@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BlockNoteSchema, defaultBlockSpecs, defaultInlineContentSpecs, defaultProps } from '@blocknote/core';
 import { createReactBlockSpec, createReactInlineContentSpec } from '@blocknote/react';
 import { requestOpenPage, useRegisteredPage } from './pagesRegistry';
@@ -11,8 +11,21 @@ const CalloutIcon: React.FC<{ icon: string; onChange: (icon: string) => void; ed
   editable,
 }) => {
   const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (e: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onOutside, { capture: true });
+    return () => document.removeEventListener('pointerdown', onOutside, { capture: true });
+  }, [open]);
+
   return (
-    <span className="notion-callout-icon" contentEditable={false}>
+    <span ref={rootRef} className="notion-callout-icon" contentEditable={false}>
       <button
         type="button"
         aria-label="更换提示图标"

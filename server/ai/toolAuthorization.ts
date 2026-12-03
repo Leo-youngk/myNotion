@@ -26,8 +26,11 @@ const destructiveInstructions: Partial<Record<ToolIntent, RegExp>> = {
   restore_backup: /从.{0,30}备份恢复|用.{0,30}备份.{0,6}(恢复|还原)|恢复.{0,12}备份|\brestore (from )?(the )?backup\b/i,
 };
 
-const WRITE_PROHIBITION =
-  /(?:不要|不能|不得|别|禁止|请勿|不必|无需|不需要)\s*(?:任何)?(?:写入|创建|新建|修改|改动|更改|编辑|保存|动工作区|动页面|操作工作区|建页面)|^(?:仅|只)(?:读|查看|分析|总结|讨论|回答)(?:[，,、\s]*(?:不要|别|不)(?:修改|写入|创建|改动|保存|动))?|\b(do not|don't|never)\s+(edit|write|create|modify|save|change)\b|\bread[- ]?only\b/i;
+const GLOBAL_WRITE_PROHIBITION =
+  /(?:不要|不能|不得|别|禁止|请勿|不必|无需|不需要)\s*(?:任何)?(?:写入|创建|新建|修改|改动|更改|编辑|保存|动)\s*(?:任何|整个|我的)?(?:工作区|页面|笔记|内容|正文|文档|文件|东西)?(?=$|[，,。；;！!？?\s])|^(?:仅|只)(?:读|查看|分析|总结|讨论|回答)(?:[，,、\s]*(?:不要|别|不)(?:修改|写入|创建|改动|保存|动).*)?$|\b(?:do not|don't|never)\s+(?:edit|write|create|modify|save|change)\s*(?:anything|any pages?|the workspace|my notes?)?(?=$|[.,;!?\s])|\bread[- ]?only\b/i;
+
+const POSITIVE_WRITE_CUE =
+  /(?:新建|创建|建一个?|修改|润色|重写|改写|更新|补充|追加|写入|整理成|存成|写进|编辑|加上|加入|改一下|改改|\b(?:update|edit|create|rewrite|add|append|save|modify)\b)/i;
 
 const DELETE_PROHIBITION =
   /(?:不要|不能|不得|别|禁止|请勿|不需要)\s*(?:永久|彻底)?(?:删除|删掉|清空|移除|清理)|\b(do not|don't|never)\s+(delete|remove|trash|purge|empty)\b/i;
@@ -60,12 +63,21 @@ export function isDestructiveIntent(intent: ToolIntent): boolean {
 }
 
 /**
- * Returns true if the user explicitly forbade workspace writes/edits in this message.
+ * Returns true only when the user explicitly forbade workspace writes globally (read-only mode),
+ * without misclassifying scoped edit instructions like "修改正文，不要改动标题" or "只总结第三章并新建笔记".
  */
 export function hasExplicitWriteProhibition(prompt: string): boolean {
   const cleaned = stripQuoted(prompt).trim();
   if (!cleaned) return false;
-  return WRITE_PROHIBITION.test(cleaned);
+  if (/\bread[- ]?only\b|^(?:仅|只)读(?=$|[，,。；;\s])/.test(cleaned)) return true;
+  // Split into clauses; if any non-prohibited clause explicitly asks to write/create/edit, it is a scoped edit.
+  const clauses = cleaned.split(/[，,。；;\n!?！？]+/).map((c) => c.trim()).filter(Boolean);
+  const hasProhibitionClause = clauses.some((c) => GLOBAL_WRITE_PROHIBITION.test(c));
+  if (!hasProhibitionClause) return false;
+  const hasPositiveWriteClause = clauses.some(
+    (c) => !GLOBAL_WRITE_PROHIBITION.test(c) && !/(?:不要|不能|不得|别|禁止|请勿|don't|do not|never)/i.test(c) && POSITIVE_WRITE_CUE.test(c),
+  );
+  return !hasPositiveWriteClause;
 }
 
 /**

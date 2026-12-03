@@ -38,10 +38,11 @@ import { offlineStore } from '../lib/offlineStore';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
 import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
 import { AiThinkingActivity } from './AiThinkingActivity';
-import { Markdown, StreamingMarkdown } from './Markdown';
+import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
+import { generateUuid } from '../lib/uuid';
 import { ActionSheet } from './ActionSheet';
 import type { ModalPullHandlers } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
@@ -103,8 +104,8 @@ interface AssistantMessageProps {
   choicesInteractive: boolean;
   onOpenPage: (pageId: string) => void;
   onUndoReceipt: (receipt: ToolReceipt) => void;
-  onConfirmTool: (messageId: string, receipt: ToolReceipt, approve: boolean) => void;
-  onSelectChoice: (reply: string) => void;
+  onConfirmTool: (messageId: string, receipt: ToolReceipt, approve: boolean) => Promise<void>;
+  onSelectChoice: (reply: string) => Promise<boolean>;
   onCopy: (text: string) => void;
   onRegenerate: () => void;
   onContinue?: () => void;
@@ -147,16 +148,13 @@ const AssistantMessage = memo(function AssistantMessage({
 
       {msg.content && (
         <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
-          {isMsgStreaming ? (
-            <StreamingMarkdown
-              text={msg.content}
-              className={activeToolName ? undefined : 'notion-md-streaming'}
-              onOpenPage={onOpenPage}
-              onInsert={canInsert ? onInsert : undefined}
-            />
-          ) : (
-            <Markdown text={msg.content} onOpenPage={onOpenPage} onInsert={canInsert ? onInsert : undefined} />
-          )}
+          <StreamingMarkdown
+            streaming={isMsgStreaming}
+            text={msg.content}
+            className={isMsgStreaming && !activeToolName ? 'notion-md-streaming' : undefined}
+            onOpenPage={onOpenPage}
+            onInsert={canInsert ? onInsert : undefined}
+          />
         </div>
       )}
 
@@ -304,8 +302,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const sendingRef = useRef(false);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const activeThreadIdRef = useRef<string | null>(threadId);
-  /** Thread the sync effect last loaded (or handleSend minted); null so the first run always loads. */
+  /** Thread + reloadNonce the sync effect last loaded (or handleSend minted); null so the first run always loads. */
   const syncedThreadIdRef = useRef<string | null>(null);
+  const syncedReloadNonceRef = useRef<number>(0);
+  const threadEpochRef = useRef<number>(0);
   const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef });
   initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef };
   const liveMetaRef = useRef({ agentId, modelRef, scope });
@@ -320,7 +320,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const messageScrollRef = useRef<HTMLElement | null>(null);
+  const messageContentRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const modalPullActiveRef = useRef(false);
   const scrollRafRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -410,9 +414,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   // threadId). Tracked separately from activeThreadIdRef, which starts at the prop: a panel mounted
   // straight onto an existing thread (every pushed chat screen) must still load its messages.
   useEffect(() => {
-    if (threadId !== null && threadId === syncedThreadIdRef.current && reloadNonce === 0) {
+    if (
+      threadId !== null &&
+      threadId === syncedThreadIdRef.current &&
+      reloadNonce === syncedReloadNonceRef.current
+    ) {
       return;
     }
+    threadEpochRef.current += 1;
     // Persist any buffered deltas from the previous active thread before switching away.
     const prevThreadId = activeThreadIdRef.current;
     if (prevThreadId !== threadId) {
@@ -428,6 +437,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
 
     syncedThreadIdRef.current = threadId;
+    syncedReloadNonceRef.current = reloadNonce;
 
     unsubscribeRef.current?.();
     unsubscribeRef.current = null;
@@ -437,6 +447,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     deltaTimerRef.current = null;
     deltaBufferRef.current = null;
     pendingRequest.current = null;
+    pendingPrependScrollRef.current = null;
+    modalPullActiveRef.current = false;
+    lastScrollTopRef.current = 0;
     draftTouched.current = false;
     setLatestRun(null);
     activeThreadIdRef.current = threadId;
@@ -533,16 +546,39 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       const el = messageScrollRef.current;
       if (el && stickToBottomRef.current) {
         el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
       }
     });
   }, []);
 
+  const loadOlderMessages = useCallback(() => {
+    if (pendingPrependScrollRef.current) return;
+    const el = messageScrollRef.current;
+    if (!el) return;
+    pendingPrependScrollRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+    setVisibleCount((c) => c + 30);
+  }, []);
+
+  useLayoutEffect(() => {
+    const pending = pendingPrependScrollRef.current;
+    const el = messageScrollRef.current;
+    if (!pending || !el) return;
+    pendingPrependScrollRef.current = null;
+    const delta = el.scrollHeight - pending.prevHeight;
+    if (delta > 0) {
+      el.scrollTop = pending.prevTop + delta;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [visibleCount]);
+
   useEffect(followLatest, [messages, isStreaming, followLatest]);
 
+  const hasMessageList = messages.length > 0;
   useLayoutEffect(() => {
     const panel = chatPanelRef.current;
     const dock = composerDockRef.current;
     const feed = messageScrollRef.current;
+    const content = messageContentRef.current;
     if (!panel || !dock || !feed) return;
     const update = () => {
       const height = `${dock.offsetHeight}px`;
@@ -555,8 +591,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const observer = new ResizeObserver(update);
     observer.observe(dock, { box: 'border-box' });
     observer.observe(feed, { box: 'border-box' });
+    if (content) observer.observe(content, { box: 'border-box' });
     return () => observer.disconnect();
-  }, [followLatest]);
+  }, [followLatest, hasMessageList]);
 
   useEffect(() => {
     mounted.current = true;
@@ -585,8 +622,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     type Draft = { text: string; attachments: MessageAttachment[]; scope?: ContextScope; request?: { fingerprint: string; id: string } };
     void offlineStore.read<Draft>(draftKey).then((draft) => {
       if (cancelled || !draft || draftTouched.current) return;
+      const hasDraftContent =
+        Boolean(draft.text) ||
+        Boolean(draft.attachments && draft.attachments.length > 0) ||
+        Boolean(draft.request);
+      if (!hasDraftContent) return;
       draftTouched.current = true;
-      setInput(draft.text);
+      setInput(draft.text || '');
       setAttachments(draft.attachments || []);
       if (draft.scope) setScope(draft.scope);
       pendingRequest.current = draft.request || null;
@@ -598,6 +640,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   useEffect(() => {
     if (draftHydrated !== draftKey || !draftTouched.current) return;
+    if (!input && attachments.length === 0 && !pendingRequest.current) {
+      void offlineStore.remove(draftKey).catch(() => {});
+      return;
+    }
     void offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current }).catch(() => {
       if (mounted.current) setErrorBanner('对话草稿未能保存到本机');
     });
@@ -641,7 +687,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useLayoutEffect(() => { adjustTextarea(textareaRef.current); }, [input]);
 
   const handleAttachFile = async (file: File) => {
+    const originEpoch = threadEpochRef.current;
     const reader = new FileReader();
+    reader.onerror = () => {
+      if (mounted.current && threadEpochRef.current === originEpoch) {
+        onNotify('读取附件失败');
+      }
+    };
     reader.onload = async () => {
       try {
         const uploaded = await api.uploadAttachment({
@@ -649,6 +701,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           mimeType: file.type || 'application/octet-stream',
           base64Data: String(reader.result || ''),
         });
+        if (!mounted.current || threadEpochRef.current !== originEpoch) return;
         draftTouched.current = true;
         setAttachments((prev) => [
           ...prev,
@@ -663,7 +716,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           },
         ]);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : '附件上传失败');
+        if (mounted.current && threadEpochRef.current === originEpoch) {
+          onNotify(err instanceof Error ? err.message : '附件上传失败');
+        }
       }
     };
     reader.readAsDataURL(file);
@@ -709,11 +764,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       setActiveToolName(null);
       const elapsed = Date.parse(run.updatedAt) - Date.parse(run.startedAt);
       if (Number.isFinite(elapsed)) setMsgDurations((previous) => ({ ...previous, [next.id]: elapsed }));
+    }
+    const hasWorkspaceChange = run.receipts.some((receipt) => receipt.workspaceChanged);
+    if (allowNavigation && (!inProgress || hasWorkspaceChange)) {
       onWorkspaceMutated();
     }
-    const actionable = run.receipts.filter((receipt) => receipt.workspaceChanged);
-    if (allowNavigation && actionable.length) onWorkspaceMutated();
-    if (allowNavigation) run.receipts.filter((receipt) => receipt.clientAction).forEach((receipt) => presentReceipt(receipt, true));
+    if (allowNavigation) {
+      run.receipts.filter((receipt) => receipt.clientAction).forEach((receipt) => presentReceipt(receipt, true));
+    }
   };
 
   const connectRun = useStableCallback((runId: string) => {
@@ -747,37 +805,61 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }, (error) => setErrorBanner(error.message));
   });
 
-  const handleSend = async (retryPrompt?: string, continuationOf?: string) => {
+  const handleSend = async (retryPrompt?: string, continuationOf?: string): Promise<boolean> => {
     const prompt = (retryPrompt ?? input).trim();
-    if (!prompt || isStreaming || sendingRef.current) return;
+    if (!prompt || isStreaming || sendingRef.current) return false;
     if (!modelRef) {
       setShowModelSheet(true);
       setErrorBanner('请先选择一个模型后再发送');
-      return;
+      return false;
     }
     sendingRef.current = true;
-    stickToBottomRef.current = true;
-    setErrorBanner(null);
-    const pendingAttachments = attachments.slice();
-    const payload = { threadId: activeThreadId, prompt, modelRef, agentId, scope, attachments: pendingAttachments, continuationOf, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
-    const fingerprint = JSON.stringify(payload);
-    const requestId = pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : crypto.randomUUID();
-    pendingRequest.current = { fingerprint, id: requestId };
-    void offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current }).catch(() => {});
-    const userId = 'msg-user-' + requestId;
-    const assistantId = 'msg-assistant-' + requestId;
-    const now = new Date().toISOString();
-    setIsStreaming(true);
-    setMessages((items) => [...items.filter((message) => message.id !== userId && message.id !== assistantId),
-      { id: userId, threadId: activeThreadId || 'pending', role: 'user', content: prompt, status: 'complete', attachments: pendingAttachments, createdAt: now },
-      { id: assistantId, threadId: activeThreadId || 'pending', role: 'assistant', content: '', status: 'streaming', modelRef, toolReceipts: [], createdAt: now },
-    ]);
-    const originThread = activeThreadIdRef.current;
+    const sendEpoch = threadEpochRef.current;
+    let userId = '';
+    let assistantId = '';
     try {
+      stickToBottomRef.current = true;
+      setErrorBanner(null);
+      const isComposerSend = retryPrompt === undefined;
+      const sendAttachments = isComposerSend ? attachments.slice() : [];
+      const timeZone = (() => {
+        try {
+          return Intl.DateTimeFormat().resolvedOptions().timeZone;
+        } catch {
+          return undefined;
+        }
+      })();
+      const payload = {
+        threadId: activeThreadId,
+        prompt,
+        modelRef,
+        agentId,
+        scope,
+        attachments: sendAttachments,
+        continuationOf,
+        timeZone,
+      };
+      const fingerprint = JSON.stringify(payload);
+      const requestId = pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : generateUuid();
+      pendingRequest.current = { fingerprint, id: requestId };
+      if (isComposerSend) {
+        void offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current }).catch(() => {});
+      }
+      userId = 'msg-user-' + requestId;
+      assistantId = 'msg-assistant-' + requestId;
+      const now = new Date().toISOString();
+      setIsStreaming(true);
+      setMessages((items) => [
+        ...items.filter((message) => message.id !== userId && message.id !== assistantId),
+        { id: userId, threadId: activeThreadId || 'pending', role: 'user', content: prompt, status: 'complete', attachments: sendAttachments, createdAt: now },
+        { id: assistantId, threadId: activeThreadId || 'pending', role: 'assistant', content: '', status: 'streaming', modelRef, toolReceipts: [], createdAt: now },
+      ]);
+
       const started = await api.startAiRun({ ...payload, requestId });
-      if (!mounted.current || activeThreadIdRef.current !== originThread) return;
+      if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       activeThreadIdRef.current = started.threadId;
       syncedThreadIdRef.current = started.threadId;
+      syncedReloadNonceRef.current = reloadNonce;
       setActiveThreadId(started.threadId);
       setMessages((items) => {
         const updated = items.map((message) => message.id === userId || message.id === assistantId ? { ...message, threadId: started.threadId } : message);
@@ -785,22 +867,27 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         return updated;
       });
       pendingRequest.current = null;
-      if (!retryPrompt) {
+      if (isComposerSend) {
+        draftTouched.current = false;
         setInput('');
         setAttachments([]);
         setComposerFocused(false);
         if (document.activeElement === textareaRef.current) textareaRef.current?.blur();
-        void offlineStore.write(draftKey, { text: '', attachments: [] }).catch(() => {});
+        void offlineStore.remove(draftKey).catch(() => {});
       }
       onThreadChanged(started.threadId);
       onWorkspaceMutated();
       connectRun(started.runId);
+      return true;
     } catch (error) {
-      if (!mounted.current || activeThreadIdRef.current !== originThread) return;
+      if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       setIsStreaming(false);
       setActiveRunId(null);
       setErrorBanner(error instanceof Error ? error.message : '发送失败');
-      setMessages((items) => items.filter((message) => message.id !== userId && message.id !== assistantId));
+      if (userId || assistantId) {
+        setMessages((items) => items.filter((message) => message.id !== userId && message.id !== assistantId));
+      }
+      return false;
     } finally {
       sendingRef.current = false;
     }
@@ -836,7 +923,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
     try {
       const current = await api.getPage(targetPageId);
-      const parsed = parseMarkdownToBlocks(markdown, () => `blk-${Math.random().toString(36).slice(2, 10)}`);
+      const parsed = parseMarkdownToBlocks(markdown, () => `blk-${generateUuid()}`);
       let after: string | undefined = current.blocks[current.blocks.length - 1]?.id;
       const operations = parsed.blocks.map((b) => {
         const op = { type: 'insert' as const, afterBlockId: after, block: { id: b.id, parentBlockId: null, type: b.type, content: b.content, props: b.props } };
@@ -852,7 +939,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
   };
 
-  const handleConfirmTool = async (messageId: string, receipt: ToolReceipt, approve: boolean) => {
+  const handleConfirmTool = async (messageId: string, receipt: ToolReceipt, approve: boolean): Promise<void> => {
     try {
       const res = await api.confirmToolAction({
         messageId,
@@ -921,8 +1008,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   // Stable callbacks for the memoized message rows.
   const onCopyMessage = useStableCallback((text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    onNotify('已复制');
+    if (!navigator.clipboard?.writeText) {
+      onNotify('复制失败，请手动选中文本');
+      return;
+    }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => onNotify('已复制'))
+      .catch(() => onNotify('复制失败，请手动选中文本'));
   });
   const onRegenerate = useStableCallback(() => {
     const lastUser = [...messagesRef.current].reverse().find((m) => m.role === 'user');
@@ -936,9 +1029,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   });
   const onUndoReceipt = useStableCallback((receipt: ToolReceipt) => void handleUndoToolReceipt(receipt));
   const onConfirmTool = useStableCallback((messageId: string, receipt: ToolReceipt, approve: boolean) =>
-    void handleConfirmTool(messageId, receipt, approve)
+    handleConfirmTool(messageId, receipt, approve)
   );
-  const onSelectChoice = useStableCallback((reply: string) => void handleSend(reply));
+  const onSelectChoice = useStableCallback((reply: string) => handleSend(reply));
   const onInsertMessage = useStableCallback((markdown: string) => void handleInsertIntoPage(markdown));
   const onOpenPageStable = useStableCallback((pageId: string) => onOpenPage(pageId));
 
@@ -1142,32 +1235,44 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ref={messageScrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-          stickToBottomRef.current = distFromBottom < 80;
-          if (el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
-            const prevHeight = el.scrollHeight;
-            setVisibleCount((c) => c + 30);
-            requestAnimationFrame(() => {
-              const delta = el.scrollHeight - prevHeight;
-              if (delta > 0) el.scrollTop += delta;
-            });
+          const prevTop = lastScrollTopRef.current;
+          const curTop = el.scrollTop;
+          lastScrollTopRef.current = curTop;
+          const distFromBottom = el.scrollHeight - curTop - el.clientHeight;
+          // Only detach sticky bottom when user explicitly scrolls upward; never detach just because streaming content grew below.
+          if (curTop < prevTop - 2 && distFromBottom >= 24) {
+            stickToBottomRef.current = false;
+          } else if (distFromBottom < 48) {
+            stickToBottomRef.current = true;
+          }
+          if (curTop < 120 && messageWindow.hiddenCount > 0) {
+            loadOlderMessages();
           }
         }}
         onTouchStart={(e) => {
           if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
+            modalPullActiveRef.current = true;
             modalPullHandlers.onTouchStart(e);
+          } else {
+            modalPullActiveRef.current = false;
           }
         }}
         onTouchMove={(e) => {
-          if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
+          if (modalPullHandlers && modalPullActiveRef.current) {
             modalPullHandlers.onTouchMove(e);
           }
         }}
         onTouchEnd={(e) => {
-          modalPullHandlers?.onTouchEnd(e);
+          if (modalPullActiveRef.current) {
+            modalPullActiveRef.current = false;
+            modalPullHandlers?.onTouchEnd(e);
+          }
         }}
         onTouchCancel={(e) => {
-          modalPullHandlers?.onTouchCancel(e);
+          if (modalPullActiveRef.current) {
+            modalPullActiveRef.current = false;
+            modalPullHandlers?.onTouchCancel(e);
+          }
         }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
         style={{
@@ -1246,22 +1351,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </div>
           </div>
         ) : (
-          <div className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
+          <div ref={messageContentRef} className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
             {messageWindow.hiddenCount > 0 && (
               <div className="flex justify-center pt-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    const el = messageScrollRef.current;
-                    const prevHeight = el?.scrollHeight ?? 0;
-                    setVisibleCount((c) => c + 30);
-                    if (el) {
-                      requestAnimationFrame(() => {
-                        const delta = el.scrollHeight - prevHeight;
-                        if (delta > 0) el.scrollTop += delta;
-                      });
-                    }
-                  }}
+                  onClick={loadOlderMessages}
                   className="h-8 px-3.5 rounded-full bg-black/[0.045] dark:bg-white/[0.06] text-[12.5px] text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
                 >
                   加载更早的 {messageWindow.hiddenCount} 条记录

@@ -59,6 +59,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   private app: Hono | null = null;
   private orchestrator!: AgentOrchestrator;
   private attachments!: AttachmentService;
+  private alarmActive = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -79,12 +80,22 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   private async scheduleWork(): Promise<void> {
+    if (this.alarmActive && this.attachments.hasPending()) {
+      this.ctx.waitUntil(
+        this.attachments.process().then(() => this.ctx.storage.sync()).catch((err) => console.error('Background attachment task failed', err)),
+      );
+    }
     if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now());
   }
 
   async alarm(): Promise<void> {
-    await Promise.all([this.orchestrator.processQueue(), this.attachments.process()]);
-    await this.ctx.storage.sync();
+    this.alarmActive = true;
+    try {
+      await Promise.allSettled([this.orchestrator.processQueue(), this.attachments.process()]);
+      await this.ctx.storage.sync();
+    } finally {
+      this.alarmActive = false;
+    }
     if (this.attachments.hasPending() || this.orchestrator.hasQueued()) await this.scheduleWork();
   }
 
@@ -102,22 +113,6 @@ export default {
       const stub = env.WORKSPACE.get(env.WORKSPACE.idFromName('personal'));
       return stub.fetch(request);
     }
-    const response = await env.ASSETS.fetch(request);
-    const contentType = response.headers.get('content-type') || '';
-    const isNoStoreAsset =
-      contentType.includes('text/html') ||
-      url.pathname === '/sw.js' ||
-      url.pathname === '/registerSW.js' ||
-      url.pathname === '/manifest.webmanifest';
-    if (isNoStoreAsset) {
-      const headers = new Headers(response.headers);
-      headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
-    }
-    return response;
+    return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

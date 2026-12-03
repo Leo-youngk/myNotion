@@ -59,6 +59,9 @@ export function buildInlineUserPrompt(req: InlineAiRequest): string {
   if (req.mode === 'edit' && req.selection) {
     parts.push(`<选区>\n${clip(req.selection, MAX_CONTEXT * 2, false)}\n</选区>`);
   } else {
+    if (req.selection) {
+      parts.push(`<参考段落>\n${clip(req.selection, MAX_CONTEXT, false)}\n</参考段落>`);
+    }
     parts.push('<光标位置/>');
   }
   if (after) parts.push(`<后文>\n${after}\n</后文>`);
@@ -68,25 +71,50 @@ export function buildInlineUserPrompt(req: InlineAiRequest): string {
 
 export function buildInlineMessages(req: InlineAiRequest): { role: 'user' | 'assistant'; content: string }[] {
   const first = buildInlineUserPrompt(req);
-  const history = (req.history || []).filter((m) => m && typeof m.content === 'string' && m.content.trim()).slice(-8);
+  const raw = (req.history || []).filter((m) => m && typeof m.content === 'string' && m.content.trim());
+  let history = raw.slice(-8);
+  // Ensure the sliced tail after the initial user prompt begins with an assistant turn.
+  while (history.length > 0 && history[0].role !== 'assistant') {
+    history = history.slice(1);
+  }
   if (history.length === 0) return [{ role: 'user', content: first }];
-  // history = [assistant draft, user follow-up, assistant draft, ...] after the initial request
   const msgs: { role: 'user' | 'assistant'; content: string }[] = [{ role: 'user', content: first }];
-  for (const m of history) msgs.push({ role: m.role, content: m.content });
+  for (const m of history) {
+    const prev = msgs[msgs.length - 1];
+    if (prev.role === m.role) {
+      if (m.role === 'assistant') {
+        // Insert synthetic retry turn between consecutive assistant drafts (e.g. clicking Retry twice).
+        msgs.push({ role: 'user', content: '请重新生成一个不同的版本。' });
+        msgs.push({ role: 'assistant', content: m.content });
+      } else {
+        prev.content += '\n\n' + m.content;
+      }
+    } else {
+      msgs.push({ role: m.role, content: m.content });
+    }
+  }
   if (msgs[msgs.length - 1].role !== 'user') {
     msgs.push({ role: 'user', content: '请重新生成一个不同的版本。' });
   }
   return msgs;
 }
 
-/** Models sometimes wrap the whole answer in a fence or quotes; strip that. */
+const QUOTE_PAIRS: Record<string, string> = { '"': '"', '“': '”', '「': '」' };
+
+/** Models sometimes wrap the whole answer in a markdown fence or matching quotes; strip safely. */
 export function cleanInlineOutput(text: string, inlineOnly: boolean): string {
   let out = text.trim();
-  const fence = /^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i.exec(out);
-  if (fence) out = fence[1].trim();
+  const fence = /^```(?:markdown|md)\s*\n([\s\S]*?)\n```$/i.exec(out);
+  if (fence && !/\n```(?:\s*$|\s*\n)/.test(fence[1])) {
+    out = fence[1].trim();
+  }
   if (inlineOnly) {
     out = out.replace(/\s*\n+\s*/g, ' ');
-    if (/^["“「].*["”」]$/.test(out) && out.length > 2) out = out.slice(1, -1);
+    const open = out[0];
+    const close = QUOTE_PAIRS[open];
+    if (close && out.length > 2 && out.endsWith(close) && !out.slice(1, -1).includes(close)) {
+      out = out.slice(1, -1);
+    }
   }
   return out;
 }

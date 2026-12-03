@@ -190,9 +190,10 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
     if (!st || !st.dragging) return;
     suppressClickUntilRef.current = performance.now() + 260;
     const current = clamp01(progress.get());
+    const vx = performance.now() - st.lastT > 90 ? 0 : st.vx;
     let target: MainTab;
-    if (st.vx > 220) target = 'chats';
-    else if (st.vx < -220) target = 'home';
+    if (vx > 220) target = 'chats';
+    else if (vx < -220) target = 'home';
     else target = current >= 0.5 ? 'chats' : 'home';
     onScrubEnd?.(target);
   };

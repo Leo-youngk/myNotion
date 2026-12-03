@@ -26,30 +26,67 @@ function open(): Promise<IDBDatabase> {
   return connection;
 }
 
+function isDisconnectedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name) : '';
+  const message = 'message' in err ? String((err as { message?: unknown }).message) : '';
+  return (
+    name === 'InvalidStateError' ||
+    name === 'UnknownError' ||
+    /closing|closed|connection/i.test(message)
+  );
+}
+
+async function runWithRetry<T>(generation: number, fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const db = await open();
+    if (generation !== cacheGeneration) throw new Error('本地会话已结束');
+    try {
+      return await fn(db);
+    } catch (err) {
+      if (attempt === 0 && isDisconnectedError(err)) {
+        try { db.close(); } catch { /* ignore */ }
+        connection = undefined;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('本地保存失败');
+}
+
 async function transact<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   const generation = cacheGeneration;
-  const db = await open();
-  if (generation !== cacheGeneration) throw new Error('本地会话已结束');
-  return new Promise((resolve, reject) => {
+  return runWithRetry(generation, (db) => new Promise<T>((resolve, reject) => {
     const transaction = db.transaction(STORE, mode);
     const request = action(transaction.objectStore(STORE));
+    request.onerror = () => reject(request.error ?? new Error('本地保存失败'));
     transaction.oncomplete = () => resolve(request.result);
     transaction.onabort = () => reject(transaction.error ?? new Error('本地保存失败'));
-  });
+    transaction.onerror = () => reject(transaction.error ?? new Error('本地保存失败'));
+  }));
 }
 
 async function update<T>(key: string, change: (previous: T | undefined) => T): Promise<void> {
   const generation = cacheGeneration;
-  const db = await open();
-  if (generation !== cacheGeneration) throw new Error('本地会话已结束');
-  return new Promise((resolve, reject) => {
+  return runWithRetry(generation, (db) => new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(STORE, 'readwrite');
     const store = transaction.objectStore(STORE);
     const request = store.get(key);
-    request.onsuccess = () => store.put(change(request.result), key);
+    request.onerror = () => reject(request.error ?? new Error('本地读取失败'));
+    request.onsuccess = () => {
+      try {
+        const next = change(request.result);
+        store.put(next, key);
+      } catch (err) {
+        try { transaction.abort(); } catch { /* ignore */ }
+        reject(err);
+      }
+    };
     transaction.oncomplete = () => resolve();
     transaction.onabort = () => reject(transaction.error ?? new Error('本地保存失败'));
-  });
+    transaction.onerror = () => reject(transaction.error ?? new Error('本地保存失败'));
+  }));
 }
 
 const read = <T>(key: string): Promise<T | undefined> => transact('readonly', (store) => store.get(key));
@@ -67,12 +104,18 @@ export const offlineStore = {
   removeThread: (threadId: string) => remove('thread:' + threadId).catch(() => undefined),
   async clearPrivate() {
     cacheGeneration += 1;
-    const db = await open();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction(Array.from(db.objectStoreNames), 'readwrite');
-      for (const name of db.objectStoreNames) transaction.objectStore(name).clear();
+    const generation = cacheGeneration;
+    await runWithRetry(generation, (db) => new Promise<void>((resolve, reject) => {
+      const names = Array.from(db.objectStoreNames);
+      if (names.length === 0) {
+        resolve();
+        return;
+      }
+      const transaction = db.transaction(names, 'readwrite');
+      for (const name of names) transaction.objectStore(name).clear();
       transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error);
-    });
+      transaction.onabort = () => reject(transaction.error ?? new Error('本地清理失败'));
+      transaction.onerror = () => reject(transaction.error ?? new Error('本地清理失败'));
+    }));
   },
 };

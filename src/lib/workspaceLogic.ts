@@ -161,16 +161,32 @@ export function applyBlockOperations(
 
   for (const op of operations) {
     if (op.type === 'replace_all') {
-      list = op.blocks.map((b, idx) => ({
-        id: b.id || generateId(),
-        pageId,
-        parentBlockId: b.parentBlockId ?? null,
-        orderKey: (idx + 1) * 1000,
-        type: b.type,
-        content: b.content ?? '',
-        props: b.props ? { ...b.props } : {},
-        updatedAt: nowIso,
-      }));
+      const priorById = new Map(list.map((b) => [b.id, b]));
+      list = op.blocks.map((b, idx) => {
+        const id = b.id || generateId();
+        const parentBlockId = b.parentBlockId ?? null;
+        const orderKey = (idx + 1) * 1000;
+        const content = b.content ?? '';
+        const props = b.props ? { ...b.props } : {};
+        const prev = priorById.get(id);
+        const unchanged =
+          prev &&
+          prev.parentBlockId === parentBlockId &&
+          prev.orderKey === orderKey &&
+          prev.type === b.type &&
+          prev.content === content &&
+          JSON.stringify(prev.props) === JSON.stringify(props);
+        return {
+          id,
+          pageId,
+          parentBlockId,
+          orderKey,
+          type: b.type,
+          content,
+          props,
+          updatedAt: unchanged ? prev.updatedAt : nowIso,
+        };
+      });
     } else if (op.type === 'insert') {
       const newBlock: Block = {
         id: op.block.id || generateId(),
@@ -314,13 +330,22 @@ export function extractBlockPlainText(block: Block): string {
 export function extractBacklinkIds(blocks: Block[]): string[] {
   const ids = new Set<string>();
   const linkRegex = /\[\[([a-zA-Z0-9_-]+)(?:\|[^\]]+)?\]\]/g;
+  const scan = (text: string) => {
+    linkRegex.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = linkRegex.exec(text)) !== null) {
+      ids.add(m[1]);
+    }
+  };
   for (const b of blocks) {
     if (b.type === 'subpage' && b.props.targetPageId) {
       ids.add(b.props.targetPageId);
     }
-    let m: RegExpExecArray | null;
-    while ((m = linkRegex.exec(b.content)) !== null) {
-      ids.add(m[1]);
+    if (b.content) scan(b.content);
+    if (b.props.rows) {
+      for (const row of b.props.rows) {
+        for (const cell of row) scan(cell);
+      }
     }
   }
   return Array.from(ids);
@@ -382,8 +407,8 @@ export function parseMarkdownToBlocks(
         rowLine
           .trim()
           .slice(1, -1)
-          .split('|')
-          .map((c) => c.trim());
+          .split(/(?<!\\)\|/)
+          .map((c) => c.trim().replace(/\\\|/g, '|'));
       rows.push(parseRow(lines[i]));
       i += 2; // skip separator row
       while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
@@ -478,24 +503,34 @@ export function parseMarkdownToBlocks(
   return { title: title || '导入页面', blocks, warnings };
 }
 
+const LIST_BLOCK_TYPES = new Set<BlockType>(['bullet_list', 'numbered_list', 'todo']);
+
+function escapeTableCell(cell: string): string {
+  return String(cell ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
 export function blocksToMarkdown(title: string, blocks: Block[]): string {
   const lines: string[] = [`# ${title}`, ''];
-  let numCounter = 0;
-  const parentOf = new Map(blocks.map((b) => [b.id, b.parentBlockId]));
-  const depthOf = (id: string): number => {
+  const sorted = blocks.slice().sort((a, b2) => a.orderKey - b2.orderKey);
+  const byId = new Map(sorted.map((b) => [b.id, b]));
+  const numCounters = new Map<string, number>();
+
+  const listDepthOf = (b: Block): number => {
     let depth = 0;
-    let cur = parentOf.get(id) ?? null;
-    const seen = new Set<string>([id]);
-    while (cur && parentOf.has(cur) && !seen.has(cur)) {
+    let cur = b.parentBlockId;
+    const seen = new Set<string>([b.id]);
+    while (cur && byId.has(cur) && !seen.has(cur)) {
       seen.add(cur);
-      depth += 1;
-      cur = parentOf.get(cur) ?? null;
+      const parent = byId.get(cur)!;
+      if (LIST_BLOCK_TYPES.has(parent.type)) depth += 1;
+      cur = parent.parentBlockId;
     }
     return depth;
   };
 
-  for (const b of blocks.slice().sort((a, b2) => a.orderKey - b2.orderKey)) {
-    if (b.type !== 'numbered_list') numCounter = 0;
+  for (const b of sorted) {
+    const scopeKey = b.parentBlockId || '__root__';
+    if (b.type !== 'numbered_list') numCounters.delete(scopeKey);
     const chunkStart = lines.length;
     switch (b.type) {
       case 'heading_1':
@@ -510,10 +545,12 @@ export function blocksToMarkdown(title: string, blocks: Block[]): string {
       case 'bullet_list':
         lines.push(`- ${b.content}`);
         break;
-      case 'numbered_list':
-        numCounter += 1;
-        lines.push(`${numCounter}. ${b.content}`);
+      case 'numbered_list': {
+        const nextNum = (numCounters.get(scopeKey) ?? 0) + 1;
+        numCounters.set(scopeKey, nextNum);
+        lines.push(`${nextNum}. ${b.content}`);
         break;
+      }
       case 'todo':
         lines.push(`- [${b.props.checked ? 'x' : ' '}] ${b.content}`);
         break;
@@ -532,10 +569,10 @@ export function blocksToMarkdown(title: string, blocks: Block[]): string {
       case 'table': {
         const rows = b.props.rows || [];
         if (rows.length > 0) {
-          lines.push(`| ${rows[0].join(' | ')} |`);
+          lines.push(`| ${rows[0].map(escapeTableCell).join(' | ')} |`);
           lines.push(`| ${rows[0].map(() => '---').join(' | ')} |`);
           for (let r = 1; r < rows.length; r++) {
-            lines.push(`| ${rows[r].join(' | ')} |`);
+            lines.push(`| ${rows[r].map(escapeTableCell).join(' | ')} |`);
           }
           lines.push('');
         }
@@ -557,9 +594,9 @@ export function blocksToMarkdown(title: string, blocks: Block[]): string {
         lines.push(b.content, '');
         break;
     }
-    const depth = depthOf(b.id);
+    const depth = listDepthOf(b);
     if (depth > 0) {
-      const pad = '    '.repeat(depth);
+      const pad = '  '.repeat(depth);
       for (let i = chunkStart; i < lines.length; i++) {
         if (lines[i]) lines[i] = pad + lines[i].replace(/\n/g, `\n${pad}`);
       }
@@ -588,8 +625,21 @@ export function buildImportPreview(
   });
 }
 
+function isBlockedIpv4(a: number, b: number): boolean {
+  return (
+    a === 10 ||
+    a === 127 ||
+    a === 0 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
 /**
- * Validates external LLM provider URLs against SSRF (blocks private, loopback, link-local, metadata hosts).
+ * Validates external LLM provider URLs against SSRF (blocks private, loopback, link-local, metadata,
+ * IPv4-mapped IPv6, trailing-dot FQDNs, .localhost subdomains, and credentialed URLs).
  */
 export function validateSafeExternalUrl(rawUrl: string): { ok: boolean; reason?: string; normalized?: string } {
   try {
@@ -597,37 +647,56 @@ export function validateSafeExternalUrl(rawUrl: string): { ok: boolean; reason?:
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return { ok: false, reason: '仅支持 http/https 协议' };
     }
-    const host = parsed.hostname.toLowerCase();
+    if (parsed.username || parsed.password) {
+      return { ok: false, reason: 'URL 不能包含内嵌凭据' };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
     if (
       host === 'localhost' ||
+      host.endsWith('.localhost') ||
       host === '0.0.0.0' ||
       host === '::1' ||
       host === '[::1]' ||
+      host === '::' ||
+      host === '[::]' ||
       host.endsWith('.local') ||
       host.endsWith('.internal') ||
       host === 'metadata.google.internal'
     ) {
       return { ok: false, reason: '禁止访问本地或内网地址' };
     }
-    // IPv4 private/loopback/link-local ranges
+    // IPv4 private/loopback/link-local/CGNAT ranges
     const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
     if (ipv4) {
-      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-      if (
-        a === 10 ||
-        a === 127 ||
-        a === 0 ||
-        (a === 169 && b === 254) ||
-        (a === 172 && b >= 16 && b <= 31) ||
-        (a === 192 && b === 168) ||
-        (a === 100 && b >= 64 && b <= 127)
-      ) {
+      if (isBlockedIpv4(Number(ipv4[1]), Number(ipv4[2]))) {
         return { ok: false, reason: '禁止访问私有网段或云元数据 IP' };
       }
     }
-    // IPv6 unique local / link-local
-    if (host.startsWith('[fc') || host.startsWith('[fd') || host.startsWith('[fe80')) {
-      return { ok: false, reason: '禁止访问 IPv6 内网地址' };
+    // Bracketed IPv6: loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), IPv4-mapped (::ffff:...)
+    if (host.startsWith('[') && host.endsWith(']')) {
+      const inner = host.slice(1, -1);
+      if (
+        inner === '::' ||
+        inner === '::1' ||
+        inner.startsWith('fc') ||
+        inner.startsWith('fd') ||
+        /^fe[89ab][0-9a-f]:/i.test(inner)
+      ) {
+        return { ok: false, reason: '禁止访问 IPv6 内网地址' };
+      }
+      const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(inner);
+      if (mappedHex) {
+        const hi = parseInt(mappedHex[1], 16);
+        const a = (hi >> 8) & 0xff;
+        const b = hi & 0xff;
+        if (isBlockedIpv4(a, b)) {
+          return { ok: false, reason: '禁止访问映射的私有或本地 IPv4 地址' };
+        }
+      }
+      const mappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(inner);
+      if (mappedDotted && isBlockedIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]))) {
+        return { ok: false, reason: '禁止访问映射的私有或本地 IPv4 地址' };
+      }
     }
     return { ok: true, normalized: parsed.toString().replace(/\/$/, '') };
   } catch {
@@ -638,7 +707,7 @@ export function validateSafeExternalUrl(rawUrl: string): { ok: boolean; reason?:
 export function sanitizeHref(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith('/') || trimmed.startsWith('#')) return trimmed;
+  if ((trimmed.startsWith('/') && !trimmed.startsWith('//')) || trimmed.startsWith('#')) return trimmed;
   try {
     const u = new URL(trimmed);
     if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'mailto:') {

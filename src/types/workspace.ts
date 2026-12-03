@@ -35,6 +35,8 @@ export interface BlockProps {
   align?: 'left' | 'center' | 'right';
   textColor?: string;
   backgroundColor?: string;
+  previewWidth?: number;
+  isToggleable?: boolean;
   /** Lossless editor inline content; only valid while richSrc === content. */
   rich?: unknown;
   richSrc?: string;

@@ -31,6 +31,7 @@ import type { NotionEditor } from './schema';
 
 interface MobileEditorToolbarProps {
   editor: NotionEditor;
+  portalContainer?: HTMLElement | null;
   onOpenAi: (initialPrompt?: string) => void;
   onCreateSubpage: () => void;
   onDismissKeyboard: () => void;
@@ -44,6 +45,7 @@ type TrayMode = 'none' | 'insert' | 'style';
  */
 export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   editor,
+  portalContainer,
   onOpenAi,
   onCreateSubpage,
   onDismissKeyboard,
@@ -71,6 +73,10 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         cur.type === 'paragraph' && Array.isArray(cur.content) && cur.content.length === 0;
       if (isEmptyPara && type !== 'table') {
         editor.updateBlock(cur, { type, props } as never);
+        if (type === 'divider') {
+          const trailing = editor.insertBlocks([{ type: 'paragraph' } as never], cur, 'after');
+          if (trailing[0]) editor.setTextCursorPosition(trailing[0], 'start');
+        }
       } else {
         const blockSpec =
           type === 'table'
@@ -85,8 +91,12 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
                 },
               }
             : { type, props };
-        editor.insertBlocks([blockSpec as never], cur, 'after');
+        const toInsert = type === 'divider' ? [blockSpec as never, { type: 'paragraph' } as never] : [blockSpec as never];
+        const inserted = editor.insertBlocks(toInsert, cur, 'after');
+        const focusTarget = type === 'divider' ? inserted[1] || inserted[0] : inserted[0];
+        if (focusTarget) editor.setTextCursorPosition(focusTarget, 'start');
       }
+      editor.focus();
     } catch {
       // ignore
     }
@@ -101,11 +111,11 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
     }
   };
 
-  const rootTarget = typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
+  const rootTarget = portalContainer || (typeof document !== 'undefined' ? document.getElementById('root') || document.body : null);
   const bar = (
     <div
       data-glass-skip=""
-      className="sm:hidden absolute inset-x-0 bottom-0 z-[150] bg-[#F7F7F5]/96 dark:bg-[#232321]/96 backdrop-blur-md border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
+      className="absolute inset-x-0 bottom-0 z-[150] bg-[#F7F7F5]/96 dark:bg-[#232321]/96 backdrop-blur-md border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
       style={{ paddingBottom: 'max(0px, calc(var(--safe-bottom) - 18px))' }}
       onMouseDown={keepFocus}
     >
