@@ -56,10 +56,13 @@ export async function runReleaseSmoke(api: Api, assets: Fetcher, accessCode: str
   } finally {
     if (runId) { const response = await call('/api/ai/runs/' + runId + '/cancel', 'POST', {}); await response.body?.cancel(); }
     if (threadId) { const response = await call('/api/threads/' + threadId, 'DELETE'); await response.body?.cancel(); }
-    if (pageId) { const response = await call('/api/pages/' + pageId, 'DELETE'); await response.body?.cancel(); }
+    if (pageId) {
+      const trashed = await call('/api/pages/' + pageId + '/trash', 'POST'); await trashed.body?.cancel();
+      if (trashed.ok) { const deleted = await call('/api/pages/' + pageId, 'DELETE'); await deleted.body?.cancel(); log('own_page_cleanup', { passed: deleted.ok }); }
+    }
     // Remove only the earlier synthetic comparison thread created by this release task.
     const earlier = await (await call('/api/ai/runs/run-9c46d489-dcbc-42bd-bf6a-de5f0997029f')).json<{ run?: { threadId?: string } }>();
     if (earlier.run?.threadId && earlier.run.threadId !== threadId) { const response = await call('/api/threads/' + earlier.run.threadId, 'DELETE'); await response.body?.cancel(); }
-    log('cleanup', { ownThread: Boolean(threadId), ownPageTrashed: Boolean(pageId) });
+    log('cleanup', { ownThread: Boolean(threadId), ownPage: Boolean(pageId) });
   }
 }
