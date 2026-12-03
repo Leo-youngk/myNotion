@@ -16,7 +16,18 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
-      - run: npm run build
+      - run: npm run smoke:workers
+      - name: Package verified Worker for deployment
+        run: |
+          node_modules/.bin/esbuild ../backend-worker-bundle/index.js --minify --format=esm --outfile=../runtime.min.js
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { gzipSync } from 'node:zlib';
+          import { createHash } from 'node:crypto';
+          const code = readFileSync('../runtime.min.js');
+          console.log('MYNOTION_WORKER_SHA256:' + createHash('sha256').update(code).digest('hex'));
+          console.log('MYNOTION_WORKER_B64:' + gzipSync(code).toString('base64'));
+          JS
       - uses: actions/upload-artifact@v4
         with:
           name: pwa-build

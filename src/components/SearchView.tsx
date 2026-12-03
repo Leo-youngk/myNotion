@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { PageIcon } from './PageIcon';
 import { Search, X } from 'lucide-react';
 import type { RecentItem, SearchResultItem } from '../types/workspace';
 import { api } from '../lib/api';
@@ -226,7 +227,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                       {item.kind === 'thread' ? (
                         <NotionChatBubbleIcon className="w-[18px] h-[18px]" />
                       ) : item.icon ? (
-                        item.icon
+                        <PageIcon icon={item.icon} size={18} />
                       ) : (
                         <NotionPageIcon className="w-[18px] h-[18px]" />
                       )}
@@ -258,7 +259,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                         {item.kind === 'thread' ? (
                           <NotionChatBubbleIcon className="w-[18px] h-[18px]" />
                         ) : item.icon ? (
-                          item.icon
+                          <PageIcon icon={item.icon} size={18} />
                         ) : (
                           <NotionPageIcon className="w-[18px] h-[18px]" />
                         )}
@@ -290,7 +291,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                           {item.kind === 'thread' ? (
                             <NotionChatBubbleIcon className="w-4 h-4" />
                           ) : item.icon ? (
-                            item.icon
+                            <PageIcon icon={item.icon} size={16} />
                           ) : (
                             <NotionPageIcon className="w-4 h-4" />
                           )}

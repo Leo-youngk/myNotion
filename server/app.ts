@@ -19,7 +19,7 @@ import { isAiAvatarId } from '../src/lib/aiAvatar';
 import { buildImportPreview } from '../src/lib/workspaceLogic';
 import { PageUnavailableError, RevisionConflictError, WorkspacePersistenceError, type WorkspaceStore } from './db/store';
 import type { WorkspaceDatabase } from './db/seed';
-import { getProvidersMetadata, listProviderModels, pickEffectiveModelRef, quickTestProvider, resolveModelRef, streamCompletion, testProviderConnection } from './ai/providers';
+import { getProvidersMetadata, listProviderModels, pickEffectiveModelRef, quickTestProvider, resolveModelRef, streamCompletion, testProviderConnection, diagnoseGemini } from './ai/providers';
 import { buildInlineMessages, buildInlineSystemPrompt, cleanInlineOutput, type InlineAiRequest } from './ai/inline';
 import { resolveTimeZone } from './ai/clock';
 import type { AgentOrchestrator } from './ai/orchestrator';
@@ -178,7 +178,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const started = performance.now();
     c.header('Cache-Control', 'no-store');
     c.header('X-MyNotion-Release', '2.5.0');
-    c.header('X-MyNotion-Backend', '20261203.1');
+    c.header('X-MyNotion-Backend', '20261204.2');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
       return c.json({ error: '请求来源无效' }, 403);
@@ -611,7 +611,9 @@ export function createApiApp(deps: AppDeps): Hono {
         attachments: body.attachments, continuationOf: body.continuationOf, timeZone: typeof body.timeZone === 'string' ? body.timeZone.slice(0, 80) : undefined,
         regenerateOf: typeof body.regenerateOf === 'string' ? body.regenerateOf : undefined, origin,
       });
+      console.info('ai_schedule', JSON.stringify({ phase: 'persisted', runId: started.runId, modelRef: requested || null }));
       await deps.scheduleWork();
+      console.info('ai_schedule', JSON.stringify({ phase: 'scheduled', runId: started.runId }));
       return c.json(started, 201);
     } catch (error) {
       if (error instanceof WorkspacePersistenceError) throw error;
@@ -830,6 +832,15 @@ export function createApiApp(deps: AppDeps): Hono {
     const id = body.providerId || body.protocol;
     if (!id) return c.json({ error: '缺少服务商参数' }, 400);
     return c.json(await testProviderConnection(id, providers.read(), body.modelRef));
+  });
+
+  app.post('/api/providers/diagnostics', async (c) => {
+    if (rateLimited(providerTestTimestamps, 'diagnostics:' + clientIp(c), 3)) return c.json({ error: '诊断频率过高，请稍后重试' }, 429);
+    const body = await c.req.json<{ modelRef?: string; thinkingLevel?: 'low' | 'medium' | 'high'; transport?: 'stream' | 'json' }>().catch(() => null);
+    if (!body?.modelRef || resolveModelRef(body.modelRef)?.providerId !== 'gemini') return c.json({ error: '请指定 Gemini 原生模型' }, 400);
+    if ((body.thinkingLevel !== undefined && !['low', 'medium', 'high'].includes(body.thinkingLevel))
+      || (body.transport !== undefined && !['stream', 'json'].includes(body.transport))) return c.json({ error: '诊断参数无效' }, 400);
+    return c.json(await diagnoseGemini(body.modelRef, providers.read(), c.req.raw.signal, body));
   });
 
   app.post('/api/attachments', async (c) => {

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { PageIcon } from './PageIcon';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -315,7 +316,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                           onClick={() => onOpenPage(rec.pageId!)}
                           className="shrink-0 inline-flex items-center gap-1 text-[#37352F] dark:text-[#E3E3E0] underline decoration-black/25 dark:decoration-white/25 underline-offset-2 hover:text-[#191919]"
                         >
-                          {rec.pageIcon && <span>{rec.pageIcon}</span>}
+                          {rec.pageIcon && <PageIcon icon={rec.pageIcon} />}
                           <span className="max-w-[160px] truncate">{rec.pageTitle}</span>
                         </button>
                       )}
@@ -425,7 +426,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                     {rec.status === 'error' ? (
                       <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
                     ) : rec.pageIcon ? (
-                      <span className="text-[15px] shrink-0">{rec.pageIcon}</span>
+                      <PageIcon icon={rec.pageIcon} size={18} />
                     ) : null}
                     <span className={`text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] ${isPending ? 'whitespace-normal break-words line-clamp-3' : 'truncate'}`}>
                       {rec.summary}
