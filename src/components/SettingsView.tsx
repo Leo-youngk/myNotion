@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PageIcon } from './PageIcon';
 import {
   ArchiveRestore,
   CaseSensitive,
@@ -640,7 +641,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[15px] font-medium truncate">
-                      {item.icon || '📄'} {displayTitle(item.title)}
+                      <PageIcon icon={item.icon} /> {displayTitle(item.title)}
                     </span>
                     <span className="text-[12.5px] text-[#8A8A8E] tabular-nums shrink-0">{item.blockCount} 段</span>
                   </div>

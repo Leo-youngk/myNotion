@@ -37,6 +37,7 @@ import { api, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
 import { offlineStore } from '../lib/offlineStore';
 import { registerUpdatePreparation } from '../lib/pwaUpdates';
+import { PageIcon } from './PageIcon';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
 import {
   AgentAvatarBadge,
@@ -2090,7 +2091,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <span>{p.icon || '📄'}</span>
+                  <PageIcon icon={p.icon} />
                   <span className="text-[15px] truncate">{p.title || '无标题'}</span>
                 </div>
                 {selected && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}

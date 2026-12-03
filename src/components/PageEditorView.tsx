@@ -30,6 +30,8 @@ import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
 import { registerUpdatePreparation } from '../lib/pwaUpdates';
+import { PageIcon } from './PageIcon';
+import { PageIconPicker } from './PageIconPicker';
 import { displayTitle, editableTitle } from '../lib/pageTitle';
 import { clockTime, friendlyTime } from '../lib/friendlyTime';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
@@ -49,11 +51,6 @@ const COVER_PRESETS: { key: string; label: string; style: string }[] = [
   { key: 'cover-slate', label: '海雾石板', style: 'from-[#222B36] via-[#313F50] to-[#1E252E]' },
   { key: 'cover-sand', label: '暖砂纸纹', style: 'from-[#3B332A] via-[#4F4438] to-[#2B251F]' },
   { key: 'cover-dusk', label: '暮色陶土', style: 'from-[#36272B] via-[#4A343B] to-[#271E21]' },
-];
-
-const EMOJI_CHOICES = [
-  '📄', '📝', '📖', '📚', '🌿', '🧘', '📐', '🌱', '🎙️', '📓',
-  '🗂️', '🪶', '💡', '✦', '🧭', '📌', '⚡', '🎯', '🔖', '🛠️',
 ];
 
 interface PageEditorViewProps {
@@ -521,7 +518,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           <nav className="hidden sm:flex items-center gap-1 min-w-0 text-[14px] text-[#191919] dark:text-[#EBEBEB]" aria-label="页面路径">
             {!hideBack && <span className="text-[#8F8E8A]">{parentLabel} /</span>}
             <span className="truncate max-w-[280px] px-1 py-0.5 font-medium">
-              {page?.icon ? `${page.icon} ` : ''}
+              {page?.icon && <><PageIcon icon={page.icon} size={14} />{' '}</>}
               {titleLabel}
             </span>
           </nav>
@@ -729,7 +726,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 aria-label="更换页面图标"
                 className="relative mb-2 -ml-1 w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] rounded-lg text-[54px] sm:text-[62px] leading-none flex items-center justify-center hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors disabled:pointer-events-none"
               >
-                {page.icon}
+                <PageIcon icon={page.icon} size="1em" />
               </button>
             )}
 
@@ -829,7 +826,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                     onClick={() => handleOpenPage(bl.pageId)}
                     className="w-full h-8 px-2 rounded-md flex items-center gap-2 text-left text-[14px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
                   >
-                    <span>{bl.icon || '📄'}</span>
+                    <PageIcon icon={bl.icon} />
                     <span className="truncate underline decoration-black/20 dark:decoration-white/20 underline-offset-[3px]">{bl.title}</span>
                   </button>
                 ))}
@@ -1073,35 +1070,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
       {/* Icon Picker */}
       <ActionSheet open={showIconPicker} title="选择页面图标" onClose={() => setShowIconPicker(false)}>
-        <div className="p-2">
-          <div className="grid grid-cols-5 gap-2">
-            {EMOJI_CHOICES.map((em) => (
-              <button
-                key={em}
-                type="button"
-                onClick={() => {
-                  void handleMetaUpdate({ icon: em });
-                  setShowIconPicker(false);
-                }}
-                className="h-12 rounded-xl text-[24px] flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-              >
-                {em}
-              </button>
-            ))}
-          </div>
-          {page?.icon && (
-            <button
-              type="button"
-              onClick={() => {
-                void handleMetaUpdate({ icon: null });
-                setShowIconPicker(false);
-              }}
-              className="mt-3 w-full h-10 rounded-xl text-[14px] text-red-500 hover:bg-red-500/10"
-            >
-              移除图标
-            </button>
-          )}
-        </div>
+        <PageIconPicker value={page?.icon} onSelect={(icon) => { void handleMetaUpdate({ icon }); setShowIconPicker(false); }}
+          onRemove={() => { void handleMetaUpdate({ icon: null }); setShowIconPicker(false); }} />
       </ActionSheet>
 
       {/* Cover Picker */}
@@ -1167,7 +1137,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 }}
                 className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-[15px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >
-                <span>{p.icon || '📄'}</span>
+                <PageIcon icon={p.icon} />
                 <span className="truncate">{p.title}</span>
               </button>
             ))}

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { PageIcon } from '../components/PageIcon';
 import { BlockNoteSchema, defaultBlockSpecs, defaultInlineContentSpecs, defaultProps } from '@blocknote/core';
 import { createReactBlockSpec, createReactInlineContentSpec } from '@blocknote/react';
 import { requestOpenPage, useRegisteredPage } from './pagesRegistry';
@@ -89,7 +90,7 @@ const SubpageRow: React.FC<{ targetPageId: string; fallbackTitle: string }> = ({
       contentEditable={false}
       onClick={() => targetPageId && requestOpenPage(targetPageId)}
     >
-      <span className="notion-subpage-icon">{live?.icon || '📄'}</span>
+      <span className="notion-subpage-icon"><PageIcon icon={live?.icon} /></span>
       <span className="notion-subpage-title">{title}</span>
     </button>
   );
@@ -118,7 +119,7 @@ const MentionChip: React.FC<{ pageId: string; title: string }> = ({ pageId, titl
       tabIndex={-1}
       onClick={() => pageId && requestOpenPage(pageId)}
     >
-      <span className="notion-mention-icon">{live?.icon || '📄'}</span>
+      <span className="notion-mention-icon"><PageIcon icon={live?.icon} /></span>
       <span className="notion-mention-title">{live?.title || title || '无标题'}</span>
     </span>
   );

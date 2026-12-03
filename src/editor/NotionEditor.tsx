@@ -1,4 +1,5 @@
 import React, { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { PageIcon } from '../components/PageIcon';
 import { filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from '@blocknote/core/extensions';
 import { zh } from '@blocknote/core/locales';
 import {
@@ -688,7 +689,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           .map((p) => ({
             title: p.title || '无标题',
             group: '链接到页面',
-            icon: <span className="text-[16px] leading-none">{p.icon || '📄'}</span>,
+            icon: <PageIcon icon={p.icon} size={16} />,
             onItemClick: () => {
               editor.insertInlineContent([
                 { type: 'pageMention', props: { pageId: p.id, title: p.title || '无标题' } },

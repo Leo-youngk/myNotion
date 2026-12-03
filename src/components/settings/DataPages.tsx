@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { PageIcon } from '../PageIcon';
 import { FileWarning, Trash2 } from 'lucide-react';
 import type { Page } from '../../types/workspace';
 import type { LocalDraft } from '../../lib/offlineSync';
@@ -43,7 +44,7 @@ export const TrashPage: React.FC<{
           return (
             <SettingsRow
               key={page.id}
-              icon={<span className="text-[20px] leading-none">{page.icon || '📄'}</span>}
+              icon={<PageIcon icon={page.icon} size={20} />}
               label={title}
               sublabel={page.deletedAt ? '删除于 ' + friendlyTime(page.deletedAt) : undefined}
               trailing={

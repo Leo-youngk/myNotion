@@ -1,4 +1,5 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { PageIcon } from './PageIcon';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ChevronRight,
@@ -217,7 +218,7 @@ export const HomeView = memo(function HomeView({
               className="notion-row notion-home-row flex-1 min-w-0 pl-2 py-1 pr-1 flex items-center gap-2.5 text-left rounded-[11px]"
             >
               <span className="notion-home-icon shrink-0 flex items-center justify-center leading-none text-[#7D7C78] dark:text-[#8E8C87]">
-                {page.icon ? page.icon : <NotionPageIcon className="w-[1.45em] h-[1.45em]" />}
+                {page.icon ? <PageIcon icon={page.icon} /> : <NotionPageIcon className="w-[1.45em] h-[1.45em]" />}
               </span>
               <span
                 className={`notion-ui-text truncate ${
@@ -357,7 +358,7 @@ export const HomeView = memo(function HomeView({
                           {item.kind === 'thread' ? (
                             <NotionChatBubbleIcon className="w-[1.3em] h-[1.3em]" />
                           ) : displayIcon ? (
-                            displayIcon
+                            <PageIcon icon={displayIcon} />
                           ) : (
                             <NotionPageIcon className="w-[1.45em] h-[1.45em]" />
                           )}
@@ -417,7 +418,7 @@ export const HomeView = memo(function HomeView({
                           className="notion-row notion-home-row w-full px-2 py-1 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
                         >
                           <span className="notion-home-icon shrink-0 flex items-center justify-center leading-none text-[#7D7C78] dark:text-[#8E8C87]">
-                            {page.icon ? page.icon : <NotionPageIcon className="w-[1.45em] h-[1.45em]" />}
+                            {page.icon ? <PageIcon icon={page.icon} /> : <NotionPageIcon className="w-[1.45em] h-[1.45em]" />}
                           </span>
                           <span
                             className={`notion-ui-text truncate ${
@@ -643,7 +644,7 @@ export const HomeView = memo(function HomeView({
                   }}
                   className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-2.5 text-[15.5px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                 >
-                  <span className="shrink-0 w-5 text-center">{candidate.icon || '📄'}</span>
+                  <span className="shrink-0 w-5 text-center"><PageIcon icon={candidate.icon} /></span>
                   <span className={`truncate ${!candidate.title.trim() ? 'text-[#9B9A97]' : ''}`}>
                     {candidate.title.trim() || '无标题'}
                   </span>
