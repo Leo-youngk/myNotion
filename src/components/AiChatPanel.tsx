@@ -1262,8 +1262,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
       >
-        <div aria-hidden="true" className="notion-safe-top-shield" />
-
         <div className="pointer-events-auto flex items-center gap-2 min-w-0">
           {isModal ? (
             <NotionGlassButton

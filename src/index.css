@@ -491,28 +491,6 @@
   }
 }
 
-/*
- * Status-bar / Dynamic Island safe-area shield: pure GPU gradient fade (no expensive masked backdrop-blur pass)
- * so scrolling lists stay locked at 60/120Hz while clearing clock/battery/Dynamic Island cleanly.
- */
-.notion-safe-top-shield {
-  position: absolute;
-  inset-inline: 0;
-  top: 0;
-  height: calc(var(--safe-top) + 20px);
-  pointer-events: none;
-  z-index: -1;
-  background: linear-gradient(
-    to bottom,
-    var(--shield-surface, var(--surface-canvas)) 0 var(--safe-top),
-    transparent 100%
-  );
-}
-
-.notion-safe-top-shield-home {
-  --shield-surface: var(--surface-home);
-}
-
 /* Top soft fade behind floating headers so scrolling text dissolves cleanly */
 .notion-top-fade {
   background: linear-gradient(

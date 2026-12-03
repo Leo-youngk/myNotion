@@ -216,8 +216,6 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
       className="notion-top-fade notion-top-fade-home pointer-events-none absolute inset-x-0 top-0 z-20 pl-[18px] pr-4 sm:px-5 pb-3.5 flex items-center gap-1"
       style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 6px))' }}
     >
-      <div aria-hidden="true" className="notion-safe-top-shield notion-safe-top-shield-home" />
-
       {/* Native workspace avatar: frosted ring with a hairline outline around a soft gray disc. */}
       <NotionGlassButton
         variant="ring"
