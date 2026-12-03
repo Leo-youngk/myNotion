@@ -288,6 +288,13 @@ function headers(ep: Endpoint, sessionId: string | undefined, isStream: boolean)
 const anthropicPath = (base: string, path: string) => (base.endsWith('/v1') ? base : base + '/v1') + path;
 const geminiPath = (base: string, path: string) => (/\/v1(?:beta)?$/.test(base) ? base : base + '/v1beta') + path;
 
+// Gemini 3+ uses levels; sending these to older models is an INVALID_ARGUMENT error.
+function geminiThinking(ep: Endpoint, fast = false) {
+  const level = fast ? 'low' : ep.setup?.reasoning;
+  return level && /^gemini-(?:[3-9]|[1-9]\d)/i.test(ep.model)
+    ? { thinkingConfig: { thinkingLevel: level.toUpperCase() } } : {};
+}
+
 async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace): Promise<Response> {
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal]);
@@ -336,19 +343,22 @@ async function readUpstreamError(response: Response, signal: AbortSignal) {
 }
 
 /** Authenticated diagnostic only: fixed minimal payload, no history/tools, same saved key and endpoint. */
-export async function diagnoseGemini(modelRef: string, overrides: ProviderOverrides, signal: AbortSignal) {
+export async function diagnoseGemini(modelRef: string, overrides: ProviderOverrides, signal: AbortSignal,
+  options: { thinkingLevel?: 'low' | 'medium' | 'high'; transport?: 'stream' | 'json' } = {}) {
   const ep = endpoint(modelRef, overrides);
   if (ep.def.protocol !== 'gemini') throw new Error('此诊断仅用于 Gemini 原生协议');
-  const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse');
+  const streaming = options.transport !== 'json';
+  const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + (streaming ? ':streamGenerateContent?alt=sse' : ':generateContent'));
   const trace = new ProviderRequestTrace({ id: 'probe-' + crypto.randomUUID(), kind: 'direct' }, ep.def.id, ep.model, safeProviderEndpoint(url));
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(110_000)]);
   let stop = '', outputChars = 0, code: string | undefined, category: string | undefined, upstreamStatus: number | undefined;
-  let ok = false;
+  let ok = false, failureKind: string | null = null;
+  const thinking = options.thinkingLevel ? geminiThinking({ ...ep, setup: { ...ep.setup, reasoning: options.thinkingLevel } }) : geminiThinking(ep);
   try {
     const response = await requestWithTimeout(providerFetch(ep.def, url, {
-      method: 'POST', headers: headers(ep, undefined, true), signal: linked, redirect: 'manual',
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply only OK.' }] }], generationConfig: { maxOutputTokens: 2048 } }),
+      method: 'POST', headers: { ...headers(ep, undefined, true), Accept: streaming ? 'text/event-stream' : 'application/json' }, signal: linked, redirect: 'manual',
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply only OK.' }] }], generationConfig: { maxOutputTokens: 2048, ...thinking } }),
     }), linked, 90_000, '等待 Gemini 响应头超时');
     trace.headers(response.status);
     if (!response.ok) {
@@ -356,7 +366,11 @@ export async function diagnoseGemini(modelRef: string, overrides: ProviderOverri
       ({ code, category, upstreamStatus } = await readUpstreamError(response, linked));
       throw new Error('upstream_http');
     }
-    for await (const payload of iterateSse(response, linked)) {
+    async function* payloads() {
+      if (streaming) yield* iterateSse(response, linked);
+      else yield await requestWithTimeout(response.text(), linked, 15_000, '读取 Gemini 响应超时');
+    }
+    for await (const payload of payloads()) {
       trace.event();
       const event = parseSseJson<GeminiEvent>(payload);
       if (event.error) { ({ code, category, upstreamStatus } = safeUpstreamError(event)); throw new Error('upstream_stream'); }
@@ -366,9 +380,14 @@ export async function diagnoseGemini(modelRef: string, overrides: ProviderOverri
     }
     ok = stop === 'STOP' && outputChars > 0;
     trace.emit(ok ? 'done' : 'incomplete');
-  } catch { trace.error(code, category, upstreamStatus); }
+  } catch (error) {
+    failureKind = code || upstreamStatus || trace.stage === 'http_error' ? 'upstream_error'
+      : signal.aborted ? 'cancelled' : error instanceof ProviderStreamError || linked.aborted ? 'local_deadline' : 'transport_error';
+    trace.error(code, category, upstreamStatus);
+  }
   finally { controller.abort(); }
   return { ok, modelRef, endpoint: trace.endpoint, traceId: trace.context.id, httpStatus: trace.status ?? null,
+    transport: streaming ? 'stream' : 'json', thinkingLevel: thinking.thinkingConfig?.thinkingLevel ?? 'model-default', failureKind,
     headersMs: trace.headersMs ?? null, firstEventMs: trace.firstEventMs ?? null, firstTextMs: trace.firstTextMs ?? null,
     totalMs: Date.now() - trace.started, failureStage: ok ? null : trace.stage, code: code ?? null, category: category ?? null, upstreamStatus: upstreamStatus ?? null, finishReason: stop || null, outputChars };
 }
@@ -777,6 +796,7 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       generationConfig: {
         ...(max ? { maxOutputTokens: max } : {}),
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        ...geminiThinking(ep, opts.fast),
       },
     }, opts.signal, opts.sessionId, trace), opts.signal, 2);
     let text = '', stop = '';

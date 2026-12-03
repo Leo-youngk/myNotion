@@ -50,3 +50,36 @@ test('provider timing separates waiting for headers, first event, and streaming;
   assert.deepEqual(stages, ['request', 'error:await_headers', 'headers', 'error:await_first_event', 'first_event', 'first_text', 'error:stream']);
   assert.deepEqual(safeUpstreamError({ error: { status: 'INVALID_ARGUMENT', code: 400, message: 'Secret prompt' } }), { code: 'INVALID_ARGUMENT', category: undefined, upstreamStatus: 400 });
 });
+
+test('Gemini honors saved thinking levels and quick checks use LOW without changing normal defaults or older models', async () => {
+  const previous = globalThis.fetch;
+  const bodies: { generationConfig: { thinkingConfig?: { thinkingLevel: string } } }[] = [];
+  globalThis.fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return sse({ candidates: [{ content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] });
+  };
+  try {
+    const params = { modelRef, overrides, system: 'test', messages: [{ role: 'user' as const, content: 'OK?' }], signal: new AbortController().signal, onDelta: () => {} };
+    await streamCompletion(params);
+    await streamCompletion({ ...params, overrides: { gemini: { ...overrides.gemini, reasoning: 'medium' } } });
+    await streamCompletion({ ...params, fast: true });
+    await streamCompletion({ ...params, modelRef: 'gemini:gemini-2.5-pro', fast: true });
+    assert.equal(bodies[0].generationConfig.thinkingConfig, undefined);
+    assert.deepEqual(bodies[1].generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
+    assert.deepEqual(bodies[2].generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+    assert.equal(bodies[3].generationConfig.thinkingConfig, undefined);
+  } finally { globalThis.fetch = previous; }
+});
+
+test('minimal JSON diagnostic keeps the same model and records the actual non-streaming endpoint', async () => {
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    assert.ok(String(input).endsWith('/models/gemini-4-neon:generateContent'));
+    assert.deepEqual(JSON.parse(String(init?.body)).generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+    return Response.json({ candidates: [{ content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] });
+  };
+  try {
+    const result = await diagnoseGemini(modelRef, overrides, new AbortController().signal, { thinkingLevel: 'low', transport: 'json' });
+    assert.equal(result.ok, true); assert.equal(result.thinkingLevel, 'LOW'); assert.equal(result.httpStatus, 200);
+  } finally { globalThis.fetch = previous; }
+});

@@ -836,9 +836,11 @@ export function createApiApp(deps: AppDeps): Hono {
 
   app.post('/api/providers/diagnostics', async (c) => {
     if (rateLimited(providerTestTimestamps, 'diagnostics:' + clientIp(c), 3)) return c.json({ error: '诊断频率过高，请稍后重试' }, 429);
-    const body = await c.req.json<{ modelRef?: string }>().catch(() => null);
+    const body = await c.req.json<{ modelRef?: string; thinkingLevel?: 'low' | 'medium' | 'high'; transport?: 'stream' | 'json' }>().catch(() => null);
     if (!body?.modelRef || resolveModelRef(body.modelRef)?.providerId !== 'gemini') return c.json({ error: '请指定 Gemini 原生模型' }, 400);
-    return c.json(await diagnoseGemini(body.modelRef, providers.read(), c.req.raw.signal));
+    if ((body.thinkingLevel !== undefined && !['low', 'medium', 'high'].includes(body.thinkingLevel))
+      || (body.transport !== undefined && !['stream', 'json'].includes(body.transport))) return c.json({ error: '诊断参数无效' }, 400);
+    return c.json(await diagnoseGemini(body.modelRef, providers.read(), c.req.raw.signal, body));
   });
 
   app.post('/api/attachments', async (c) => {
