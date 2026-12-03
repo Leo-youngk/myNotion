@@ -83,3 +83,33 @@ test('minimal JSON diagnostic keeps the same model and records the actual non-st
     assert.equal(result.ok, true); assert.equal(result.thinkingLevel, 'LOW'); assert.equal(result.httpStatus, 200);
   } finally { globalThis.fetch = previous; }
 });
+
+test('a valid Gemini response at 33 seconds survives the former 30-second cutoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const previous = globalThis.fetch;
+  globalThis.fetch = async () => new Promise(resolve => setTimeout(() => resolve(sse({ candidates: [{ content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] })), 33_000));
+  try {
+    const result = streamCompletion({ modelRef, overrides, system: 'test', messages: [{ role: 'user', content: 'OK?' }], signal: new AbortController().signal, onDelta: () => {} });
+    t.mock.timers.tick(33_000);
+    assert.equal(await result, 'OK');
+  } finally { globalThis.fetch = previous; t.mock.timers.reset(); }
+});
+
+test('Gemini key-save validation does not start generation or change the selected model', async () => {
+  const { quickTestProvider } = await import('./providers');
+  const previous = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    calls.push(String(input));
+    assert.equal(init?.method, 'GET');
+    return Response.json({ name: 'models/gemini-4-neon' });
+  };
+  try {
+    const result = await quickTestProvider('gemini', overrides);
+    assert.equal(result.ok, true);
+    assert.equal(result.modelRef, modelRef);
+    assert.equal(result.message, 'Key 与模型已验证');
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].endsWith('/models/gemini-4-neon'));
+  } finally { globalThis.fetch = previous; }
+});

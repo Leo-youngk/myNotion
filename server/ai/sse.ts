@@ -13,13 +13,14 @@ export function requestWithTimeout<T>(promise: Promise<T>, signal: AbortSignal, 
   });
 }
 
-export async function* iterateSse(response: Response, signal: AbortSignal): AsyncGenerator<string> {
+export async function* iterateSse(response: Response, signal: AbortSignal, options: { firstEventTimeoutMs?: number } = {}): AsyncGenerator<string> {
   if (!response.body) throw new ProviderStreamError('模型接口未返回内容');
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   let buffer = '';
   let data: string[] = [];
   let firstEvent = true;
+  const firstEventDeadline = Date.now() + (options.firstEventTimeoutMs ?? 125_000);
 
   const consumeLine = (line: string): string | null => {
     if (line === '') {
@@ -43,7 +44,7 @@ export async function* iterateSse(response: Response, signal: AbortSignal): Asyn
       const chunk = await requestWithTimeout(
         reader.read(),
         signal,
-        firstEvent ? 125_000 : 95_000,
+        firstEvent ? Math.max(1, firstEventDeadline - Date.now()) : 95_000,
         firstEvent ? '等待模型首个响应超时' : '模型流式连接长时间无响应',
         !firstEvent,
       );

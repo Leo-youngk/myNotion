@@ -14,6 +14,7 @@ import type { AttachmentService } from '../files/attachments';
 import type { ProviderSetup } from '../db/seed';
 import { iterateSse, parseSseJson, parseToolArguments, ProviderStreamError, requestWithTimeout } from './sse';
 import type { WorkspaceStore } from '../db/store';
+import { GEMINI_FIRST_RESPONSE_MS, headerWaitMs, remainingFirstEventMs } from './providerTiming';
 import { ProviderRequestTrace, safeProviderEndpoint, safeUpstreamError, type ProviderTraceContext } from './providerTrace';
 import {
   executeWorkspaceTool,
@@ -304,7 +305,7 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
       method: isStream ? 'POST' : 'GET',
       body: isStream ? JSON.stringify(body) : undefined,
       headers: headers(ep, sessionId, isStream), redirect: 'manual', signal: linked,
-    }), signal, 30_000, '模型接口连接超时');
+    }), signal, headerWaitMs(ep.def.protocol, isStream), ep.def.protocol === 'gemini' && isStream ? '等待 Gemini 首次响应超时（尚未收到响应头）' : '模型接口连接超时');
     trace?.headers(response.status);
     if (!response.ok) {
       if (trace) trace.stage = 'http_error';
@@ -320,7 +321,7 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
     return response;
   } catch (error) {
     controller.abort();
-    trace?.error((error as { code?: string }).code, (error as { category?: string }).category, (error as { upstreamStatus?: number }).upstreamStatus);
+    if (error instanceof ProviderStreamError) Object.assign(error, { code: 'LOCAL_HEADER_TIMEOUT', category: 'local_header_timeout' });
     throw error;
   }
 }
@@ -439,8 +440,8 @@ export async function testProviderConnection(providerId: string, overrides: Prov
     if (resolveModelRef(selected)?.providerId !== providerId) throw new Error('请选择要验证的服务商模型');
     await streamCompletion({
       modelRef: selected, overrides, system: 'Reply with OK.',
-      messages: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(35_000),
-      maxTokens: 512, onDelta: () => {}, fast: true,
+      messages: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(protocol === 'gemini' ? GEMINI_FIRST_RESPONSE_MS + 5000 : 35_000),
+      maxTokens: protocol === 'gemini' ? 2048 : 512, onDelta: () => {}, fast: true,
     });
     return { ok: true, protocol, latencyMs: Date.now() - start, message: '已收到所选模型的完整流式回复', detectedModels };
   } catch (error) {
@@ -464,6 +465,13 @@ export async function quickTestProvider(providerId: string, overrides: ProviderO
   try {
     if (!def || !model) throw new Error('没有可测试的模型');
     const ep = endpoint(modelRef, overrides);
+    if (def.protocol === 'gemini') {
+      // Key-save checks validate authentication and model availability, without starting a billed generation.
+      // A slow first inference must not be reported as an invalid key or failed network connection.
+      const response = await connect(ep, geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model)), undefined, AbortSignal.timeout(timeoutMs));
+      await response.body?.cancel();
+      return { ok: true, latencyMs: Date.now() - start, message: 'Key 与模型已验证', modelRef };
+    }
     const send = protocol(ep, {
       system: 'Reply with OK.', history: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(timeoutMs),
       maxTokens: 32, fast: true, tools: false, onDelta: () => {},
@@ -804,7 +812,7 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     const beat = thinkingBeat(opts, roundStartedAt);
     const parts: GeminiPart[] = [];
     const toolCalls: { name: string; id?: string; args?: Json }[] = [];
-    for await (const payload of iterateSse(response, opts.signal)) {
+    for await (const payload of iterateSse(response, opts.signal, { firstEventTimeoutMs: remainingFirstEventMs(roundStartedAt) })) {
       trace.event();
       const event = parseSseJson<GeminiEvent>(payload);
       if (event.error) {
