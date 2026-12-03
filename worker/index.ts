@@ -4,6 +4,7 @@
  * A single DO instance owns the workspace (same in-memory model as the Node server), which keeps
  * streaming AI runs, revisions and conflict checks consistent for one personal user.
  */
+import { runReleaseSmoke } from './releaseSmoke';
 import { DurableObject } from 'cloudflare:workers';
 import type { Hono } from 'hono';
 import { createApiApp, type BlobStorage } from '../server/app';
@@ -18,6 +19,7 @@ interface Env {
   ASSETS: Fetcher;
   PARSER: Fetcher;
   ACCESS_CODE?: string;
+  RELEASE_SMOKE?: string;
   MYNOTION_CONFIG_KEY?: string;
 }
 
@@ -117,6 +119,22 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (this.attachments.hasPending() || this.orchestrator.hasQueued()) await this.scheduleWork();
   }
 
+  async releaseSmoke(id: string): Promise<void> {
+    const config = JSON.parse(this.env.RELEASE_SMOKE || 'null') as { id?: string; expires?: number } | null;
+    if (!config || config.id !== id || (config.expires || 0) < Date.now()) return;
+    const claimed = await this.ctx.blockConcurrencyWhile(async () => {
+      const key = 'release-smoke:' + id;
+      if (await this.ctx.storage.get(key)) return false;
+      await this.ctx.storage.put(key, 'started');
+      return true;
+    });
+    if (!claimed) return;
+    const work = runReleaseSmoke(request => this.fetch(request), this.env.ASSETS, this.env.ACCESS_CODE || '', id)
+      .catch(error => console.error('release_smoke', JSON.stringify({ id, stage: 'failed', errorName: error instanceof Error ? error.message : 'UnknownSmokeError' })))
+      .finally(async () => { await this.ctx.storage.sync(); });
+    this.ctx.waitUntil(work);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const response = await this.app!.fetch(request);
     if (response.ok && request.method !== 'GET') await this.ctx.storage.sync();
@@ -125,6 +143,12 @@ export class WorkspaceDO extends DurableObject<Env> {
 }
 
 export default {
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    const config = JSON.parse(env.RELEASE_SMOKE || 'null') as { id?: string; expires?: number } | null;
+    if (!config?.id || (config.expires || 0) < Date.now()) return;
+    const stub = env.WORKSPACE.get(env.WORKSPACE.idFromName('personal'));
+    ctx.waitUntil(stub.releaseSmoke(config.id));
+  },
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
