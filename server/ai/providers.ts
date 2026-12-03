@@ -14,6 +14,7 @@ import type { AttachmentService } from '../files/attachments';
 import type { ProviderSetup } from '../db/seed';
 import { iterateSse, parseSseJson, parseToolArguments, ProviderStreamError, requestWithTimeout } from './sse';
 import type { WorkspaceStore } from '../db/store';
+import { ProviderRequestTrace, safeProviderEndpoint, safeUpstreamError, type ProviderTraceContext } from './providerTrace';
 import {
   executeWorkspaceTool,
   getToolSchemasForAllowed,
@@ -287,7 +288,7 @@ function headers(ep: Endpoint, sessionId: string | undefined, isStream: boolean)
 const anthropicPath = (base: string, path: string) => (base.endsWith('/v1') ? base : base + '/v1') + path;
 const geminiPath = (base: string, path: string) => (/\/v1(?:beta)?$/.test(base) ? base : base + '/v1beta') + path;
 
-async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string): Promise<Response> {
+async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace): Promise<Response> {
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal]);
   try {
@@ -297,21 +298,79 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
       body: isStream ? JSON.stringify(body) : undefined,
       headers: headers(ep, sessionId, isStream), redirect: 'manual', signal: linked,
     }), signal, 30_000, '模型接口连接超时');
+    trace?.headers(response.status);
     if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
+      if (trace) trace.stage = 'http_error';
+      const detail = await readUpstreamError(response, signal);
       const retry = response.headers.get('Retry-After');
       const retryAfter = retry ? (/^\d+(?:\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : undefined;
       const hint = response.status === 429 ? '，请求频率已达到上游限制' : '';
       const message = response.status === 401 || response.status === 403
         ? 'API Key 无效或没有权限（HTTP ' + response.status + '）'
         : '模型接口返回 HTTP ' + response.status + hint;
-      throw Object.assign(new Error(message), { status: response.status, retryAfter });
+      throw Object.assign(new Error(message + (detail.code ? '（' + detail.code + '）' : '')), { status: response.status, retryAfter, ...detail });
     }
     return response;
   } catch (error) {
     controller.abort();
+    trace?.error((error as { code?: string }).code, (error as { category?: string }).category, (error as { upstreamStatus?: number }).upstreamStatus);
     throw error;
   }
+}
+
+async function readUpstreamError(response: Response, signal: AbortSignal) {
+  if (!response.body) return {};
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (text.length < 16_384) {
+      const part = await requestWithTimeout(reader.read(), signal, 3000, '读取模型错误响应超时');
+      if (part.done) break;
+      text += decoder.decode(part.value.subarray(0, 16_384 - text.length), { stream: true });
+    }
+    text += decoder.decode();
+    return safeUpstreamError(JSON.parse(text));
+  } catch { return {}; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
+/** Authenticated diagnostic only: fixed minimal payload, no history/tools, same saved key and endpoint. */
+export async function diagnoseGemini(modelRef: string, overrides: ProviderOverrides, signal: AbortSignal) {
+  const ep = endpoint(modelRef, overrides);
+  if (ep.def.protocol !== 'gemini') throw new Error('此诊断仅用于 Gemini 原生协议');
+  const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse');
+  const trace = new ProviderRequestTrace({ id: 'probe-' + crypto.randomUUID(), kind: 'direct' }, ep.def.id, ep.model, safeProviderEndpoint(url));
+  const controller = new AbortController();
+  const linked = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(110_000)]);
+  let stop = '', outputChars = 0, code: string | undefined, category: string | undefined, upstreamStatus: number | undefined;
+  let ok = false;
+  try {
+    const response = await requestWithTimeout(providerFetch(ep.def, url, {
+      method: 'POST', headers: headers(ep, undefined, true), signal: linked, redirect: 'manual',
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply only OK.' }] }], generationConfig: { maxOutputTokens: 2048 } }),
+    }), linked, 90_000, '等待 Gemini 响应头超时');
+    trace.headers(response.status);
+    if (!response.ok) {
+      trace.stage = 'http_error';
+      ({ code, category, upstreamStatus } = await readUpstreamError(response, linked));
+      throw new Error('upstream_http');
+    }
+    for await (const payload of iterateSse(response, linked)) {
+      trace.event();
+      const event = parseSseJson<GeminiEvent>(payload);
+      if (event.error) { ({ code, category, upstreamStatus } = safeUpstreamError(event)); throw new Error('upstream_stream'); }
+      const candidate = event.candidates?.[0];
+      stop = candidate?.finishReason || stop;
+      for (const part of candidate?.content?.parts || []) if (part.text && !part.thought) { trace.text(); outputChars += part.text.length; }
+    }
+    ok = stop === 'STOP' && outputChars > 0;
+    trace.emit(ok ? 'done' : 'incomplete');
+  } catch { trace.error(code, category, upstreamStatus); }
+  finally { controller.abort(); }
+  return { ok, modelRef, endpoint: trace.endpoint, traceId: trace.context.id, httpStatus: trace.status ?? null,
+    headersMs: trace.headersMs ?? null, firstEventMs: trace.firstEventMs ?? null, firstTextMs: trace.firstTextMs ?? null,
+    totalMs: Date.now() - trace.started, failureStage: ok ? null : trace.stage, code: code ?? null, category: category ?? null, upstreamStatus: upstreamStatus ?? null, finishReason: stop || null, outputChars };
 }
 
 async function retryConnect(request: () => Promise<Response>, signal: AbortSignal, retries: number): Promise<Response> {
@@ -463,6 +522,7 @@ interface Round {
 }
 
 interface ProtocolOptions {
+  trace?: ProviderTraceContext;
   system: string;
   history: ModelMessage[];
   signal: AbortSignal;
@@ -513,7 +573,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
   // Tools announced early (name seen in the stream) aren't announced again right before they execute.
   let announced = 0;
   const send = protocol(ep, {
-    ...params, system: params.systemInstruction, tools: ep.setup?.tools !== false, onDelta: params.callbacks.onDelta,
+    ...params, trace: { id: params.runId, kind: 'app' }, system: params.systemInstruction, tools: ep.setup?.tools !== false, onDelta: params.callbacks.onDelta,
     onToolStart: (name) => { announced += 1; params.callbacks.onToolStart(name); },
     onThinking: params.callbacks.onThinking,
   });
@@ -708,27 +768,35 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
   return async (round: number): Promise<Round> => {
     const max = opts.maxTokens ?? ep.setup?.maxOutput;
     const roundStartedAt = Date.now();
-    const response = await retryConnect(() => connect(ep, geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse'), {
+    const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse');
+    const trace = new ProviderRequestTrace(opts.trace || { id: 'gemini-' + crypto.randomUUID(), kind: 'provider-test' }, ep.def.id, ep.model, safeProviderEndpoint(url));
+    try {
+    const response = await retryConnect(() => connect(ep, url, {
       systemInstruction: { parts: [{ text: opts.system }] }, contents,
       ...(schemas?.gemini.length ? { tools: [{ functionDeclarations: schemas.gemini }] } : {}),
       generationConfig: {
         ...(max ? { maxOutputTokens: max } : {}),
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
       },
-    }, opts.signal, opts.sessionId), opts.signal, 2);
+    }, opts.signal, opts.sessionId, trace), opts.signal, 2);
     let text = '', stop = '';
     let usage: AiUsage | undefined;
     const beat = thinkingBeat(opts, roundStartedAt);
     const parts: GeminiPart[] = [];
     const toolCalls: { name: string; id?: string; args?: Json }[] = [];
     for await (const payload of iterateSse(response, opts.signal)) {
+      trace.event();
       const event = parseSseJson<GeminiEvent>(payload);
-      if (event.error || event.promptFeedback?.blockReason) throw new ProviderStreamError('Gemini 拒绝或中断了模型请求', Boolean(text));
+      if (event.error) {
+        const detail = safeUpstreamError(event);
+        throw Object.assign(new ProviderStreamError('Gemini 返回流式错误' + (detail.code ? '（' + detail.code + '）' : ''), Boolean(text)), detail);
+      }
+      if (event.promptFeedback?.blockReason) throw new ProviderStreamError('Gemini 拒绝了模型请求', Boolean(text));
       const candidate = event.candidates?.[0];
       if (candidate?.finishReason) stop = candidate.finishReason;
       for (const part of candidate?.content?.parts ?? []) {
         parts.push(part);
-        if (part.text && !part.thought) { text += part.text; opts.onDelta(part.text); }
+        if (part.text && !part.thought) { trace.text(); text += part.text; opts.onDelta(part.text); }
         if (part.thought) beat();
         if (part.functionCall) {
           toolCalls.push(part.functionCall);
@@ -747,6 +815,7 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     opts.signal.throwIfAborted();
     if (stop === 'MAX_TOKENS') throw new ProviderStreamError('Gemini 已达到输出长度上限，可继续生成', true);
     if (stop !== 'STOP') throw new ProviderStreamError(stop ? 'Gemini 提前结束（' + stop + '）' : 'Gemini 流在收到完成标记前断开', Boolean(text));
+    trace.emit('done');
     return {
       text, usage,
       calls: toolCalls.map((call, index) => ({ id: call.id || String(index), name: call.name, args: parseToolArguments(call.args) })),
@@ -755,6 +824,11 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
         contents.push({ role: 'user', parts: outputs.map((output, index) => ({ functionResponse: { id: toolCalls[index].id, name: toolCalls[index].name, response: output } })) });
       },
     };
+    } catch (error) {
+      const detail = error as { code?: string; category?: string; upstreamStatus?: number };
+      trace.error(detail.code, detail.category, detail.upstreamStatus);
+      throw error;
+    }
   };
 }
 

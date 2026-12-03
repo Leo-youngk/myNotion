@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { diagnoseGemini, streamCompletion } from './providers';
+import { ProviderRequestTrace, safeProviderEndpoint, safeUpstreamError } from './providerTrace';
+
+const overrides = { gemini: { apiKey: 'private-test-key-do-not-log', endpoint: 'https://example.com', models: ['gemini-4-neon'] } };
+const modelRef = 'gemini:gemini-4-neon';
+const sse = (event: unknown) => new Response('data: ' + JSON.stringify(event) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+
+test('minimal Gemini probe uses the identical model endpoint and credential as the application protocol, without history or tools', async () => {
+  const previous = globalThis.fetch;
+  const calls: { url: string; body: Record<string, unknown>; key: string | null }[] = [];
+  globalThis.fetch = async (input, init) => {
+    calls.push({ url: String(input), body: JSON.parse(String(init?.body)), key: new Headers(init?.headers).get('x-goog-api-key') });
+    return sse({ candidates: [{ content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] });
+  };
+  try {
+    const probe = await diagnoseGemini(modelRef, overrides, new AbortController().signal);
+    const answer = await streamCompletion({ modelRef, overrides, system: 'App system', messages: [{ role: 'user', content: 'App history' }], signal: new AbortController().signal, onDelta: () => {} });
+    assert.equal(probe.ok, true); assert.equal(probe.httpStatus, 200); assert.equal(answer, 'OK');
+    assert.equal(calls[0].url, calls[1].url); assert.equal(calls[0].key, calls[1].key);
+    assert.ok(calls[0].url.endsWith('/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse'));
+    assert.equal(calls[0].body.tools, undefined); assert.equal(calls[0].body.systemInstruction, undefined);
+    assert.equal((calls[0].body.contents as unknown[]).length, 1);
+    assert.ok(!JSON.stringify(probe).includes(overrides.gemini.apiKey));
+  } finally { globalThis.fetch = previous; }
+});
+
+test('HTTP failure and HTTP-200 SSE error retain distinct statuses without leaking provider error contents', async () => {
+  const previous = globalThis.fetch;
+  const error = { error: { status: 'DEADLINE_EXCEEDED', code: 504, message: 'Scheduler timed out. key=private-test-key-do-not-log; private prompt content' } };
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify(error), { status: 504 });
+    const http = await diagnoseGemini(modelRef, overrides, new AbortController().signal);
+    assert.equal(http.httpStatus, 504); assert.equal(http.upstreamStatus, 504); assert.equal(http.category, 'upstream_schedule_timeout');
+    globalThis.fetch = async () => sse(error);
+    const stream = await diagnoseGemini(modelRef, overrides, new AbortController().signal);
+    assert.equal(stream.httpStatus, 200); assert.equal(stream.upstreamStatus, 504); assert.equal(stream.failureStage, 'stream');
+    assert.ok(!JSON.stringify([http, stream]).includes('private prompt')); assert.ok(!JSON.stringify([http, stream]).includes(overrides.gemini.apiKey));
+  } finally { globalThis.fetch = previous; }
+});
+
+test('provider timing separates waiting for headers, first event, and streaming; endpoint and error summaries are sanitized', () => {
+  const events: unknown[] = [];
+  const endpoint = safeProviderEndpoint('https://user:password@example.com/v1beta/models/gemini-4-neon:streamGenerateContent?key=secret&alt=sse#hidden');
+  assert.equal(endpoint, 'https://example.com/v1beta/models/gemini-4-neon:streamGenerateContent');
+  const trace = new ProviderRequestTrace({ id: 'test', kind: 'app' }, 'gemini', 'gemini-4-neon', endpoint, (event) => events.push(event));
+  trace.error(); trace.headers(200); trace.error(); trace.event(); trace.text(); trace.error();
+  const stages = (events as { stage: string }[]).map((event) => event.stage);
+  assert.deepEqual(stages, ['request', 'error:await_headers', 'headers', 'error:await_first_event', 'first_event', 'first_text', 'error:stream']);
+  assert.deepEqual(safeUpstreamError({ error: { status: 'INVALID_ARGUMENT', code: 400, message: 'Secret prompt' } }), { code: 'INVALID_ARGUMENT', category: undefined, upstreamStatus: 400 });
+});

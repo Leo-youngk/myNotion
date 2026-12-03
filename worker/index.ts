@@ -94,11 +94,12 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (this.backgroundWork) return;
     // Yield once so preparing a long AI history does not run inline with the create-run response.
     const work = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
+      if (this.orchestrator.hasQueued()) console.info('ai_schedule', JSON.stringify({ phase: 'pump_started' }));
       while (this.attachments.hasPending() || this.orchestrator.hasQueued()) {
         await Promise.all([this.orchestrator.processQueue(), this.attachments.process()]);
         await this.ctx.storage.sync();
       }
-    }).catch((error) => console.error('Background task failed', error instanceof Error ? error.name : 'Error'))
+    }).catch((error) => console.error('ai_schedule', JSON.stringify({ phase: 'pump_failed', errorName: error instanceof Error ? error.name : 'Error' })))
       .finally(() => { if (this.backgroundWork === work) this.backgroundWork = null; });
     this.backgroundWork = work;
     this.ctx.waitUntil(work);

@@ -28,5 +28,5 @@ with tarfile.open(sys.argv[1]) as package:
               'export interface SymbolSvgNode { tag: string; attrs: Record<string, string>; children?: SymbolSvgNode[] }\n'
               'export const PAGE_SYMBOL_ARTWORK: Record<string, SymbolSvgNode[]> = ' + json.dumps(artwork, separators=(',', ':')) + ';\n')
     (root / 'src/lib/pageSymbolArtwork.ts').write_text(output)
-    (root / 'src/lib/pageSymbolArtwork.LICENSE').write_bytes(package.extractfile('package/LICENSE').read())
+    (root / 'src/lib/pageSymbolArtwork.LICENSE').write_text(package.extractfile('package/LICENSE').read().decode().replace('\r\n', '\n'))
 print('Generated', len(artwork), 'local Phosphor icons;', len(output.encode()), 'source bytes')
