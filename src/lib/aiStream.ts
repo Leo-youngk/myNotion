@@ -9,6 +9,17 @@ export interface InlineAiPayload {
   history?: { role: 'user' | 'assistant'; content: string }[];
   modelRef?: string;
   sessionId?: string;
+  /** Device IANA time zone so "今天" resolves correctly; the server validates it (default Asia/Shanghai). */
+  timeZone?: string;
+}
+
+/** The device's IANA time zone, or undefined when the runtime can't tell. */
+export function deviceTimeZone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface InlineAiHandlers {
@@ -33,7 +44,7 @@ export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandl
       res = await fetch('/api/ai/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, timeZone: payload.timeZone ?? deviceTimeZone() }),
         signal: controller.signal,
       });
     } catch (err) {

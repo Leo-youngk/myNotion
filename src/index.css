@@ -20,8 +20,10 @@
     --surface-canvas: #FFFFFF;
     --surface-home: #F9F9F8;
     --surface-ai: #FFFFFF;
-    --surface-capsule-active: rgba(55, 53, 47, 0.09);
-    --surface-capsule-idle: rgba(55, 53, 47, 0.05);
+    /* Measured on native Notion iOS: active capsule #EAEAE8, idle capsules #EFEFEF over the #F8F8F8 home.
+       The active tint is layered on top of the idle tint in TopCapsuleNav. */
+    --surface-capsule-active: rgba(40, 38, 30, 0.023);
+    --surface-capsule-idle: rgba(0, 0, 0, 0.036);
     --surface-composer: #FFFFFF;
     --surface-elevated: #FFFFFF;
     --surface-hover: rgba(15, 15, 15, 0.04);
@@ -56,10 +58,19 @@
     --safe-bottom-fallback: 0px;
     --safe-top: max(var(--safe-top-raw), var(--safe-top-fallback));
     --safe-bottom: max(var(--safe-bottom-raw), var(--safe-bottom-fallback));
-    /* Snug iOS 26 floating dock & composer bottom offset: hugs bottom right above the 13px Home Indicator (12px on 34px Face ID iPhones) */
-    --dock-bottom: max(8px, calc(var(--safe-bottom) - 22px));
+    /*
+     * Gap between the status bar and the first row of floating chrome. Native Notion puts its top
+     * capsules flush under the status bar; installs that still draw under a translucent status bar
+     * keep 16px so iOS's status-bar blur (iOS 26.1+) doesn't smear the capsules' top edge.
+     */
+    --top-clearance: 6px;
+    /* Native Notion iOS dock: 48pt capsules whose bottom edge sits 29pt above the glass (Home Indicator inset - 5). */
+    --dock-bottom: max(12px, calc(var(--safe-bottom) - 5px));
     --sheet-bottom: max(12px, calc(var(--safe-bottom) - 18px));
     --modal-sheet-top: max(12px, calc(var(--safe-top) + 4px));
+    /* User font-size preference (typography.ts) x iPhone Dynamic Type (index.html probe). */
+    --dt-scale: 1;
+    --text-scale: calc(var(--font-scale, 1) * var(--dt-scale, 1));
     --app-height: 100vh;
     --viewport-height: 100vh;
     --viewport-offset-top: 0px;
@@ -73,15 +84,21 @@
   }
 
   /*
-   * iOS Standalone WebClip (black-translucent + viewport-fit=cover):
-   * `100%` and `100dvh` resolve ~59-62pt shorter than the physical screen height on cold start
-   * and after keyboard dismissal. `100vh` spans the true edge-to-edge screen; viewport.ts also
-   * locks `--app-height` to physical screen height when WebKit still reports a truncated height.
+   * iOS Home Screen app installed while the page asked for black-translucent: WebKit reports
+   * 100dvh/100svh/100% one status bar short of the glass, while 100vh spans the whole screen
+   * (github.com/rcarmo/piclaw docs/PWA.md, validated on iOS 26 devices). index.html / viewport.ts
+   * set the attribute from navigator.standalone (the display-mode query doesn't match on iOS) and
+   * pin a pixel height when even 100vh is short. Installs without the key (opaque status bar) keep
+   * 100dvh: there 100vh includes the status bar and overflows (WebKit bug 316008).
    */
-  @media all and (display-mode: standalone) {
-    :root {
-      --app-height: 100vh;
-    }
+  :root[data-statusbar="translucent"] {
+    --app-height: 100vh;
+    --top-clearance: 16px;
+  }
+
+  /* Opaque status bar (fresh installs): the page starts right under it, capsules sit flush like native. */
+  :root[data-statusbar="opaque"] {
+    --top-clearance: 2px;
   }
 
   .dark {
@@ -139,15 +156,15 @@
   }
 
   /*
-   * Full edge-to-edge viewport via `--app-height` (never `inset: 0` on html/body/#root,
-   * which pins #root to the ~62pt-truncated layout viewport on iOS Standalone WebClips).
+   * Full edge-to-edge viewport via `--app-height`. #root stays in normal document flow: on iOS 26
+   * a `position: fixed` root becomes a viewport-sized clipping box that stops one status bar short
+   * of the screen bottom, which is what lifted the dock off the Home Indicator.
    * Switches to VisualViewport metrics while the virtual keyboard is open.
    */
   #root {
-    position: fixed;
+    position: relative;
     top: 0;
-    left: 0;
-    right: 0;
+    width: 100%;
     height: var(--app-height, 100dvh);
     padding-left: var(--safe-left);
     padding-right: var(--safe-right);
@@ -163,7 +180,6 @@
 
   :root[data-keyboard-open] #root {
     top: var(--viewport-offset-top, 0px);
-    bottom: auto;
     height: var(--viewport-height, 100dvh);
   }
 
@@ -192,42 +208,88 @@
 
 /* Notion UI text scale: iPhone "redesign" 17/24 & 14/20, desktop sidebar 15/22 & 12.5/18, scaled by --font-scale */
 .notion-ui-text {
-  font-size: calc(17px * var(--font-scale, 1));
+  font-size: calc(17px * var(--text-scale, 1));
   line-height: 1.42;
 }
 .notion-ui-small {
-  font-size: calc(14px * var(--font-scale, 1));
+  font-size: calc(14px * var(--text-scale, 1));
   line-height: 1.43;
 }
 .notion-chat-text {
-  font-size: calc(17px * var(--font-scale, 1));
+  font-size: calc(17px * var(--text-scale, 1));
   line-height: 1.5;
 }
 .notion-title {
-  font-size: calc(30px * var(--font-scale, 1)) !important;
+  font-size: calc(30px * var(--text-scale, 1)) !important;
 }
 @media (min-width: 640px) {
   .notion-title {
-    font-size: calc(40px * var(--font-scale, 1)) !important;
+    font-size: calc(40px * var(--text-scale, 1)) !important;
   }
 }
 @media (min-width: 768px) {
   .notion-ui-text {
-    font-size: calc(15px * var(--font-scale, 1));
+    font-size: calc(15px * var(--text-scale, 1));
     line-height: 1.46;
   }
   .notion-ui-small {
-    font-size: calc(12.5px * var(--font-scale, 1));
+    font-size: calc(12.5px * var(--text-scale, 1));
     line-height: 1.44;
   }
   .notion-chat-text {
-    font-size: calc(15px * var(--font-scale, 1));
+    font-size: calc(15px * var(--text-scale, 1));
     line-height: 1.6;
   }
 }
 
 .notion-home-surface {
   background-color: var(--surface-home);
+}
+
+/*
+ * Home list metrics, measured on native Notion iOS at the reference device's text size: 47pt row
+ * pitch for 19pt titles (2.47em), icons centred 33pt from the edge, titles starting at 54pt, grey
+ * section headers at ~0.86x the title size occupying a full row. Everything follows --text-scale,
+ * which includes iPhone Dynamic Type, so rows grow with the system text size like the native app.
+ */
+.notion-home-row {
+  min-height: max(44px, calc(42px * var(--text-scale, 1)));
+}
+.notion-home-icon {
+  font-size: calc(17px * var(--text-scale, 1));
+  width: 1.3em;
+  height: 1.3em;
+}
+.notion-home-icon > svg {
+  flex-shrink: 0;
+}
+.notion-home-icon:not(:has(svg)) {
+  font-size: calc(18px * var(--text-scale, 1));
+  width: calc(1.3em * 17 / 18);
+}
+.notion-home-header {
+  font-size: calc(14.5px * var(--text-scale, 1));
+  line-height: 1.3;
+  font-weight: 500;
+  color: #7D7C78;
+}
+.dark .notion-home-header {
+  color: #8E8C87;
+}
+@media (min-width: 768px) {
+  .notion-home-row {
+    min-height: calc(36px * var(--text-scale, 1));
+  }
+  .notion-home-icon {
+    font-size: calc(15px * var(--text-scale, 1));
+  }
+  .notion-home-icon:not(:has(svg)) {
+    font-size: calc(16px * var(--text-scale, 1));
+    width: calc(1.3em * 15 / 16);
+  }
+  .notion-home-header {
+    font-size: calc(12.5px * var(--text-scale, 1));
+  }
 }
 
 /*
@@ -380,6 +442,42 @@
   .dark .notion-capsule {
     color: #9B9A97;
   }
+
+  /*
+   * Native Notion iOS 26 dock material ("clear" Liquid Glass): the list stays visible through the
+   * capsules (measured on the reference screenshot: face ~#FBFAFA over white rows, text behind still
+   * readable), with a bright inner rim, a hairline outline and a very soft drop shadow.
+   */
+  .notion-glass.notion-glass-clear {
+    --glass-blur: 7px;
+    background-color: rgba(255, 255, 255, 0.58);
+    border-color: rgba(0, 0, 0, 0.07);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(175%) brightness(1.05);
+    backdrop-filter: blur(var(--glass-blur)) saturate(175%) brightness(1.05);
+    box-shadow:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.85),
+      0 1px 2px rgba(0, 0, 0, 0.035),
+      0 4px 16px rgba(0, 0, 0, 0.055);
+  }
+  .notion-glass.notion-glass-clear::before {
+    border-color: rgba(255, 255, 255, 0.82);
+  }
+  .notion-glass.notion-glass-clear[data-pressed] {
+    background-color: rgba(255, 255, 255, 0.74);
+  }
+  .dark .notion-glass.notion-glass-clear {
+    background-color: rgba(38, 38, 36, 0.55);
+    border-color: rgba(255, 255, 255, 0.09);
+    box-shadow:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.1),
+      0 4px 18px rgba(0, 0, 0, 0.38);
+  }
+  .dark .notion-glass.notion-glass-clear::before {
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+  .dark .notion-glass.notion-glass-clear[data-pressed] {
+    background-color: rgba(58, 58, 55, 0.72);
+  }
 }
 
 @media (prefers-reduced-transparency: reduce) {
@@ -446,12 +544,18 @@
 }
 
 .notion-bottom-fade-home {
+  /* iOS 26 scroll-edge effect: rows dissolve into a soft white haze under the dock (native: ~#FDFDFD at the glass edge). */
   background: linear-gradient(
     to top,
-    var(--surface-home) 0 var(--dock-bottom),
-    color-mix(in srgb, var(--surface-home) 45%, transparent) 55%,
+    color-mix(in srgb, var(--edge-fade, #FFFFFF) 94%, transparent) 0,
+    color-mix(in srgb, var(--edge-fade, #FFFFFF) 80%, transparent) var(--dock-bottom),
+    color-mix(in srgb, var(--edge-fade, #FFFFFF) 48%, transparent) calc(var(--dock-bottom) + 48px),
     transparent 100%
   );
+}
+
+.dark .notion-bottom-fade-home {
+  --edge-fade: var(--surface-home);
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -735,7 +839,7 @@ html .bn-default-styles {
 
 .notion-editor .bn-editor {
   padding-inline: 54px;
-  font-size: calc(16px * var(--font-scale, 1));
+  font-size: calc(16px * var(--text-scale, 1));
   line-height: 1.5;
   color: var(--text-body);
 }
@@ -773,7 +877,7 @@ html .bn-default-styles {
 @media (max-width: 640px) {
   .notion-editor .bn-editor {
     padding-inline: 24px;
-    font-size: calc(15px * var(--font-scale, 1));
+    font-size: calc(15px * var(--text-scale, 1));
   }
 
   /* Video 01:44-01:52: 24 px line pitch on a 17.1 px em at the recording's scale = 1.4. */
@@ -1179,7 +1283,7 @@ html .bn-default-styles {
   background: none !important;
   color: #262624;
   padding: 0 !important;
-  font-size: calc(13.5px * var(--font-scale, 1));
+  font-size: calc(13.5px * var(--text-scale, 1));
   line-height: 1.62;
   tab-size: 2;
 }

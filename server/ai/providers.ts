@@ -1,6 +1,7 @@
 
 import type {
   AiUsage,
+  AgentCapabilityProfile,
   ContextScope,
   ModelOption,
   ProviderMetadata,
@@ -15,7 +16,12 @@ import type { WorkspaceStore } from '../db/store';
 import {
   executeWorkspaceTool,
   getToolSchemasForAllowed,
+  workspaceTools,
 } from './tools';
+
+// Lazy: tools.ts and providers.ts import each other, so workspaceTools may not be initialized at module load.
+let knownToolNames: Set<string> | null = null;
+const isKnownToolName = (name: string) => (knownToolNames ??= new Set(workspaceTools.map((tool) => tool.name))).has(name);
 
 export interface ProviderTestResult {
   ok: boolean;
@@ -128,7 +134,7 @@ const PROVIDERS: ProviderDef[] = [
   },
   {
     id: 'gemini',
-    name: 'Gemini 原生协议',
+    name: 'Google Gemini',
     protocol: 'gemini',
     envVarHint: 'GEMINI_API_KEY',
     apiKey: () => {
@@ -143,7 +149,7 @@ const PROVIDERS: ProviderDef[] = [
   },
   {
     id: 'openai',
-    name: 'OpenAI 原生协议',
+    name: 'OpenAI',
     protocol: 'openai',
     envVarHint: 'OPENAI_API_KEY',
     apiKey: () => env('OPENAI_API_KEY'),
@@ -155,7 +161,7 @@ const PROVIDERS: ProviderDef[] = [
   },
   {
     id: 'openai_compatible',
-    name: 'OpenAI Compatible 网关',
+    name: '其他（兼容 OpenAI 接口）',
     protocol: 'openai_compatible',
     envVarHint: 'OPENAI_COMPAT_API_KEY / OPENAI_COMPAT_BASE_URL',
     apiKey: () => (env('OPENAI_COMPAT_BASE_URL') ? env('OPENAI_COMPAT_API_KEY') : undefined),
@@ -166,7 +172,7 @@ const PROVIDERS: ProviderDef[] = [
   },
   {
     id: 'anthropic',
-    name: 'Anthropic Messages 协议',
+    name: 'Anthropic Claude',
     protocol: 'anthropic',
     envVarHint: 'ANTHROPIC_API_KEY',
     apiKey: () => env('ANTHROPIC_API_KEY'),
@@ -215,8 +221,24 @@ export function resolveModelRef(modelRef: string) {
   return { providerId, protocol: def.protocol, modelName };
 }
 
-export function pickEffectiveModelRef(preferred: string | null | undefined): string {
-  return preferred || '';
+/** A model ref is usable when it resolves to a known provider that currently has a key and endpoint. */
+export function isModelRefUsable(modelRef: string | null | undefined, overrides: ProviderOverrides = {}): boolean {
+  const resolved = typeof modelRef === 'string' ? resolveModelRef(modelRef) : null;
+  if (!resolved) return false;
+  return getProvidersMetadata(overrides).some((provider) => provider.id === resolved.providerId && provider.configured);
+}
+
+/**
+ * Picks the model to use: the first usable candidate (e.g. requested → editor model → stored default),
+ * otherwise the first model of the first connected provider (env-configured or saved in Settings), or ''.
+ */
+export function pickEffectiveModelRef(preferred: string | null | undefined | readonly (string | null | undefined)[], overrides: ProviderOverrides = {}): string {
+  const candidates = Array.isArray(preferred) ? preferred : [preferred];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate && isModelRefUsable(candidate, overrides)) return candidate;
+  }
+  const connected = getProvidersMetadata(overrides).find((provider) => provider.configured && provider.models.length);
+  return connected?.models[0]?.id ?? '';
 }
 
 interface Endpoint {
@@ -233,7 +255,7 @@ function endpoint(modelRef: string, overrides: ProviderOverrides = {}): Endpoint
   const def = getProviderDef(resolved.providerId)!;
   const setup = { ...overrides[def.id], ...overrides[def.id]?.modelSettings?.[resolved.modelName] };
   const key = setup?.apiKey || def.apiKey();
-  if (!key) throw new Error('当前选择的「' + def.name + '」尚未配置服务端密钥');
+  if (!key) throw new Error('「' + def.name + '」还没填 API Key');
   const config = validateSafeExternalUrl(setup?.endpoint || def.baseUrl());
   if (!config.ok || !config.normalized) throw new Error('当前模型网关地址无效');
   return { def, model: resolved.modelName.replace(/^models\//, ''), base: config.normalized, key, setup };
@@ -270,8 +292,11 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
       void response.body?.cancel().catch(() => {});
       const retry = response.headers.get('Retry-After');
       const retryAfter = retry ? (/^\d+(?:\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : undefined;
-      const hint = response.status === 429 ? '，请求频率已达到上游限制' : response.status === 401 || response.status === 403 ? '，请检查模型权限和密钥' : '';
-      throw Object.assign(new Error('模型接口返回 HTTP ' + response.status + hint), { status: response.status, retryAfter });
+      const hint = response.status === 429 ? '，请求频率已达到上游限制' : '';
+      const message = response.status === 401 || response.status === 403
+        ? 'API Key 无效或没有权限（HTTP ' + response.status + '）'
+        : '模型接口返回 HTTP ' + response.status + hint;
+      throw Object.assign(new Error(message), { status: response.status, retryAfter });
     }
     return response;
   } catch (error) {
@@ -326,6 +351,41 @@ export async function testProviderConnection(providerId: string, overrides: Prov
   }
 }
 
+export interface ProviderQuickTest {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  modelRef?: string;
+}
+
+/** Short connectivity check run right after a key is saved ("已连接 · 0.8 秒" / "Key 无效"). */
+export async function quickTestProvider(providerId: string, overrides: ProviderOverrides = {}, timeoutMs = 9_000): Promise<ProviderQuickTest> {
+  const def = getProviderDef(providerId);
+  const start = Date.now();
+  const model = overrides[providerId]?.models?.[0] || def?.models()[0] || '';
+  const modelRef = providerId + ':' + model;
+  try {
+    if (!def || !model) throw new Error('没有可测试的模型');
+    const ep = endpoint(modelRef, overrides);
+    const send = protocol(ep, {
+      system: 'Reply with OK.', history: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(timeoutMs),
+      maxTokens: 32, fast: true, tools: false, onDelta: () => {},
+    });
+    // Any complete streamed answer proves the key, endpoint and model work; the text itself doesn't matter.
+    await send(0);
+    return { ok: true, latencyMs: Date.now() - start, message: '已连接', modelRef };
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    const raw = error instanceof Error ? error.message : '';
+    const message = status === 401 || status === 403 ? 'Key 无效或没有权限'
+      : status === 404 ? '接口地址或模型不存在'
+        : status === 429 ? '服务繁忙或额度不足（HTTP 429）'
+          : /timeout|超时|aborted/i.test(raw) || (error as { name?: string }).name === 'TimeoutError' ? '连接超时，请检查网络或代理'
+            : raw || '连接失败';
+    return { ok: false, latencyMs: Date.now() - start, message, modelRef };
+  }
+}
+
 export interface ModelImage { mimeType: string; base64: string }
 interface ModelMessage { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }
 export interface StreamCompletionParams {
@@ -346,6 +406,8 @@ interface AgentRunCallbacks {
   onToolStart: (name: string) => void;
   onToolResult: (receipt: ToolReceipt) => void;
   onUsage?: (usage: AiUsage) => void;
+  /** Heartbeat (~1.5 s) while the model streams hidden reasoning; elapsed ms since the round started. */
+  onThinking?: (elapsedMs: number) => void;
 }
 
 export interface RunAgentTurnParams {
@@ -367,6 +429,9 @@ export interface RunAgentTurnParams {
   timeZone?: string;
   allowedTools?: ReadonlySet<string> | null;
   cancelThread?: (threadId: string) => void;
+  /** Destructive tools always ask for confirmation in this run. */
+  forceConfirm?: boolean;
+  capabilityProfile?: AgentCapabilityProfile;
 }
 
 type Json = Record<string, unknown>;
@@ -389,6 +454,23 @@ interface ProtocolOptions {
   tools: boolean;
   allowedTools?: ReadonlySet<string> | null;
   onDelta: (text: string) => void;
+  /** Called as soon as a tool call's name is known, before its (possibly long) arguments finish streaming. */
+  onToolStart?: (name: string) => void;
+  onThinking?: (elapsedMs: number) => void;
+}
+
+const THINKING_BEAT_MS = 1_500;
+
+/** Throttles reasoning-token callbacks into a ~1.5 s heartbeat carrying elapsed time. */
+function thinkingBeat(opts: Pick<ProtocolOptions, 'onThinking'>, startedAt: number) {
+  let last = 0;
+  return () => {
+    if (!opts.onThinking) return;
+    const now = Date.now();
+    if (now - last < THINKING_BEAT_MS) return;
+    last = now;
+    opts.onThinking(now - startedAt);
+  };
 }
 
 export async function streamCompletion(params: StreamCompletionParams): Promise<string> {
@@ -409,7 +491,13 @@ function addUsage(total: AiUsage | undefined, usage: AiUsage): AiUsage {
 
 export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[]; usage?: AiUsage }> {
   const ep = endpoint(params.modelRef, params.overrides);
-  const send = protocol(ep, { ...params, system: params.systemInstruction, tools: ep.setup?.tools !== false, onDelta: params.callbacks.onDelta });
+  // Tools announced early (name seen in the stream) aren't announced again right before they execute.
+  let announced = 0;
+  const send = protocol(ep, {
+    ...params, system: params.systemInstruction, tools: ep.setup?.tools !== false, onDelta: params.callbacks.onDelta,
+    onToolStart: (name) => { announced += 1; params.callbacks.onToolStart(name); },
+    onThinking: params.callbacks.onThinking,
+  });
   const receipts: ToolReceipt[] = [];
   const attempts = new Map<string, number>();
   const budget = Math.min(100, Math.max(1, params.toolRoundBudget ?? 36));
@@ -418,6 +506,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
   let calls = 0;
   for (let round = 0; round < budget; round++) {
     params.signal.throwIfAborted();
+    announced = 0;
     const result = await send(round);
     fullText += result.text;
     if (result.usage) {
@@ -438,18 +527,18 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       params.callbacks.onDelta('\n\n');
     }
     const results: Json[] = [];
-    for (const call of result.calls) {
+    for (const [index, call] of result.calls.entries()) {
       params.signal.throwIfAborted();
       const signature = JSON.stringify([call.name, call.args]);
       const repeated = (attempts.get(signature) ?? 0) + 1;
       attempts.set(signature, repeated);
       calls += 1;
       if (repeated > 3 || calls > budget * 5) throw new ProviderStreamError('任务已保存进度，重复调用或工具预算达到上限', true);
-      params.callbacks.onToolStart(call.name);
+      if (index >= announced) params.callbacks.onToolStart(call.name);
       const output = await executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal, timeZone: params.timeZone,
-        allowedTools: params.allowedTools, cancelThread: params.cancelThread,
+        allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
       });
       receipts.push(output.receipt);
       params.callbacks.onToolResult(output.receipt);
@@ -521,8 +610,10 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       ...(ep.setup?.reasoning && ep.def.id === 'openai' ? { reasoning_effort: ep.setup.reasoning } : {}),
       ...(opts.fast && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
     };
-    const response = await retryConnect(() => connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
-    const calls = new Map<number, { id: string; name: string; raw: string }>();
+    const roundStartedAt = Date.now();
+    const response = await retryConnect(() => connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId), opts.signal, 2);
+    const beat = thinkingBeat(opts, roundStartedAt);
+    const calls = new Map<number, { id: string; name: string; raw: string; announced?: boolean }>();
     const idToIdx = new Map<string, number>();
     let text = '', reasoning = '', stop = '', done = false;
     let usage: AiUsage | undefined;
@@ -538,7 +629,10 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       if (choice?.finish_reason) stop = choice.finish_reason;
       if (choice?.delta?.content) { text += choice.delta.content; opts.onDelta(choice.delta.content); }
       const reasoningChunk = choice?.delta?.reasoning_content ?? (choice?.delta as { reasoning?: string } | undefined)?.reasoning;
-      if (reasoningChunk) reasoning += reasoningChunk;
+      if (reasoningChunk) {
+        reasoning += reasoningChunk;
+        beat();
+      }
       for (const fragment of choice?.delta?.tool_calls || []) {
         let idx: number;
         if (typeof fragment.index === 'number') {
@@ -558,6 +652,14 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
         if (fragment.function?.name) call.name += fragment.function.name;
         if (fragment.function?.arguments) call.raw += fragment.function.arguments;
         calls.set(idx, call);
+        if (!call.announced && call.name.trim() && opts.onToolStart && (call.raw.length > 0 || isKnownToolName(call.name.trim()))) {
+          // Announce in index order so the runner can skip re-announcing these calls before execution.
+          const earlier = [...calls.entries()].filter(([key]) => key < idx).every(([, entry]) => entry.announced);
+          if (earlier) {
+            call.announced = true;
+            opts.onToolStart(call.name.trim());
+          }
+        }
       }
     }
     opts.signal.throwIfAborted();
@@ -586,6 +688,7 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
   const schemas = opts.tools ? getToolSchemasForAllowed(opts.allowedTools) : null;
   return async (round: number): Promise<Round> => {
     const max = opts.maxTokens ?? ep.setup?.maxOutput;
+    const roundStartedAt = Date.now();
     const response = await retryConnect(() => connect(ep, geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse'), {
       systemInstruction: { parts: [{ text: opts.system }] }, contents,
       ...(schemas?.gemini.length ? { tools: [{ functionDeclarations: schemas.gemini }] } : {}),
@@ -593,9 +696,10 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
         ...(max ? { maxOutputTokens: max } : {}),
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
       },
-    }, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
+    }, opts.signal, opts.sessionId), opts.signal, 2);
     let text = '', stop = '';
     let usage: AiUsage | undefined;
+    const beat = thinkingBeat(opts, roundStartedAt);
     const parts: GeminiPart[] = [];
     const toolCalls: { name: string; id?: string; args?: Json }[] = [];
     for await (const payload of iterateSse(response, opts.signal)) {
@@ -606,7 +710,11 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       for (const part of candidate?.content?.parts ?? []) {
         parts.push(part);
         if (part.text && !part.thought) { text += part.text; opts.onDelta(part.text); }
-        if (part.functionCall) toolCalls.push(part.functionCall);
+        if (part.thought) beat();
+        if (part.functionCall) {
+          toolCalls.push(part.functionCall);
+          opts.onToolStart?.(part.functionCall.name);
+        }
       }
       if (event.usageMetadata) {
         const data = event.usageMetadata;
@@ -640,15 +748,17 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
   }));
   const schemas = opts.tools ? getToolSchemasForAllowed(opts.allowedTools) : null;
   return async (round: number): Promise<Round> => {
+    const roundStartedAt = Date.now();
     const response = await retryConnect(() => connect(ep, anthropicPath(ep.base, '/messages'), {
       model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192, system: opts.system,
       messages, stream: true, ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
       ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-    }, opts.signal, opts.sessionId), opts.signal, round ? 0 : 2);
+    }, opts.signal, opts.sessionId), opts.signal, 2);
     const blocks: AnthropicPart[] = [];
     const partial = new Map<number, string>();
     let text = '', stop = '', done = false;
     let usage: AiUsage | undefined;
+    const beat = thinkingBeat(opts, roundStartedAt);
     for await (const payload of iterateSse(response, opts.signal)) {
       const event = parseSseJson<AnthropicEvent>(payload);
       if (event.type === 'error') throw new ProviderStreamError('Anthropic 返回流式错误', Boolean(text));
@@ -658,13 +768,14 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
       } else if (event.type === 'content_block_start' && event.index !== undefined && event.content_block) {
         blocks[event.index] = { ...event.content_block };
         if (event.content_block.text) { text += event.content_block.text; opts.onDelta(event.content_block.text); }
+        if (event.content_block.type === 'tool_use' && event.content_block.name) opts.onToolStart?.(event.content_block.name);
       } else if (event.type === 'content_block_delta' && event.index !== undefined && event.delta) {
         const block = blocks[event.index];
         const delta = event.delta;
         if (!block) throw new ProviderStreamError('Anthropic 流内容块顺序无效', Boolean(text));
         if (delta.text) { block.text = (block.text || '') + delta.text; text += delta.text; opts.onDelta(delta.text); }
         if (delta.partial_json) partial.set(event.index, (partial.get(event.index) || '') + delta.partial_json);
-        if (delta.thinking) block.thinking = (block.thinking || '') + delta.thinking;
+        if (delta.thinking) { block.thinking = (block.thinking || '') + delta.thinking; beat(); }
         if (delta.signature) block.signature = (block.signature || '') + delta.signature;
       } else if (event.type === 'message_delta') {
         stop = event.delta?.stop_reason || stop;

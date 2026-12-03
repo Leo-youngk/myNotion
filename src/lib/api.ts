@@ -1,6 +1,7 @@
 import type {
   AgentCapabilityProfile,
   AgentRunEvent,
+  AiRunOrigin,
   AiRunSnapshot,
   AttachmentRecord,
   BlockOperation,
@@ -21,6 +22,14 @@ import type {
   ToolReceipt,
 } from '../types/workspace';
 import { generateUuid } from './uuid';
+
+/** Result of the live check that runs when a provider key is saved. */
+export interface ProviderSaveTest {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  modelRef?: string;
+}
 
 export class ApiConflictError extends Error {
   currentPage: PageWithBlocks;
@@ -254,6 +263,10 @@ export const api = {
     agentId: string;
     scope: ContextScope;
     attachments?: MessageAttachment[];
+    /** Replace this assistant reply ("重新生成"): the server reuses its user message and hides the old reply. */
+    regenerateOf?: string;
+    /** 'choice' marks a tapped choice card; such runs always ask before destructive actions. */
+    origin?: AiRunOrigin;
   }) =>
     requestJson<{ runId: string; threadId: string; userMessageId: string; assistantMessageId: string }>(
       '/api/ai/runs',
@@ -281,14 +294,22 @@ export const api = {
     toolName: string;
     args: Record<string, unknown>;
   }) =>
-    requestJson<{ receipt: ToolReceipt; pages?: Page[]; trashedPages?: Page[] }>('/api/ai/confirm', {
+    requestJson<{ receipt: ToolReceipt; pages?: Page[]; trashedPages?: Page[]; expired?: boolean }>('/api/ai/confirm', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
+  /**
+   * Saving a key also runs a quick live check; `test` is present only when a check ran
+   * (e.g. { ok: true, latencyMs: 812, message: '已连接' } or { ok: false, message: 'Key 无效或没有权限' }).
+   */
   saveProvider: (id: string, payload: Record<string, unknown>) =>
+    requestJson<{ providers: import('../types/workspace').ProviderMetadata[]; test?: ProviderSaveTest }>('/api/providers/' + encodeURIComponent(id), {
+      method: 'PUT', body: JSON.stringify(payload), timeoutMs: 25_000,
+    }),
+  deleteProvider: (id: string) =>
     requestJson<{ providers: import('../types/workspace').ProviderMetadata[] }>('/api/providers/' + encodeURIComponent(id), {
-      method: 'PUT', body: JSON.stringify(payload),
+      method: 'DELETE',
     }),
   discoverModels: (id: string) => requestJson<{ models: string[] }>('/api/providers/' + encodeURIComponent(id) + '/models', { timeoutMs: 25_000 }),
   testProvider: (providerId: string, modelRef?: string) =>

@@ -57,6 +57,11 @@ type OverlayRoute =
 
 type LocationRoute = OverlayRoute | { kind: 'none' };
 
+interface ToastAction {
+  label: string;
+  run: () => void;
+}
+
 /** One screen in the mobile navigation stack. Layers below the top stay mounted (page under the AI card). */
 interface NavEntry {
   key: number;
@@ -178,7 +183,7 @@ export default function App() {
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const [searchQuery, setSearchQuery] = useState('');
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ msg: string; action?: ToastAction } | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
   const needsLoginRef = useRef(false);
   needsLoginRef.current = needsLogin;
@@ -346,10 +351,10 @@ export default function App() {
   // ---------------------------------------------------------------------------------------------
   // Data
   // ---------------------------------------------------------------------------------------------
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
+  const notify = useCallback((msg: string, action?: ToastAction) => {
+    setToast({ msg, action });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2400);
+    toastTimer.current = window.setTimeout(() => setToast(null), action ? 4500 : 2400);
   }, []);
 
   const cursorRef = useRef<number | null>(null);
@@ -737,6 +742,10 @@ export default function App() {
 
   const handleOpenSearch = useStableCallback(() => pushRoute({ kind: 'search' }, 'push'));
   const handleOpenSettings = useStableCallback(() => pushRoute({ kind: 'settings' }, 'push'));
+  const handleOpenTrash = useStableCallback(() => {
+    setOpenTrashOnSettings(true);
+    handleOpenSettings();
+  });
   const handleCloseOverlay = useStableCallback(() => popTop());
 
   const handleCreatePage = useStableCallback(async (parentId: string | null) => {
@@ -781,7 +790,7 @@ export default function App() {
       await api.trashPage(pageId);
       removeEntriesWhere((r) => r.kind === 'page' && r.pageId === pageId);
       await handleWorkspaceMutated();
-      notify('已移入回收站，可在设置中恢复');
+      notify('已移入回收站', { label: '撤销', run: () => void handleRestorePage(pageId) });
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
     }
@@ -1149,6 +1158,7 @@ export default function App() {
               onNewChat={() => setSideAi((prev) => (prev ? { ...prev, threadId: null, key: Date.now() } : prev))}
               onThreadChanged={(newTid) => setSideAi((prev) => (prev ? { ...prev, threadId: newTid } : prev))}
               onWorkspaceMutated={handleWorkspaceMutated}
+              onOpenSettings={handleOpenSettings}
               onNotify={notify}
             />
           </Suspense>
@@ -1200,6 +1210,7 @@ export default function App() {
             updateEntryRoute(entry.key, (r) => (r.kind === 'chat' && r.threadId !== newTid ? { ...r, threadId: newTid } : r))
           }
           onWorkspaceMutated={handleWorkspaceMutated}
+          onOpenSettings={handleOpenSettings}
           onNotify={notify}
         />
       );
@@ -1284,9 +1295,22 @@ export default function App() {
           role="status"
           aria-live="polite"
           style={{ bottom: 'calc(var(--dock-bottom) + 64px)' }}
-          className="absolute left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[13.5px] shadow-xl border border-white/10 whitespace-nowrap"
+          className="absolute left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[14px] shadow-xl border border-white/10 whitespace-nowrap flex items-center gap-3"
         >
-          {toast}
+          <span>{toast.msg}</span>
+          {toast.action && (
+            <button
+              type="button"
+              onClick={() => {
+                const action = toast.action;
+                setToast(null);
+                action?.run();
+              }}
+              className="-my-1 -mr-1.5 px-2 py-1 rounded-full font-medium text-[#7CB8F2] active:bg-white/10"
+            >
+              {toast.action.label}
+            </button>
+          )}
         </motion.div>
       )}
     </AnimatePresence>
@@ -1354,6 +1378,7 @@ export default function App() {
                   onToggleFavorite={handleHomeToggleFavorite}
                   onMovePage={handleHomeMovePage}
                   onTrashPage={handleHomeTrashPage}
+                  onOpenTrash={handleOpenTrash}
                   onNotify={notify}
                 />
               </div>

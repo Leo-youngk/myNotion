@@ -29,11 +29,14 @@ test('agent capability profiles resolve and scope tool allowlists accurately', (
   assert.ok(allowed);
   assert.deepEqual(
     Array.from(allowed).sort(),
-    ['ask_user_choices', 'create_page', 'get_page', 'list_pages', 'patch_blocks', 'read_attachment', 'update_page'],
+    ['ask_user_choices', 'batch_get_pages', 'create_page', 'get_page', 'list_pages', 'read_attachment', 'search_workspace'],
   );
 
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'create_page'), true);
-  assert.equal(isToolAllowedForProfile('dialogue_notes', 'patch_blocks'), true);
+  // "只聊天；需要时把内容存成新笔记，不会改已有页面": no edits, moves or renames of existing pages.
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'patch_blocks'), false);
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'update_page'), false);
+  assert.equal(isToolAllowedForProfile('dialogue_notes', 'move_page'), false);
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'ask_user_choices'), true);
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'trash_page'), false);
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'update_settings'), false);
@@ -45,10 +48,11 @@ test('dialogue_notes system prompt stays minimal and preserves native model beha
   const deepChatAgent = BUILT_IN_AGENTS.find((a) => a.id === DEEP_CHAT_AGENT_ID)!;
 
   const dialoguePrompt = buildAgentSystemPrompt(deepChatAgent);
-  assert.ok(dialoguePrompt.length < 160, `dialogue prompt should be ultra-lightweight (got ${dialoguePrompt.length} chars)`);
+  assert.ok(dialoguePrompt.length < 420, `dialogue prompt should stay light (got ${dialoguePrompt.length} chars)`);
   assert.ok(!dialoguePrompt.includes('执行代理'), 'dialogue prompt must not force workspace admin persona');
   assert.ok(!dialoguePrompt.includes('清空回收站'), 'dialogue prompt must not mention destructive workspace rules');
   assert.ok(dialoguePrompt.includes('笔记'), 'dialogue prompt should only mention saving/formatting notes when asked');
+  assert.ok(dialoguePrompt.includes('不能修改'), 'dialogue prompt states it cannot change existing pages');
 
   const withCustom = buildAgentSystemPrompt({ ...deepChatAgent, instructions: '请用苏格拉底式提问带我读完这本书' });
   assert.ok(withCustom.includes('请用苏格拉底式提问带我读完这本书'));
@@ -120,7 +124,8 @@ test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while
     },
     { runId: 'run-1', toolCallId: 'tc-3', userInstruction: '好', allowedTools },
   );
-  assert.equal(patched.receipt.status, 'success');
+  assert.equal(patched.receipt.status, 'error', 'the chat-only assistant cannot edit existing pages');
+  assert.equal(store.getPage(pageId)?.revision, rev1);
 
   const listed = await executeWorkspaceTool(
     store,
@@ -148,7 +153,7 @@ test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while
 
   // Blocked system / destructive tools even when user explicitly asks
   const blockedTools: Array<{ name: string; args: Record<string, unknown>; instruction: string }> = [
-    { name: 'trash_page', args: { page_id: pageId, base_revision: rev1 + 1 }, instruction: '删除这篇笔记' },
+    { name: 'trash_page', args: { page_id: pageId, base_revision: rev1 }, instruction: '删除这篇笔记' },
     { name: 'update_settings', args: { theme: 'dark' }, instruction: '把主题改成深色模式' },
     { name: 'delete_threads', args: { thread_ids: ['t-1'] }, instruction: '删除对话 t-1' },
     { name: 'navigate_workspace', args: { action: 'open_settings' }, instruction: '打开设置页面' },
@@ -166,7 +171,7 @@ test('executeWorkspaceTool runtime guard enforces dialogue_notes allowlist while
     });
     assert.equal(res.receipt.status, 'error', `${blocked.name} must be blocked for dialogue_notes`);
     assert.ok(
-      String(res.modelOutput.error || '').includes('未开放此系统操作权限'),
+      String(res.modelOutput.error || '').includes('未开放此操作权限'),
       `expected capability error for ${blocked.name}, got: ${String(res.modelOutput.error)}`,
     );
   }
@@ -243,16 +248,56 @@ test('WorkspaceStore migration upgrades legacy DB to include both built-in agent
   const custom = agents.find((a) => a.id === 'agent-custom-user');
 
   assert.ok(admin, 'default admin agent must exist');
-  assert.equal(admin.name, '工作区总控');
+  assert.equal(admin.name, '笔记助手');
+  assert.equal(admin.description, '可以搜索、新建、修改和整理你的所有页面');
   assert.equal(admin.capabilityProfile, 'workspace_admin');
   assert.equal(admin.isDefault, true);
 
   assert.ok(deepChat, 'deep chat built-in agent must be seeded on migration');
-  assert.equal(deepChat.name, '深度对话');
+  assert.equal(deepChat.name, '自由聊天');
   assert.equal(deepChat.capabilityProfile, 'dialogue_notes');
   assert.equal(deepChat.instructions, '');
 
   assert.ok(custom, 'user custom agent must be preserved');
   assert.equal(custom.name, '我的英语私教');
   assert.equal(custom.capabilityProfile, 'workspace_admin');
+});
+
+test('migration renames production built-ins (个人 AI / 深度对话) and leaves user-created agents untouched', () => {
+  const db = createSeedDatabase();
+  const typesetter = {
+    id: 'agent-typesetter', name: '排版专家', icon: '✦', description: '严格保留原文逐字内容，仅优化层级标题、列表、引用与重点强调。',
+    instructions: '你是专业中文文档排版专家。', defaultScope: 'workspace' as const, capabilityProfile: 'workspace_admin' as const, createdAt: '2026-12-01T00:00:00Z',
+  };
+  const reader = {
+    id: 'agent-reader', name: '深度带读助手', icon: '📖', description: '跨笔记提炼核心论点、建立对比表格并生成可点击的关联索引页。',
+    instructions: '你是深度阅读与知识整合专家。', defaultScope: 'workspace' as const, capabilityProfile: 'workspace_admin' as const, createdAt: '2026-12-01T00:00:00Z',
+  };
+  db.agents = [
+    {
+      id: DEFAULT_ADMIN_AGENT_ID, name: '个人 AI', icon: 'notion-ai', description: '你的个人知识工作台助手，可直接检索、总结、排版并读写工作区页面。',
+      instructions: '你是用户的个人 AI 知识工作台助手。', defaultScope: 'workspace', capabilityProfile: 'workspace_admin', isDefault: true, createdAt: '2026-12-01T00:00:00Z',
+    },
+    {
+      id: DEEP_CHAT_AGENT_ID, name: '深度对话', icon: '📚', description: '自由探讨与共读 · 仅开放笔记创建与排版',
+      instructions: '', defaultScope: 'workspace', capabilityProfile: 'dialogue_notes', createdAt: '2026-12-02T00:00:00Z',
+    },
+    structuredClone(typesetter),
+    structuredClone(reader),
+  ];
+  const store = new WorkspaceStore({ load: () => db, save: () => {} });
+  const agents = store.listAgents();
+  const admin = agents.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID)!;
+  assert.equal(admin.name, '笔记助手');
+  assert.equal(admin.instructions, '你是用户的个人 AI 知识工作台助手。', 'saved instructions are kept');
+  const chat = agents.find((a) => a.id === DEEP_CHAT_AGENT_ID)!;
+  assert.equal(chat.name, '自由聊天');
+  assert.equal(chat.description, '只聊天；需要时把内容存成新笔记，不会改已有页面');
+  assert.deepEqual(agents.find((a) => a.id === 'agent-typesetter'), typesetter);
+  assert.deepEqual(agents.find((a) => a.id === 'agent-reader'), reader);
+
+  // A built-in the user renamed keeps its custom name.
+  const renamed = createSeedDatabase();
+  renamed.agents[0] = { ...renamed.agents[0], name: '我的总管' };
+  assert.equal(new WorkspaceStore({ load: () => renamed, save: () => {} }).listAgents()[0].name, '我的总管');
 });

@@ -80,11 +80,17 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   private async scheduleWork(): Promise<void> {
-    if (this.alarmActive && this.attachments.hasPending()) {
+    // Start queued runs right away instead of waiting for the alarm loop to notice them: processQueue shares
+    // one `running` map, so calling it again only picks up runs that are not already executing.
+    this.ctx.waitUntil(
+      this.orchestrator.processQueue().then(() => this.ctx.storage.sync()).catch((err) => console.error('Background AI task failed', err)),
+    );
+    if (this.attachments.hasPending()) {
       this.ctx.waitUntil(
         this.attachments.process().then(() => this.ctx.storage.sync()).catch((err) => console.error('Background attachment task failed', err)),
       );
     }
+    // The alarm stays as a keep-alive: its own processQueue() awaits every running job.
     if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now());
   }
 

@@ -36,19 +36,30 @@ function decodeField(field: WorkspaceField, rows: SavedField): unknown {
   return Object.fromEntries([...rows].map(([key, row]) => [key, JSON.parse(row.json)]));
 }
 
+/**
+ * The slice of DurableObjectStorage this module uses. Declared locally so the module (and its unit test)
+ * also type-checks outside the Workers type environment; a real DurableObjectStorage satisfies it.
+ */
+export interface WorkspaceSqlStorage {
+  sql: { exec(query: string, ...bindings: unknown[]): Iterable<Record<string, unknown>> };
+  transactionSync<T>(closure: () => T): T;
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  get<T = unknown>(keys: string[]): Promise<Map<string, T>>;
+}
+
 export class DurableWorkspacePersistence implements StorePersistence {
   private constructor(
-    private readonly storage: DurableObjectStorage,
+    private readonly storage: WorkspaceSqlStorage,
     private readonly saved: Map<WorkspaceField, SavedField>,
   ) {}
 
-  static async open(storage: DurableObjectStorage): Promise<DurableWorkspacePersistence> {
+  static async open(storage: WorkspaceSqlStorage): Promise<DurableWorkspacePersistence> {
     const sql = storage.sql;
     sql.exec('CREATE TABLE IF NOT EXISTS workspace_records (field TEXT, entity TEXT, part INTEGER, position INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (field, entity, part)) WITHOUT ROWID');
     const saved = new Map<WorkspaceField, SavedField>();
-    const rows = sql.exec<{ field: WorkspaceField; entity: string; part: number; position: number; value: string }>(
+    const rows = sql.exec(
       'SELECT field, entity, part, position, value FROM workspace_records ORDER BY field, entity, part',
-    );
+    ) as Iterable<{ field: WorkspaceField; entity: string; part: number; position: number; value: string }>;
     for (const row of rows) {
       const field = saved.get(row.field) ?? new Map<string, SavedRow>();
       saved.set(row.field, field);
@@ -85,31 +96,80 @@ export class DurableWorkspacePersistence implements StorePersistence {
     return Object.fromEntries([...this.saved].map(([field, rows]) => [field, decodeField(field, rows)])) as unknown as WorkspaceDatabase;
   }
 
-  save(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>): void {
+  save(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, entities?: ReadonlyMap<WorkspaceField, ReadonlySet<string>>): void {
     const next = new Map<WorkspaceField, SavedField>();
+    const sql = this.storage.sql;
+    const writeRow = (field: WorkspaceField, entity: string, row: SavedRow) => {
+      sql.exec('DELETE FROM workspace_records WHERE field=? AND entity=?', field, entity);
+      for (let start = 0; start < row.json.length; start += chunkLength) {
+        // Store UTF-8 bytes to preserve UTF-16 surrogate pairs at arbitrary chunk boundaries.
+        let end = Math.min(start + chunkLength, row.json.length);
+        const endCode = row.json.charCodeAt(end - 1);
+        if (end < row.json.length && endCode >= 0xd800 && endCode <= 0xdbff) end += 1;
+        sql.exec('INSERT INTO workspace_records VALUES (?, ?, ?, ?, ?)', field, entity, start, row.position, row.json.slice(start, end));
+        start = end - chunkLength;
+      }
+    };
     this.storage.transactionSync(() => {
       for (const field of fields) {
-        const rows = encodeField(field, db[field]);
         const previous = this.saved.get(field) ?? new Map<string, SavedRow>();
+        const incremental = incrementalRows(field, db[field], previous, entities?.get(field));
+        if (incremental) {
+          // Only the hinted entities are re-serialized; everything else is compared by key alone.
+          const rows = new Map(previous);
+          for (const entity of incremental.deleted) {
+            sql.exec('DELETE FROM workspace_records WHERE field=? AND entity=?', field, entity);
+            rows.delete(entity);
+          }
+          for (const [entity, row] of incremental.upserts) {
+            const prior = previous.get(entity);
+            rows.set(entity, row);
+            if (prior?.json === row.json && prior.position === row.position) continue;
+            writeRow(field, entity, row);
+          }
+          next.set(field, rows);
+          continue;
+        }
+        const rows = encodeField(field, db[field]);
         next.set(field, rows);
         for (const entity of previous.keys()) {
-          if (!rows.has(entity)) this.storage.sql.exec('DELETE FROM workspace_records WHERE field=? AND entity=?', field, entity);
+          if (!rows.has(entity)) sql.exec('DELETE FROM workspace_records WHERE field=? AND entity=?', field, entity);
         }
         for (const [entity, row] of rows) {
           const prior = previous.get(entity);
           if (prior?.json === row.json && prior.position === row.position) continue;
-          this.storage.sql.exec('DELETE FROM workspace_records WHERE field=? AND entity=?', field, entity);
-          for (let start = 0; start < row.json.length; start += chunkLength) {
-            // Store UTF-8 bytes to preserve UTF-16 surrogate pairs at arbitrary chunk boundaries.
-            let end = Math.min(start + chunkLength, row.json.length);
-            const endCode = row.json.charCodeAt(end - 1);
-            if (end < row.json.length && endCode >= 0xd800 && endCode <= 0xdbff) end += 1;
-            this.storage.sql.exec('INSERT INTO workspace_records VALUES (?, ?, ?, ?, ?)', field, entity, start, row.position, row.json.slice(start, end));
-            start = end - chunkLength;
-          }
+          writeRow(field, entity, row);
         }
       }
     });
     for (const [field, rows] of next) this.saved.set(field, rows);
   }
+}
+
+/** Fields whose row position does not depend on array index, so single entities can be rewritten in place. */
+const incrementalFields = new Set<WorkspaceField>(['aiRuns', 'messages', 'workspaceEvents']);
+
+/**
+ * Incremental encoding for hot array fields (streaming run checkpoints, chat messages, workspace events):
+ * re-serializes only the hinted entities and detects deletions by key. Returns null to fall back to a full encode.
+ */
+function incrementalRows(
+  field: WorkspaceField,
+  value: unknown,
+  previous: SavedField,
+  hint: ReadonlySet<string> | undefined,
+): { upserts: Map<string, SavedRow>; deleted: string[] } | null {
+  const keyName = arrayIdentifiers[field];
+  if (!hint || !keyName || !incrementalFields.has(field) || !Array.isArray(value) || !value.length || !previous.size || previous.has('')) return null;
+  const present = new Set<string>();
+  const upserts = new Map<string, SavedRow>();
+  for (const item of value as Record<string, unknown>[]) {
+    const key = String(item[keyName]);
+    present.add(key);
+    if (hint.has(key) || !previous.has(key)) {
+      upserts.set(key, { json: JSON.stringify(item), position: field === 'workspaceEvents' ? Number(item.seq) : 0 });
+    }
+  }
+  const deleted = [...previous.keys()].filter((key) => !present.has(key));
+  return { upserts, deleted };
 }

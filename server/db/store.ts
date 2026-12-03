@@ -34,7 +34,7 @@ import {
 } from '../../src/lib/workspaceLogic';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { WorkspaceEvents, type WorkspaceField } from './events';
-import { BUILT_IN_AGENTS, DEEP_CHAT_AGENT_ID, DEFAULT_ADMIN_AGENT_ID, resolveAgentCapabilityProfile } from '../ai/agentProfiles';
+import { BUILT_IN_AGENTS, DEEP_CHAT_AGENT_ID, DEFAULT_ADMIN_AGENT_ID, LEGACY_BUILT_IN_AGENT_TEXT, resolveAgentCapabilityProfile } from '../ai/agentProfiles';
 
 export class WorkspacePersistenceError extends Error {
   constructor(cause: unknown) { super('保存工作区失败，请重试。', { cause }); }
@@ -56,7 +56,11 @@ export class RevisionConflictError extends Error {
 /** Where the workspace document lives: a JSON file on Node, Durable Object storage on Cloudflare. */
 export interface StorePersistence {
   load(): WorkspaceDatabase | null;
-  save(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>): void;
+  /**
+   * `entities` (optional) lists, per field, the only entity keys that changed (message IDs, run IDs, event
+   * seqs). Fields absent from it changed arbitrarily. Implementations may ignore it and rewrite everything.
+   */
+  save(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, entities?: ReadonlyMap<WorkspaceField, ReadonlySet<string>>): void;
 }
 
 const EMPTY_VAULT: Record<string, string> = {};
@@ -65,6 +69,8 @@ export class WorkspaceStore {
   private db: WorkspaceDatabase;
   private events: WorkspaceEvents;
   private dirty = new Set<WorkspaceField>();
+  /** Per-field changed entity keys since the last flush; 'all' when a field changed in an untracked way. */
+  private dirtyEntities = new Map<WorkspaceField, Set<string> | 'all'>();
   private depth = 0;
   private eventContext: Pick<WorkspaceEvent, 'source' | 'operationId'> = { source: 'user' };
   // Lazy O(1) read indexes, invalidated whenever the underlying field mutates or rolls back.
@@ -102,21 +108,15 @@ export class WorkspaceStore {
         agent.capabilityProfile = resolved;
         changed = true;
       }
-      // Smoothly upgrade legacy unmodified seed default agent metadata while keeping custom edits intact.
-      const legacyDefaultDescriptions = new Set([
-        '',
-        '个人知识工作区助手',
-        '读取工作区上下文并直接执行页面编辑与整理',
-      ]);
-      if (
-        agent.id === DEFAULT_ADMIN_AGENT_ID &&
-        agent.name === 'Notion AI' &&
-        legacyDefaultDescriptions.has((agent.description ?? '').trim())
-      ) {
-        agent.name = defaultBuiltIn.name;
-        agent.description = defaultBuiltIn.description;
+      // Upgrade built-in records that still carry an earlier built-in name/description; user edits are kept.
+      const legacy = LEGACY_BUILT_IN_AGENT_TEXT[agent.id];
+      const builtIn = BUILT_IN_AGENTS.find((item) => item.id === agent.id);
+      if (legacy && builtIn && legacy.names.includes(agent.name) && legacy.descriptions.includes((agent.description ?? '').trim())) {
+        agent.name = builtIn.name;
+        agent.description = builtIn.description;
+        if (legacy.icons.includes(agent.icon)) agent.icon = builtIn.icon;
         if (agent.instructions === '按用户指令整理、查找和编辑工作区。') {
-          agent.instructions = defaultBuiltIn.instructions;
+          agent.instructions = builtIn.instructions;
         }
         changed = true;
       }
@@ -252,18 +252,46 @@ export class WorkspaceStore {
   }
 
   private persist(...fields: WorkspaceField[]): void {
-    fields.forEach((field) => this.dirty.add(field));
+    fields.forEach((field) => {
+      this.dirty.add(field);
+      this.dirtyEntities.set(field, 'all');
+    });
     this.invalidateIndexes(fields);
+    if (!this.depth) this.flush();
+  }
+
+  /** Like persist(), but records exactly which entities of an array field changed so storage can skip the rest. */
+  private persistEntities(field: WorkspaceField, keys: Iterable<string>): void {
+    this.dirty.add(field);
+    const current = this.dirtyEntities.get(field);
+    if (current !== 'all') {
+      const set = current ?? new Set<string>();
+      for (const key of keys) set.add(key);
+      this.dirtyEntities.set(field, set);
+    }
+    this.invalidateIndexes([field]);
     if (!this.depth) this.flush();
   }
 
   flush(): void {
     if (!this.dirty.size) return;
     try {
-      this.events.append(this.db, this.dirty, this.eventContext);
-      this.dirty.add('eventCursor').add('workspaceEvents');
-      this.persistence?.save(this.db, this.dirty);
+      const appended = this.events.append(this.db, this.dirty, this.eventContext);
+      if (appended.length) {
+        this.dirty.add('eventCursor').add('workspaceEvents');
+        this.dirtyEntities.set('eventCursor', 'all');
+        const events = this.dirtyEntities.get('workspaceEvents');
+        if (events !== 'all') {
+          const set = events ?? new Set<string>();
+          for (const event of appended) set.add(String(event.seq));
+          this.dirtyEntities.set('workspaceEvents', set);
+        }
+      }
+      const hints = new Map<WorkspaceField, ReadonlySet<string>>();
+      for (const [field, keys] of this.dirtyEntities) if (keys !== 'all' && this.dirty.has(field)) hints.set(field, keys);
+      this.persistence?.save(this.db, this.dirty, hints);
       this.dirty.clear();
+      this.dirtyEntities.clear();
     } catch (error) {
       if (!this.depth) this.restoreCommitted(null);
       throw new WorkspacePersistenceError(error);
@@ -278,6 +306,7 @@ export class WorkspaceStore {
     }
     this.invalidateIndexes();
     this.dirty.clear();
+    this.dirtyEntities.clear();
   }
 
   eventsSince(after: number): { cursor: number; reset: boolean; events: WorkspaceEvent[] } {
@@ -511,7 +540,7 @@ export class WorkspaceStore {
     const page: Page = {
       id,
       parentId,
-      title: input.title?.trim() || '无标题',
+      title: input.title?.trim() || '',
       icon: input.icon ?? null,
       coverKey: input.coverKey ?? null,
       orderKey: maxOrder + 1000,
@@ -684,7 +713,7 @@ export class WorkspaceStore {
 
     const prevRev = page.revision;
     const now = new Date().toISOString();
-    const existingBlocks = this.db.blocks.filter((b) => b.pageId === pageId);
+    const existingBlocks = this.db.blocks.filter((b) => b.pageId === pageId).sort((a, b) => a.orderKey - b.orderKey);
     const titleBefore = page.title;
     const updatedBlocks = applyBlockOperations(
       existingBlocks,
@@ -753,13 +782,18 @@ export class WorkspaceStore {
       operations: [
         {
           type: 'replace_all',
-          blocks: rev.blocksSnapshot.map((b) => ({
-            id: b.id,
-            parentBlockId: b.parentBlockId,
-            type: b.type,
-            content: b.content,
-            props: b.props,
-          })),
+          // Snapshots taken from storage-loaded state can list blocks in id order; replace_all numbers
+          // blocks by array position, so restore them in their recorded document order.
+          blocks: rev.blocksSnapshot
+            .slice()
+            .sort((a, b) => a.orderKey - b.orderKey)
+            .map((b) => ({
+              id: b.id,
+              parentBlockId: b.parentBlockId,
+              type: b.type,
+              content: b.content,
+              props: b.props,
+            })),
         },
       ],
       actor,
@@ -847,11 +881,19 @@ export class WorkspaceStore {
     }
   }
 
-  emptyTrash(): string[] {
+  emptyTrash(onlyIds?: readonly string[]): string[] {
     return this.atomic(() => {
-      const ids = this.listTrashedPages().map((page) => page.id);
-      ids.forEach((id) => this.permanentlyDeletePage(id));
-      return ids;
+      const trashed = this.listTrashedPages().map((page) => page.id);
+      const allowed = onlyIds ? new Set(onlyIds) : null;
+      const ids = allowed ? trashed.filter((id) => allowed.has(id)) : trashed;
+      // A cascade may already have removed a child, so re-check each page right before deleting it.
+      const deleted: string[] = [];
+      for (const id of ids) {
+        if (!this.db.pages.some((page) => page.id === id && page.deletedAt)) continue;
+        this.permanentlyDeletePage(id);
+        deleted.push(id);
+      }
+      return deleted;
     });
   }
 
@@ -944,7 +986,11 @@ export class WorkspaceStore {
     if (thread) {
       thread.updatedAt = record.createdAt;
     }
-    this.persist('messages', 'threads');
+    // One flush for both fields: mark threads first, then persistEntities flushes.
+    this.dirty.add('threads');
+    this.dirtyEntities.set('threads', 'all');
+    this.invalidateIndexes(['threads']);
+    this.persistEntities('messages', [record.id]);
     return record;
   }
 
@@ -956,7 +1002,7 @@ export class WorkspaceStore {
     const msg = this.db.messages.find((m) => m.id === messageId);
     if (!msg) return null;
     Object.assign(msg, patch);
-    this.persist('messages');
+    this.persistEntities('messages', [messageId]);
     return msg;
   }
 
@@ -1206,21 +1252,22 @@ export class WorkspaceStore {
       .filter((prior) => prior.state !== 'running' && prior.state !== 'queued')
       .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
     this.db.aiRuns = [...terminal.slice(-399), ...active, structuredClone(run)];
-    this.persist('aiRuns');
+    // Only this run changed (evicted old runs are detected by storage as missing keys).
+    this.persistEntities('aiRuns', [run.runId]);
   }
 
   updateRunReceipt(assistantMessageId: string, opId: string, receipt: ToolReceipt): void {
     const runs = this.db.aiRuns || [];
-    let changed = false;
+    const changed: string[] = [];
     for (const run of runs) {
       if (run.assistantMessageId !== assistantMessageId) continue;
       const idx = run.receipts.findIndex((r) => r.opId === opId);
       if (idx >= 0) {
         run.receipts[idx] = structuredClone(receipt);
-        changed = true;
+        changed.push(run.runId);
       }
     }
-    if (changed) this.persist('aiRuns');
+    if (changed.length) this.persistEntities('aiRuns', changed);
   }
 
   getToolOperation(id: string): ToolOperationRecord | undefined {
@@ -1272,7 +1319,7 @@ export class WorkspaceStore {
   } {
     const activePages = this.listActivePages();
     const markdownFiles = activePages.map((p) => {
-      const pageBlocks = this.db.blocks.filter((b) => b.pageId === p.id);
+      const pageBlocks = this.db.blocks.filter((b) => b.pageId === p.id).sort((a, b) => a.orderKey - b.orderKey);
       const safeName = (p.title || p.id).replace(/[\\/:*?"<>|]/g, '_');
       return {
         pageId: p.id,

@@ -1,5 +1,6 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronRight,
   Edit3,
   ExternalLink,
   MoreHorizontal,
@@ -11,7 +12,7 @@ import type { AgentCapabilityProfile, ChatThread, PersonalAgent } from '../types
 import { groupThreadsByDate } from '../lib/workspaceLogic';
 import { threadCache } from '../lib/workspaceCache';
 import { usePersistedScroll } from '../lib/hooks';
-import { NotionAiAvatar, NotionAllAgentsIcon } from './NotionIcons';
+import { NotionAiAvatar } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 
 interface ChatsViewProps {
@@ -62,10 +63,11 @@ export const ChatsView = memo(function ChatsView({
   const { ref: scrollRef, onScroll } = usePersistedScroll<HTMLDivElement>('notion_scroll_chats');
 
   const grouped = useMemo(() => groupThreadsByDate(threads), [threads]);
-  const defaultAgent = agents.find((a) => a.isDefault) || agents[0];
-  const deepChatAgent = agents.find(
-    (a) => a.id !== defaultAgent?.id && (a.id === 'agent-deep-chat' || a.capabilityProfile === 'dialogue_notes'),
-  );
+  const agentSummary = useMemo(() => {
+    const names = agents.map((a) => a.name).filter(Boolean);
+    if (names.length === 0) return '';
+    return names.slice(0, 2).join('、') + (names.length > 2 ? ` 等 ${names.length} 个` : '');
+  }, [agents]);
 
   const cancelLongPress = () => {
     if (longPressTimer.current !== null) {
@@ -137,72 +139,18 @@ export const ChatsView = memo(function ChatsView({
       onScroll={onScroll}
       className="notion-scroll flex-1 px-3 sm:px-4"
       style={{
-        paddingTop: 'calc(var(--safe-top) + 66px)',
-        paddingBottom: 'calc(var(--dock-bottom) + 74px)',
+        paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 6px) + 53px)',
+        paddingBottom: 'calc(var(--dock-bottom) + 72px)',
       }}
     >
-      {/* Agents section — Default Workspace Admin + Deep Dialogue + All Agents */}
-      <section aria-label="代理" className="mb-5">
-        <div className="px-2.5 py-1 text-[13px] font-medium tracking-[0.01em] text-[#8A8985] dark:text-[#8E8C87]">
-          代理
-        </div>
-        <div>
-          <button
-            type="button"
-            onClick={() => onStartNewChat(defaultAgent?.id)}
-            className="notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
-          >
-            <span className="shrink-0 w-6 h-6 flex items-center justify-center">
-              {defaultAgent?.icon && defaultAgent.icon !== 'notion-ai' ? (
-                <span className="text-[17px] leading-none">{defaultAgent.icon}</span>
-              ) : (
-                <NotionAiAvatar size={23} className="shrink-0" />
-              )}
-            </span>
-            <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate flex-1">
-              {defaultAgent?.name || '工作区总控'}
-            </span>
-            <span className="text-[12px] text-[#8A8985] dark:text-[#8E8C87] shrink-0">默认</span>
-          </button>
-
-          {deepChatAgent && (
-            <button
-              type="button"
-              onClick={() => onStartNewChat(deepChatAgent.id)}
-              className="notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
-            >
-              <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[17px] leading-none">
-                {deepChatAgent.icon === 'notion-ai' ? (
-                  <NotionAiAvatar size={23} className="shrink-0" />
-                ) : (
-                  deepChatAgent.icon || '📚'
-                )}
-              </span>
-              <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] truncate flex-1">
-                {deepChatAgent.name}
-              </span>
-              <span className="text-[12px] text-[#8A8985] dark:text-[#8E8C87] shrink-0">自由对话 · 笔记</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowAllAgents(true)}
-            className="notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
-          >
-            <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[#8A8985] dark:text-[#ABA9A4]">
-              <NotionAllAgentsIcon className="w-[18px] h-[18px]" />
-            </span>
-            <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB]">所有代理</span>
-          </button>
-        </div>
-      </section>
-
-      {/* Date-grouped conversation history (clean list rows, NO cards - Video 00:01, 01:55) */}
+      {/* Date-grouped conversation history first (clean list rows, NO cards - Video 00:01, 01:55) */}
       {grouped.length === 0 ? (
-        <p className="px-3 py-8 text-[14.5px] text-[#8A8985] dark:text-[#8E8C87]">
-          还没有对话记录，点击下方“万事问 AI”开始新会话。
-        </p>
+        <div className="px-3 pt-6 pb-8">
+          <p className="notion-ui-text font-medium text-[#191919] dark:text-[#EBEBEB]">还没有对话</p>
+          <p className="mt-1 text-[14.5px] leading-[1.5] text-[#8A8985] dark:text-[#8E8C87]">
+            点下方“万事问 AI”开始，或者在下面选一个 AI 助手。
+          </p>
+        </div>
       ) : (
         grouped.map((group) => (
           <section key={group.key} aria-label={group.label} className="mb-5">
@@ -275,6 +223,22 @@ export const ChatsView = memo(function ChatsView({
           </section>
         ))
       )}
+
+      {/* AI assistants collapsed into one row after the conversation list */}
+      <section aria-label="AI 助手" className="mb-5">
+        <button
+          type="button"
+          onClick={() => setShowAllAgents(true)}
+          className="notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
+        >
+          <span className="shrink-0 w-6 h-6 flex items-center justify-center">
+            <NotionAiAvatar size={23} className="shrink-0" />
+          </span>
+          <span className="notion-ui-text text-[#191919] dark:text-[#EBEBEB] shrink-0">AI 助手</span>
+          <span className="min-w-0 flex-1 truncate text-right text-[14px] text-[#8A8985] dark:text-[#8E8C87]">{agentSummary}</span>
+          <ChevronRight className="shrink-0 w-4 h-4 text-[#C0BFBA] dark:text-[#656460]" strokeWidth={2.2} />
+        </button>
+      </section>
 
       {/* Thread Actions Sheet */}
       <ActionSheet
@@ -374,11 +338,11 @@ export const ChatsView = memo(function ChatsView({
         </form>
       </ActionSheet>
 
-      {/* All Personal Agents Sheet */}
+      {/* AI 助手 sheet: start a chat with a specific assistant, edit or create assistants */}
       <ActionSheet
         open={showAllAgents}
-        title="所有个人代理"
-        subtitle="自定义你的专属 AI 角色与系统指令"
+        title={editingAgent ? (editingAgent.id ? '编辑 AI 助手' : '新建 AI 助手') : 'AI 助手'}
+        subtitle={editingAgent ? undefined : '选一个助手开始对话'}
         onClose={() => {
           setShowAllAgents(false);
           setEditingAgent(null);
@@ -400,7 +364,7 @@ export const ChatsView = memo(function ChatsView({
                   value={editingAgent.icon || ''}
                   onChange={(e) => setEditingAgent({ ...editingAgent, icon: e.target.value })}
                   placeholder="图标"
-                  aria-label="代理图标"
+                  aria-label="AI 助手图标"
                   className="w-14 h-11 px-2 text-center rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10]"
                 />
               )}
@@ -409,8 +373,8 @@ export const ChatsView = memo(function ChatsView({
                 required
                 value={editingAgent.name || ''}
                 onChange={(e) => setEditingAgent({ ...editingAgent, name: e.target.value })}
-                placeholder="代理名称（如：英文翻译助手）"
-                aria-label="代理名称"
+                placeholder="名称，例如：英文翻译"
+                aria-label="AI 助手名称"
                 className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10]"
               />
             </div>
@@ -419,8 +383,8 @@ export const ChatsView = memo(function ChatsView({
               type="text"
               value={editingAgent.description || ''}
               onChange={(e) => setEditingAgent({ ...editingAgent, description: e.target.value })}
-              placeholder="简短描述用途"
-              aria-label="代理简介"
+              placeholder="一句话说明用途（可选）"
+              aria-label="AI 助手简介"
               className="w-full h-11 px-3.5 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10]"
             />
 
@@ -428,14 +392,14 @@ export const ChatsView = memo(function ChatsView({
               rows={4}
               value={editingAgent.instructions || ''}
               onChange={(e) => setEditingAgent({ ...editingAgent, instructions: e.target.value })}
-              placeholder="可选；留空则保持模型原生能力，不附加强制系统提示词"
-              aria-label="代理系统指令"
+              placeholder="可选：告诉它怎么回答，例如「简短、用中文」"
+              aria-label="回答要求"
               className="w-full p-3.5 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] resize-none"
             />
 
             <div className="space-y-2.5 pt-1">
               <div className="flex items-center justify-between gap-3">
-                <label className="shrink-0 whitespace-nowrap text-[14px] text-[#777773] dark:text-[#ABA9A4]">能力权限</label>
+                <label className="shrink-0 whitespace-nowrap text-[14px] text-[#777773] dark:text-[#ABA9A4]">允许它做什么</label>
                 <select
                   value={editingAgent.capabilityProfile || (editingAgent.id === 'agent-deep-chat' ? 'dialogue_notes' : 'workspace_admin')}
                   disabled={Boolean(editingAgent.isDefault)}
@@ -447,13 +411,13 @@ export const ChatsView = memo(function ChatsView({
                   }
                   className="min-w-0 max-w-[240px] h-9 px-3 rounded-lg bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] text-[13.5px] disabled:opacity-60"
                 >
-                  <option value="workspace_admin">工作区总控（全部权限）</option>
-                  <option value="dialogue_notes">自由对话（仅创建与排版笔记）</option>
+                  <option value="workspace_admin">可以修改所有页面</option>
+                  <option value="dialogue_notes">只能新建笔记</option>
                 </select>
               </div>
 
               <div className="flex items-center justify-between gap-3">
-                <label className="shrink-0 whitespace-nowrap text-[14px] text-[#777773] dark:text-[#ABA9A4]">默认上下文范围</label>
+                <label className="shrink-0 whitespace-nowrap text-[14px] text-[#777773] dark:text-[#ABA9A4]">默认参考</label>
                 <select
                   value={editingAgent.defaultScope || 'workspace'}
                   onChange={(e) =>
@@ -464,7 +428,7 @@ export const ChatsView = memo(function ChatsView({
                   }
                   className="h-9 px-3 rounded-lg bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] text-[13.5px]"
                 >
-                  <option value="workspace">整个工作区</option>
+                  <option value="workspace">全部页面</option>
                   <option value="page">当前页面</option>
                 </select>
               </div>
@@ -484,7 +448,7 @@ export const ChatsView = memo(function ChatsView({
                 disabled={savingAgent}
                 className="h-10 px-5 rounded-xl text-[14px] font-medium bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] disabled:opacity-40"
               >
-                {savingAgent ? '保存中…' : '保存代理'}
+                {savingAgent ? '正在保存…' : '保存'}
               </button>
             </div>
           </form>
@@ -513,14 +477,14 @@ export const ChatsView = memo(function ChatsView({
                         {agent.name}
                       </div>
                       <div className="text-[12.5px] text-[#777773] dark:text-[#ABA9A4] truncate">
-                        {agent.description || (isDialogue ? '自由探讨 · 仅开放笔记创建与排版' : '默认总控 · 全部工作区权限')}
+                        {agent.description || (isDialogue ? '只能新建笔记' : '可以修改所有页面')}
                       </div>
                     </div>
                   </button>
                   <button
                     type="button"
                     onClick={() => setEditingAgent(agent)}
-                    aria-label={`编辑代理 ${agent.name}`}
+                    aria-label={`编辑 AI 助手 ${agent.name}`}
                     className="shrink-0 h-9 px-2.5 rounded-lg text-[13px] text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
                   >
                     编辑
@@ -540,7 +504,7 @@ export const ChatsView = memo(function ChatsView({
                           setDeletingAgentId(null);
                         }
                       }}
-                      aria-label={`删除代理 ${agent.name}`}
+                      aria-label={`删除 AI 助手 ${agent.name}`}
                       className="shrink-0 w-9 h-9 rounded-lg flex items-center justify-center text-red-500 hover:bg-red-500/10 disabled:opacity-40"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -565,7 +529,7 @@ export const ChatsView = memo(function ChatsView({
               className="mt-2 w-full min-h-[46px] px-3 rounded-xl flex items-center justify-center gap-2 text-[15px] font-medium bg-[#F4F4F3] dark:bg-[#333331] text-[#272725] dark:text-[#EBEBEB] hover:bg-[#E8E8E6] dark:hover:bg-[#3D3D3A]"
             >
               <Plus className="w-4 h-4" />
-              <span>新建个人代理</span>
+              <span>新建 AI 助手</span>
             </button>
           </div>
         )}

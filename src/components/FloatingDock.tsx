@@ -21,9 +21,9 @@ export function rectOf(el: Element): RectLike {
 }
 
 /**
- * Native Notion iOS 26 floating 3-piece Liquid Glass dock.
- * Crisp CSS Liquid Glass + spring & gel-pull touch physics via glassPress.ts,
- * positioned outside the Home Indicator inset via --dock-bottom.
+ * Native Notion iOS 26 floating 3-piece dock, measured on a 440pt Pro Max: 48pt clear-glass
+ * capsules, 28pt side margins, 12pt gaps, bottom edge 29pt above the glass (`--dock-bottom`).
+ * The list keeps scrolling underneath and dissolves into the scroll-edge haze behind it.
  */
 export const FloatingDock = memo(function FloatingDock({
   composeLabel,
@@ -43,26 +43,26 @@ export const FloatingDock = memo(function FloatingDock({
           animate={{ y: 0, opacity: 1, scale: 1 }}
           exit={{ y: 18, opacity: 0, scale: 0.96 }}
           transition={NOTION_SPRINGS.dock}
-          className="notion-bottom-fade notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-4 px-4 sm:px-5 flex items-center gap-2.5"
+          className="notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-30 pt-5 px-7 sm:px-5 flex items-center gap-3"
           style={{ paddingBottom: 'var(--dock-bottom)' }}
         >
           <NotionGlassButton
             variant="dock"
             onClick={onSearch}
-            aria-label="全局搜索"
-            className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+            aria-label="搜索"
+            className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
           >
-            <Search className="relative z-10 w-[19px] h-[19px]" strokeWidth={1.9} />
+            <Search className="relative z-10 w-[23px] h-[23px]" strokeWidth={2} />
           </NotionGlassButton>
 
           <NotionGlassButton
             variant="dock"
             onClick={(e) => onAskAi(rectOf(e.currentTarget))}
             aria-label="万事问 AI"
-            className="pointer-events-auto flex-1 h-[48px] rounded-full px-3.5 flex items-center gap-2.5 text-left min-w-0"
+            className="notion-glass-clear pointer-events-auto flex-1 h-12 rounded-full pl-2 pr-4 flex items-center gap-2.5 text-left min-w-0"
           >
-            <NotionAiAvatar size={26} className="relative z-10 shrink-0" />
-            <span className="relative z-10 text-[16px] font-normal text-[#787774] dark:text-[#9B9A97] truncate select-none">
+            <NotionAiAvatar size={32} disc="white" className="relative z-10 shrink-0" />
+            <span className="relative z-10 text-[17px] font-normal text-[#73726E] dark:text-[#9B9A97] truncate select-none">
               万事问 AI
             </span>
           </NotionGlassButton>
@@ -72,9 +72,9 @@ export const FloatingDock = memo(function FloatingDock({
             onClick={onCompose}
             aria-label={composeLabel}
             title={composeLabel}
-            className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+            className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
           >
-            <NotionComposeIcon className="relative z-10 w-[19px] h-[19px]" />
+            <NotionComposeIcon className="relative z-10 w-[24px] h-[24px]" />
           </NotionGlassButton>
         </motion.div>
       )}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { computeDockBottomPx, computeKeyboardState, computeSafeAreaInsets, computeStandaloneAppHeight } from './viewport';
 
 describe('computeSafeAreaInsets', () => {
-  it('provides 59px Dynamic Island top and 34px bottom fallback for iPhone 15/16 standalone when env() reports 0', () => {
+  it('provides 59px Dynamic Island top and 34px bottom fallback for a translucent iPhone 15/16 install when env() reports 0', () => {
     const res = computeSafeAreaInsets({
       ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
       maxTouchPoints: 5,
@@ -13,6 +13,7 @@ describe('computeSafeAreaInsets', () => {
       portrait: true,
       envTop: 0,
       envBottom: 0,
+      translucent: true,
     });
     assert.equal(res.isStandaloneFaceIdIPhone, true);
     assert.equal(res.safeTopFallback, 59);
@@ -38,7 +39,7 @@ describe('computeSafeAreaInsets', () => {
     assert.equal(res.effectiveSafeBottom, 34);
   });
 
-  it('provides 47px Notch top fallback for iPhone 13/14 standalone when env() reports 0', () => {
+  it('provides 47px Notch top fallback for a translucent iPhone 13/14 install when env() reports 0', () => {
     const res = computeSafeAreaInsets({
       ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)',
       maxTouchPoints: 5,
@@ -48,9 +49,26 @@ describe('computeSafeAreaInsets', () => {
       portrait: true,
       envTop: 0,
       envBottom: 0,
+      translucent: true,
     });
     assert.equal(res.safeTopFallback, 47);
     assert.equal(res.safeBottomFallback, 34);
+  });
+
+  it('adds no top inset for an opaque status bar install (page starts below the status bar)', () => {
+    const res = computeSafeAreaInsets({
+      ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X)',
+      maxTouchPoints: 5,
+      screenWidth: 440,
+      screenHeight: 956,
+      standalone: true,
+      portrait: true,
+      envTop: 0,
+      envBottom: 34,
+    });
+    assert.equal(res.safeTopFallback, 0);
+    assert.equal(res.effectiveSafeTop, 0);
+    assert.equal(res.effectiveSafeBottom, 34);
   });
 
   it('does not apply fallback in landscape or non-standalone Safari', () => {
@@ -173,12 +191,12 @@ describe('computeKeyboardState', () => {
 });
 
 describe('computeDockBottomPx', () => {
-  it('seats the dock snugly right above the Home Indicator on 34px Face ID iPhones', () => {
-    assert.equal(computeDockBottomPx(34, false), 12);
+  it('ends the dock 29pt above the glass on 34px Face ID iPhones, like native Notion', () => {
+    assert.equal(computeDockBottomPx(34, false), 29);
   });
 
-  it('uses 8px floor on devices without bottom safe area and 6px when keyboard is open', () => {
-    assert.equal(computeDockBottomPx(0, false), 8);
+  it('uses a 12px floor on devices without bottom safe area and 6px when keyboard is open', () => {
+    assert.equal(computeDockBottomPx(0, false), 12);
     assert.equal(computeDockBottomPx(34, true), 6);
   });
 });
@@ -208,5 +226,10 @@ describe('computeStandaloneAppHeight', () => {
     assert.equal(computeStandaloneAppHeight(proMaxEnv, 560, true), null);
     assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, portrait: false }, 400, false), null);
     assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, standalone: false }, 894, false), null);
+  });
+
+  it('leaves opaque status bar installs alone: the status bar legitimately takes that height', () => {
+    assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, envTop: 0, translucent: false }, 894, false), null);
+    assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, envTop: 0, translucent: true }, 894, false), 956);
   });
 });

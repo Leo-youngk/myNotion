@@ -21,6 +21,10 @@ interface AiThinkingActivityProps {
   onConfirmTool: (receipt: ToolReceipt, approve: boolean) => void | Promise<void>;
   onSelectChoice?: (reply: string) => void | boolean | Promise<boolean | void>;
   choicesInteractive?: boolean;
+  /** Elapsed ms from the latest 'thinking' heartbeat while the model reasons; undefined when not reasoning. */
+  thinkingElapsedMs?: number;
+  /** Pending confirmation cards on this reply can no longer be confirmed (older than 30 min or a newer reply exists). */
+  confirmationsExpired?: boolean;
   /** 'trace' renders thinking + step timeline above text; 'cards' renders created/edited page & choice cards below text (Video 01:01) */
   section?: 'trace' | 'cards' | 'all';
 }
@@ -68,9 +72,9 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
   get_thread: '正在读取对话内容',
   update_thread: '正在更新对话设置',
   delete_threads: '正在删除对话',
-  list_agents: '正在查看个人代理',
-  save_agent: '正在保存个人代理',
-  delete_agent: '正在删除个人代理',
+  list_agents: '正在查看 AI 助手',
+  save_agent: '正在保存 AI 助手',
+  delete_agent: '正在删除 AI 助手',
   list_attachments: '正在查看附件列表',
   read_attachment: '正在读取附件正文',
   attachment_references: '正在查询附件引用',
@@ -137,6 +141,8 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   onConfirmTool,
   onSelectChoice,
   choicesInteractive = false,
+  thinkingElapsedMs,
+  confirmationsExpired = false,
   section = 'all',
 }) => {
   const [phaseIdx, setPhaseIdx] = useState(0);
@@ -206,11 +212,17 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
       });
   };
 
+  const isThinking = isStreaming && !activeToolName && thinkingElapsedMs !== undefined;
+  const thinkingLabel = isThinking && thinkingElapsedMs! >= 1000
+    ? `正在思考 · ${Math.round(thinkingElapsedMs! / 1000)} 秒`
+    : '正在思考';
   const activeLabel = activeToolName
     ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务'
-    : !hasContent
-      ? phases[phaseIdx]
-      : `已执行 ${receipts.length} 个步骤`;
+    : isThinking
+      ? thinkingLabel
+      : !hasContent
+        ? phases[phaseIdx]
+        : `已执行 ${receipts.length} 个步骤`;
 
   // Post-reply action cards: actual mutations, interactive choice prompts, pending/cancelled confirmations,
   // or UNRECOVERED failed WRITE operations. Read-only misses and transient retries that later succeeded
@@ -230,7 +242,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   });
   const traceSteps = receipts;
 
-  const showLiveTrace = isStreaming && (!hasContent || Boolean(activeToolName) || traceSteps.length > 0);
+  const showLiveTrace = isStreaming && (!hasContent || Boolean(activeToolName) || traceSteps.length > 0 || isThinking);
   const showCompletedTrace =
     !isStreaming && (traceSteps.length > 0 || (elapsedMs !== undefined && elapsedMs >= 900));
 
@@ -256,7 +268,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
             className="inline-flex items-center gap-1 py-0.5 text-[14px] text-[#8F8E8A] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
           >
             {showLiveTrace ? (
-              <span className={!hasContent || activeToolName ? 'notion-shimmer-text font-normal' : 'font-normal'}>
+              <span className={!hasContent || activeToolName || isThinking ? 'notion-shimmer-text font-normal' : 'font-normal'}>
                 {activeLabel}
               </span>
             ) : (
@@ -398,6 +410,8 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
             }
 
             const isBusy = confirmBusyOpId === rec.opId;
+            const isPending = rec.status === 'pending_confirmation';
+            const isExpired = isPending && confirmationsExpired;
             return (
               <motion.div
                 key={rec.opId}
@@ -413,15 +427,10 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                     ) : rec.pageIcon ? (
                       <span className="text-[15px] shrink-0">{rec.pageIcon}</span>
                     ) : null}
-                    <span className="text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] truncate">
+                    <span className={`text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] ${isPending ? 'whitespace-normal break-words line-clamp-3' : 'truncate'}`}>
                       {rec.summary}
                     </span>
                   </div>
-                  {rec.revision !== undefined && (
-                    <span className="text-[11.5px] text-[#9B9A97] tabular-nums shrink-0">
-                      r{rec.revision}
-                    </span>
-                  )}
                 </div>
 
                 {rec.status === 'success' && (rec.pageId || rec.reversible) && (
@@ -448,7 +457,11 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                   </div>
                 )}
 
-                {rec.status === 'pending_confirmation' && (
+                {isExpired && (
+                  <p className="text-[13px] text-[#787774] dark:text-[#9B9A97]">确认已过期，未执行。如仍需要，请重新发起。</p>
+                )}
+
+                {isPending && !isExpired && (
                   <div className="flex items-center gap-2">
                     <button
                       type="button"

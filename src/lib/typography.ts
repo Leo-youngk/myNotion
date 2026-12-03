@@ -36,7 +36,7 @@ export const NATIVE_IOS_FONTS: readonly FontFamilyPreset[] = [
   },
   {
     id: 'rounded',
-    label: '苹果圆体',
+    label: '圆体',
     subtitle: 'SF Rounded',
     sample: 'Aa 圆',
     cssStack:
@@ -44,7 +44,7 @@ export const NATIVE_IOS_FONTS: readonly FontFamilyPreset[] = [
   },
   {
     id: 'serif',
-    label: '书卷宋体',
+    label: '宋体',
     subtitle: 'New York · 宋体',
     sample: 'Aa 宋',
     cssStack:
@@ -52,7 +52,7 @@ export const NATIVE_IOS_FONTS: readonly FontFamilyPreset[] = [
   },
   {
     id: 'kaiti',
-    label: '雅致楷体',
+    label: '楷体',
     subtitle: '楷体 SC',
     sample: 'Aa 楷',
     cssStack:
@@ -60,7 +60,7 @@ export const NATIVE_IOS_FONTS: readonly FontFamilyPreset[] = [
   },
   {
     id: 'mono',
-    label: '等宽极客',
+    label: '等宽',
     subtitle: 'SF Mono',
     sample: 'Aa 码',
     cssStack:

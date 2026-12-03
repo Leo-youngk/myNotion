@@ -351,150 +351,233 @@ export function extractBacklinkIds(blocks: Block[]): string[] {
   return Array.from(ids);
 }
 
+type ParsedMarkdownBlock = Omit<Block, 'pageId' | 'orderKey' | 'updatedAt'>;
+
+export interface ParseMarkdownOptions {
+  /** Use a leading "# " heading as the page title (imports). Turn off when expanding one block's content. */
+  extractTitle?: boolean;
+}
+
+const CALLOUT_ALERT_ICONS: Record<string, string> = { NOTE: 'ℹ️', TIP: '💡', IMPORTANT: '❗', WARNING: '⚠️', CAUTION: '🚫' };
+const LEADING_EMOJI = /^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s+([\s\S]*)$/u;
+
+function markdownIndent(line: string): number {
+  let width = 0;
+  for (const ch of line) {
+    if (ch === ' ') width += 1;
+    else if (ch === '\t') width += 4;
+    else if (ch === '\u3000') width += 2;
+    else break;
+  }
+  return width;
+}
+
 /**
- * Parses Markdown into structured Notion blocks cleanly, stripping unsafe raw HTML/scripts.
+ * Parses Markdown into structured Notion blocks, stripping unsafe raw HTML/scripts.
+ * Nesting-aware: indented list items / todos / paragraphs become children of the item above them,
+ * `<details><summary>` becomes a toggle with child blocks, `> 💡 …` and `> [!NOTE]` become callouts,
+ * and `####`+ headings map to heading_3.
  */
 export function parseMarkdownToBlocks(
   markdown: string,
-  generateId: () => string
-): { title: string; blocks: Omit<Block, 'pageId' | 'orderKey' | 'updatedAt'>[]; warnings: string[] } {
+  generateId: () => string,
+  options: ParseMarkdownOptions = {}
+): { title: string; blocks: ParsedMarkdownBlock[]; warnings: string[] } {
   const warnings: string[] = [];
   const sanitized = markdown
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/<style[\s\S]*?<\/style>/gi, '')
     .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
     .replace(/javascript:/gi, '')
-    .replace(/\r\n/g, '\n');
+    .replace(/\r\n?/g, '\n');
 
-  const lines = sanitized.split('\n');
+  const extractTitle = options.extractTitle !== false;
   let title = '';
-  const blocks: Omit<Block, 'pageId' | 'orderKey' | 'updatedAt'>[] = [];
-  let i = 0;
+  const blocks: ParsedMarkdownBlock[] = [];
 
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
+  const parseLines = (lines: string[], baseParent: string | null, depth: number) => {
+    // Open containers (list items / toggles) that indented lines below them nest under.
+    const stack: { indent: number; id: string }[] = [];
+    let baseIndent = -1;
+    const parentFor = (indent: number): string | null => {
+      while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+      return stack.length ? stack[stack.length - 1].id : baseParent;
+    };
+    const add = (indent: number, type: BlockType, content: string, props: ParsedMarkdownBlock['props'] = {}, container = false) => {
+      const id = generateId();
+      blocks.push({ id, parentBlockId: parentFor(indent), type, content, props });
+      if (container) stack.push({ indent, id });
+      return id;
+    };
 
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    // Fenced code block
-    if (trimmed.startsWith('```')) {
-      const lang = trimmed.slice(3).trim() || 'text';
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i]);
+    let i = 0;
+    while (i < lines.length) {
+      const raw = lines[i];
+      const trimmed = raw.trim();
+      if (!trimmed) {
         i++;
+        continue;
       }
-      i++; // skip closing fence
-      blocks.push({
-        id: generateId(),
-        parentBlockId: null,
-        type: 'code',
-        content: codeLines.join('\n'),
-        props: { language: lang },
-      });
-      continue;
-    }
+      if (baseIndent < 0) baseIndent = markdownIndent(raw);
+      const indent = Math.max(0, markdownIndent(raw) - baseIndent);
 
-    // Markdown table
-    if (trimmed.startsWith('|') && trimmed.endsWith('|') && i + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())) {
-      const rows: string[][] = [];
-      const parseRow = (rowLine: string) =>
-        rowLine
-          .trim()
-          .slice(1, -1)
-          .split(/(?<!\\)\|/)
-          .map((c) => c.trim().replace(/\\\|/g, '|'));
-      rows.push(parseRow(lines[i]));
-      i += 2; // skip separator row
-      while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+      // Fenced code block
+      const fence = /^(`{3,}|~{3,})\s*([\w+#.-]*)/.exec(trimmed);
+      if (fence) {
+        const marker = fence[1][0].repeat(fence[1].length);
+        const rawIndent = markdownIndent(raw);
+        const codeLines: string[] = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith(marker)) {
+          const line = lines[i];
+          codeLines.push(rawIndent ? line.replace(new RegExp('^[ \\t]{0,' + rawIndent + '}'), '') : line);
+          i++;
+        }
+        i++; // closing fence
+        add(indent, 'code', codeLines.join('\n'), { language: fence[2] || 'text' });
+        continue;
+      }
+
+      // <details><summary>标题</summary> … </details>  -> toggle with nested blocks
+      if (/^<details\b/i.test(trimmed) && depth < 8) {
+        let buffer = trimmed;
+        let j = i;
+        while (!/<\/summary>/i.test(buffer) && j + 1 < lines.length && j - i < 20) {
+          j++;
+          buffer += '\n' + lines[j].trim();
+        }
+        const summary = /<summary[^>]*>([\s\S]*?)<\/summary>/i.exec(buffer);
+        const rest = summary ? buffer.slice(summary.index + summary[0].length) : buffer.replace(/^<details[^>]*>/i, '');
+        const inner: string[] = [];
+        let open = 1;
+        const consume = (text: string): boolean => {
+          // Returns true once the matching </details> is reached; text before it is kept.
+          let cursor = 0;
+          const tag = /<(\/?)details\b[^>]*>/gi;
+          let match: RegExpExecArray | null;
+          while ((match = tag.exec(text)) !== null) {
+            open += match[1] ? -1 : 1;
+            if (open === 0) {
+              const before = text.slice(cursor, match.index);
+              if (before.trim()) inner.push(before);
+              return true;
+            }
+          }
+          inner.push(text);
+          return false;
+        };
+        let closed = consume(rest);
+        while (!closed && j + 1 < lines.length) {
+          j++;
+          closed = consume(lines[j]);
+        }
+        const summaryText = (summary ? summary[1] : '').replace(/<[^>]+>/g, '').trim();
+        const toggleId = add(indent, 'toggle', summaryText);
+        parseLines(inner.join('\n').split('\n'), toggleId, depth + 1);
+        i = j + 1;
+        continue;
+      }
+
+      // Markdown table
+      if (trimmed.startsWith('|') && trimmed.endsWith('|') && i + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())) {
+        const rows: string[][] = [];
+        const parseRow = (rowLine: string) =>
+          rowLine
+            .trim()
+            .slice(1, -1)
+            .split(/(?<!\\)\|/)
+            .map((c) => c.trim().replace(/\\\|/g, '|'));
         rows.push(parseRow(lines[i]));
+        i += 2; // skip separator row
+        while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+          rows.push(parseRow(lines[i]));
+          i++;
+        }
+        add(indent, 'table', '', { rows });
+        continue;
+      }
+
+      // Headings (#### and deeper map to heading_3)
+      const heading = /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/.exec(trimmed);
+      if (heading) {
+        const level = heading[1].length;
+        const text = heading[2].trim();
+        if (level === 1 && extractTitle && !title && blocks.length === 0) title = text;
+        else add(indent, level === 1 ? 'heading_1' : level === 2 ? 'heading_2' : 'heading_3', text);
         i++;
+        continue;
       }
-      blocks.push({
-        id: generateId(),
-        parentBlockId: null,
-        type: 'table',
-        content: '',
-        props: { rows },
-      });
-      continue;
-    }
 
-    // Headings
-    if (trimmed.startsWith('# ')) {
-      const headingText = trimmed.slice(2).trim();
-      if (!title && blocks.length === 0) {
-        title = headingText;
-      } else {
-        blocks.push({ id: generateId(), parentBlockId: null, type: 'heading_1', content: headingText, props: {} });
+      // Divider
+      if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) {
+        add(indent, 'divider', '');
+        i++;
+        continue;
       }
-      i++;
-      continue;
-    }
-    if (trimmed.startsWith('## ')) {
-      blocks.push({ id: generateId(), parentBlockId: null, type: 'heading_2', content: trimmed.slice(3).trim(), props: {} });
-      i++;
-      continue;
-    }
-    if (trimmed.startsWith('### ')) {
-      blocks.push({ id: generateId(), parentBlockId: null, type: 'heading_3', content: trimmed.slice(4).trim(), props: {} });
-      i++;
-      continue;
-    }
 
-    // Divider
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push({ id: generateId(), parentBlockId: null, type: 'divider', content: '', props: {} });
-      i++;
-      continue;
-    }
+      // Todo
+      const todo = /^[-*+]\s+\[([ xX])\](?:\s+(.*))?$/.exec(trimmed);
+      if (todo) {
+        add(indent, 'todo', (todo[2] || '').trim(), { checked: todo[1].toLowerCase() === 'x' }, true);
+        i++;
+        continue;
+      }
 
-    // Todo
-    const todoMatch = /^[-*]\s+\[([ xX])\]\s+(.*)$/.exec(trimmed);
-    if (todoMatch) {
-      blocks.push({
-        id: generateId(),
-        parentBlockId: null,
-        type: 'todo',
-        content: todoMatch[2],
-        props: { checked: todoMatch[1].toLowerCase() === 'x' },
-      });
-      i++;
-      continue;
-    }
+      // Bullet list
+      const bullet = /^[-*+•]\s+(.*)$/.exec(trimmed);
+      if (bullet) {
+        add(indent, 'bullet_list', bullet[1].trim(), {}, true);
+        i++;
+        continue;
+      }
 
-    // Bullet list
-    const bulletMatch = /^[-*+]\s+(.*)$/.exec(trimmed);
-    if (bulletMatch) {
-      blocks.push({ id: generateId(), parentBlockId: null, type: 'bullet_list', content: bulletMatch[1], props: {} });
-      i++;
-      continue;
-    }
+      // Numbered list (1. / 1) / 1、)
+      const numbered = /^\d{1,3}(?:[.)]\s+|、\s*)(.*)$/.exec(trimmed);
+      if (numbered) {
+        add(indent, 'numbered_list', numbered[1].trim(), {}, true);
+        i++;
+        continue;
+      }
 
-    // Numbered list
-    const numMatch = /^\d+\.\s+(.*)$/.exec(trimmed);
-    if (numMatch) {
-      blocks.push({ id: generateId(), parentBlockId: null, type: 'numbered_list', content: numMatch[1], props: {} });
-      i++;
-      continue;
-    }
+      // Toggle shorthand: "▸ 标题" with indented children below
+      const toggle = /^[▸▶►]\s*(.+)$/.exec(trimmed);
+      if (toggle) {
+        add(indent, 'toggle', toggle[1].trim(), {}, true);
+        i++;
+        continue;
+      }
 
-    // Quote
-    if (trimmed.startsWith('> ')) {
-      blocks.push({ id: generateId(), parentBlockId: null, type: 'quote', content: trimmed.slice(2).trim(), props: {} });
-      i++;
-      continue;
-    }
+      // Quote / callout (consecutive "> " lines form one block)
+      if (trimmed.startsWith('>')) {
+        const quoted: string[] = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          quoted.push(lines[i].trim().replace(/^>\s?/, ''));
+          i++;
+        }
+        while (quoted.length && !quoted[quoted.length - 1].trim()) quoted.pop();
+        const first = quoted[0] ?? '';
+        const alert = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(first.trim());
+        if (alert) {
+          const text = [alert[2], ...quoted.slice(1)].filter((line, idx) => idx > 0 || line.trim()).join('\n').trim();
+          add(indent, 'callout', text, { icon: CALLOUT_ALERT_ICONS[alert[1].toUpperCase()] || '💡' });
+          continue;
+        }
+        const emoji = LEADING_EMOJI.exec(first.trim());
+        if (emoji) {
+          add(indent, 'callout', [emoji[2], ...quoted.slice(1)].join('\n').trim(), { icon: emoji[1] });
+          continue;
+        }
+        add(indent, 'quote', quoted.join('\n').trim());
+        continue;
+      }
 
-    // Default paragraph
-    blocks.push({ id: generateId(), parentBlockId: null, type: 'paragraph', content: trimmed, props: {} });
-    i++;
-  }
+      // Default paragraph (indented paragraphs nest under the list item above)
+      add(indent, 'paragraph', trimmed);
+      i++;
+    }
+  };
+
+  parseLines(sanitized.split('\n'), null, 0);
 
   if (/<(table|div|span|section)/i.test(markdown)) {
     warnings.push('已清理原始 HTML 标签并转换为安全文本块');

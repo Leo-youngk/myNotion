@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, Search, X } from 'lucide-react';
+import { Search, X } from 'lucide-react';
 import type { RecentItem, SearchResultItem } from '../types/workspace';
 import { api } from '../lib/api';
 import { splitHighlightSegments } from '../lib/workspaceLogic';
@@ -137,51 +137,42 @@ export const SearchView: React.FC<SearchViewProps> = ({
         className="shrink-0 px-3.5 sm:px-5 pb-2.5 border-b border-black/[0.06] dark:border-white/[0.07]"
         style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
       >
-        <div className="flex items-center justify-between mb-2.5">
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="返回"
-            className="notion-press h-10 px-1.5 -ml-1.5 rounded-xl flex items-center gap-0.5 text-[#787774] dark:text-[#ABA9A4] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+        {/* iOS search bar: field + 取消 on one row (no duplicate back button) */}
+        <div className="flex items-center gap-2">
+          <div
+            data-glass-static=""
+            className="notion-glass-field relative flex-1 min-w-0 flex items-center h-11 rounded-full"
           >
-            <ChevronLeft className="w-[21px] h-[21px]" strokeWidth={1.95} />
-            <span className="text-[16px] font-semibold text-[#191919] dark:text-[#EBEBEB]">搜索</span>
-          </button>
+            <Search className="w-[18px] h-[18px] absolute z-10 left-3.5 text-[#787774] dark:text-[#8E8C87] pointer-events-none" />
+            <input
+              type="text"
+              role="searchbox"
+              enterKeyHint="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              autoFocus
+              placeholder="搜索页面和对话"
+              aria-label="搜索工作区"
+              className="relative z-10 w-full h-11 pl-10 pr-10 rounded-full bg-transparent text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8E8C87] focus:outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                aria-label="清除搜索词"
+                className="absolute z-10 right-2 w-8 h-8 rounded-full flex items-center justify-center text-[#787774] dark:text-[#ABA9A4]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
-            className="notion-press h-10 px-2.5 rounded-xl text-[15px] text-[#787774] dark:text-[#ABA9A4] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+            className="notion-press shrink-0 h-11 pl-1.5 pr-1 rounded-xl text-[16px] text-[#191919] dark:text-[#EBEBEB] hover:opacity-70"
           >
             取消
           </button>
-        </div>
-
-        {/* Liquid Glass Search Input */}
-        <div
-          data-glass-static=""
-          className="notion-glass-field relative flex items-center h-11 rounded-full"
-        >
-          <Search className="w-[18px] h-[18px] absolute z-10 left-3.5 text-[#787774] dark:text-[#8E8C87] pointer-events-none" />
-          <input
-            type="text"
-            role="searchbox"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            autoFocus
-            placeholder="搜索页面标题、正文或对话…"
-            aria-label="搜索工作区"
-            className="relative z-10 w-full h-11 pl-10 pr-10 rounded-full bg-transparent text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8E8C87] focus:outline-none"
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery('')}
-              aria-label="清除搜索词"
-              className="absolute z-10 right-2 w-8 h-8 rounded-full flex items-center justify-center text-[#787774] dark:text-[#ABA9A4]"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
         </div>
 
         {/* Filter Tabs: 全部 / 页面 / 对话 */}

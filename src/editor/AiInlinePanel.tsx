@@ -6,7 +6,6 @@ import {
   ArrowDownToLine,
   ArrowUp,
   Check,
-  ChevronDown,
   CornerDownLeft,
   FileText,
   Pilcrow,
@@ -455,13 +454,12 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
       }
       onMouseDown={(e) => e.stopPropagation()}
     >
-      {/* Mobile Native Notion AI Header (Video 01:26-01:38): [ (Nosy) Notion AI v ] ... [ X ] */}
+      {/* Mobile header: plain "AI" label (not a control) + close button */}
       {isMobile && (
         <div className="flex items-center justify-between px-1 pb-2">
-          <div className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full bg-[#F4F4F3] dark:bg-[#2E2E2C] text-[14px] font-medium text-[#191919] dark:text-[#EBEBEB]">
+          <div className="inline-flex items-center gap-1.5 h-8 px-1 text-[14px] font-medium text-[#191919] dark:text-[#EBEBEB] select-none">
             <NotionAiAvatar size={19} mood={phase === 'streaming' ? 'writing' : 'idle'} />
-            <span>Notion AI</span>
-            <ChevronDown className="w-3.5 h-3.5 text-[#8F8E8A]" />
+            <span>AI</span>
           </div>
           <button
             type="button"
@@ -556,7 +554,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
           </div>
         </div>
 
-        {/* Bottom Controls Row (Video 01:26-01:36): [ + ] ... [ 自动 ] [ ↑ Blue ] */}
+        {/* Bottom Controls Row: [ + 指令 ] … [ send / stop ] */}
         <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
           <div className="flex items-center gap-1">
             {isMobile && phase === 'prompt' && (
@@ -583,7 +581,6 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-[12.5px] text-[#8F8E8A] dark:text-[#8E8C87] select-none">自动</span>
             {phase === 'streaming' ? (
               <button
                 type="button"

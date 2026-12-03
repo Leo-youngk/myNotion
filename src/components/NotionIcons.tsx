@@ -10,7 +10,9 @@ export const NotionAiAvatar: React.FC<{
   size?: number;
   className?: string;
   mood?: NotionAiMood;
-}> = ({ size = 24, className = '', mood = 'idle' }) => {
+  /** `white`: the dock's white disc with a hairline outline (native Notion iOS 26 "??? AI"). */
+  disc?: 'gray' | 'white';
+}> = ({ size = 24, className = '', mood = 'idle', disc = 'gray' }) => {
   const moodClass =
     mood === 'thinking'
       ? 'notion-ai-thinking'
@@ -30,7 +32,11 @@ export const NotionAiAvatar: React.FC<{
       className={`${moodClass} ${className}`.trim()}
       aria-hidden="true"
     >
-      <circle cx="18" cy="18" r="17" className="fill-[#EBEBEB] dark:fill-[#EBEBEB]" />
+      {disc === 'white' ? (
+        <circle cx="18" cy="18" r="16.6" className="fill-white dark:fill-[#DAD9D5]" stroke="rgba(0,0,0,0.13)" strokeWidth="0.9" />
+      ) : (
+        <circle cx="18" cy="18" r="17" className="fill-[#EBEBEB] dark:fill-[#EBEBEB]" />
+      )}
       {/* Expressive eyebrows */}
       <g className="notion-ai-brows">
         <path

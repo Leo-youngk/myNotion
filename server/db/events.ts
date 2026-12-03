@@ -13,13 +13,14 @@ export class WorkspaceEvents {
     this.capture(db, new Set(['pages', 'threads', 'agents', 'attachments', 'theme', 'recent']));
   }
 
-  append(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, context: EventContext) {
+  append(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, context: EventContext): WorkspaceEvent[] {
     const changes = this.capture(db, fields);
-    if (!changes.length) return;
+    if (!changes.length) return [];
     let cursor = db.eventCursor ?? 0;
     const events: WorkspaceEvent[] = changes.map((change) => ({ ...change, ...context, seq: ++cursor }));
     db.eventCursor = cursor;
     db.workspaceEvents = [...(db.workspaceEvents || []), ...events].slice(-1024);
+    return events;
   }
 
   private capture(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>): Change[] {

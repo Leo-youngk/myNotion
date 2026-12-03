@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiRunOrigin,
   AiRunSnapshot,
   ChatMessage,
   ChatThread,
@@ -34,6 +35,7 @@ import type {
   ToolReceipt,
 } from '../types/workspace';
 import { api, subscribeRunEvents } from '../lib/api';
+import { deviceTimeZone } from '../lib/aiStream';
 import { offlineStore } from '../lib/offlineStore';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
 import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
@@ -99,27 +101,39 @@ interface AssistantMessageProps {
   msg: ChatMessage;
   activeToolName: string | null;
   elapsedMs?: number;
+  thinkingElapsedMs?: number;
   hasBoundPages: boolean;
   canInsert: boolean;
   choicesInteractive: boolean;
+  confirmationsExpired: boolean;
+  showUsage: boolean;
   onOpenPage: (pageId: string) => void;
   onUndoReceipt: (receipt: ToolReceipt) => void;
   onConfirmTool: (messageId: string, receipt: ToolReceipt, approve: boolean) => Promise<void>;
   onSelectChoice: (reply: string) => Promise<boolean>;
   onCopy: (text: string) => void;
-  onRegenerate: () => void;
+  /** Only the latest reply can be regenerated. */
+  onRegenerate?: () => void;
   onContinue?: () => void;
   onInsert: (markdown: string) => void;
+  onOpenSettings?: () => void;
 }
+
+/** Errors the user fixes in Settings (missing / rejected API key). */
+const isSettingsError = (message?: string | null) =>
+  Boolean(message && /API Key|还没填|尚未配置服务端密钥|HTTP 40[13]/.test(message));
 
 /** Memoized: while one reply streams, earlier replies (and their markdown) don't re-render. */
 const AssistantMessage = memo(function AssistantMessage({
   msg,
   activeToolName,
   elapsedMs,
+  thinkingElapsedMs,
   hasBoundPages,
   canInsert,
   choicesInteractive,
+  confirmationsExpired,
+  showUsage,
   onOpenPage,
   onUndoReceipt,
   onConfirmTool,
@@ -128,6 +142,7 @@ const AssistantMessage = memo(function AssistantMessage({
   onRegenerate,
   onContinue,
   onInsert,
+  onOpenSettings,
 }: AssistantMessageProps) {
   const isMsgStreaming = msg.status === 'streaming';
   const confirm = (rec: ToolReceipt, approve: boolean) => onConfirmTool(msg.id, rec, approve);
@@ -138,6 +153,7 @@ const AssistantMessage = memo(function AssistantMessage({
         isStreaming={isMsgStreaming}
         hasContent={Boolean(msg.content)}
         activeToolName={isMsgStreaming ? activeToolName : null}
+        thinkingElapsedMs={isMsgStreaming ? thinkingElapsedMs : undefined}
         receipts={msg.toolReceipts || []}
         elapsedMs={elapsedMs}
         hasBoundPages={hasBoundPages}
@@ -171,6 +187,7 @@ const AssistantMessage = memo(function AssistantMessage({
         onConfirmTool={confirm}
         onSelectChoice={onSelectChoice}
         choicesInteractive={choicesInteractive}
+        confirmationsExpired={confirmationsExpired}
       />
 
       {msg.status === 'complete' && msg.content && (
@@ -184,15 +201,17 @@ const AssistantMessage = memo(function AssistantMessage({
           >
             <Copy className="w-[15px] h-[15px]" />
           </button>
-          <button
-            type="button"
-            onClick={onRegenerate}
-            aria-label="重新生成"
-            title="重新生成"
-            className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
-          >
-            <RefreshCw className="w-[15px] h-[15px]" />
-          </button>
+          {onRegenerate && (
+            <button
+              type="button"
+              onClick={onRegenerate}
+              aria-label="重新生成"
+              title="重新生成"
+              className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
+            >
+              <RefreshCw className="w-[15px] h-[15px]" />
+            </button>
+          )}
           {canInsert && (
             <button
               type="button"
@@ -206,25 +225,36 @@ const AssistantMessage = memo(function AssistantMessage({
         </div>
       )}
 
-      {msg.usage && msg.status !== 'streaming' && (
+      {showUsage && msg.usage && msg.status !== 'streaming' && (
         <p className="text-[11px] text-[#787774] dark:text-[#ABA9A4] tabular-nums">
           输入 {msg.usage.inputTokens ?? '—'} · 输出 {msg.usage.outputTokens ?? '—'} · 缓存 {msg.usage.cachedTokens ?? '—'}
         </p>
       )}
 
       {(msg.status === 'error' || msg.status === 'interrupted') && (
-        <div className="flex items-center gap-3 pt-1">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1">
           <span className="text-[13px] text-amber-600 dark:text-amber-400">
             {msg.error || (msg.status === 'interrupted' ? '已中断生成，已保留收到内容' : '生成失败')}
           </span>
-          <button
-            type="button"
-            onClick={onContinue || onRegenerate}
-            className="inline-flex items-center gap-1 text-[13px] font-medium text-[#2383E2] hover:underline"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>{onContinue ? '继续' : '重试'}</span>
-          </button>
+          {onOpenSettings && isSettingsError(msg.error) && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center gap-1 text-[13px] font-medium text-[#2383E2] hover:underline"
+            >
+              去设置
+            </button>
+          )}
+          {(onContinue || onRegenerate) && (
+            <button
+              type="button"
+              onClick={onContinue || onRegenerate}
+              className="inline-flex items-center gap-1 text-[13px] font-medium text-[#2383E2] hover:underline"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{onContinue ? '继续' : '重试'}</span>
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -252,6 +282,26 @@ interface AiChatPanelProps {
   isModal?: boolean;
   /** Pull-down shrink gesture handlers from MobileOverlayShell. */
   modalPullHandlers?: ModalPullHandlers;
+  /** Opens Settings (AI 服务). Optional: when absent the "去设置" buttons are hidden. */
+  onOpenSettings?: () => void;
+}
+
+/** Pending confirmation cards older than this can't be confirmed anymore (server enforces the same). */
+const CONFIRMATION_TTL_MS = 30 * 60_000;
+
+function readShowUsage(): boolean {
+  try {
+    return localStorage.getItem('notion_show_ai_usage') === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Server error text → what the banner shows. */
+function friendlyRunError(message: string): string {
+  if (/HTTP 40[13]/.test(message) && !/API Key/.test(message)) return 'API Key 无效或没有权限';
+  if (/尚未配置服务端密钥/.test(message)) return message.replace(/当前选择的/, '').replace('尚未配置服务端密钥', '还没填 API Key');
+  return message;
 }
 
 export const AiChatPanel: React.FC<AiChatPanelProps> = ({
@@ -272,6 +322,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   compact = false,
   isModal = false,
   modalPullHandlers,
+  onOpenSettings,
 }) => {
   const initialCachedThread = threadId ? threadCache.getSync(threadId) : undefined;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId);
@@ -288,6 +339,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
+  /** Latest reasoning heartbeat (ms) for the streaming reply; undefined when the model isn't reasoning. */
+  const [thinkingMs, setThinkingMs] = useState<number | undefined>(undefined);
+  const thinkingRef = useRef(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [showUsage] = useState(readShowUsage);
   const [msgDurations, setMsgDurations] = useState<Record<string, number>>({});
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -377,6 +433,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     () => providers.flatMap((p) => p.models),
     [providers]
   );
+  /** Only services with a key can actually answer; the model sheet lists just these. */
+  const connectedProviders = useMemo(() => providers.filter((p) => p.configured && p.models.length > 0), [providers]);
+  const hasConnectedProvider = connectedProviders.length > 0;
   useEffect(() => {
     if (!activeThreadId && !draftTouched.current && defaultModelRef) setModelRef((current) => current || defaultModelRef);
   }, [defaultModelRef, activeThreadId]);
@@ -457,6 +516,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setIsStreaming(false);
     setActiveRunId(null);
     setActiveToolName(null);
+    thinkingRef.current = false;
+    setThinkingMs(undefined);
     setErrorBanner(null);
     setLoadThreadError(null);
     setVisibleCount(28);
@@ -660,6 +721,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   }, []);
 
   const pendingAttachments = attachments.filter((item) => item.parseStatus === 'uploaded' || item.parseStatus === 'parsing');
+  const attachmentsBusy = uploadingCount > 0 || pendingAttachments.length > 0;
   const pendingKey = pendingAttachments.map((item) => item.id).join(',');
   useEffect(() => {
     if (!pendingKey) return;
@@ -689,7 +751,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const handleAttachFile = async (file: File) => {
     const originEpoch = threadEpochRef.current;
     const reader = new FileReader();
+    // Sending is blocked until every upload finishes (and its text is parsed).
+    setUploadingCount((count) => count + 1);
+    const done = () => { if (mounted.current) setUploadingCount((count) => Math.max(0, count - 1)); };
     reader.onerror = () => {
+      done();
       if (mounted.current && threadEpochRef.current === originEpoch) {
         onNotify('读取附件失败');
       }
@@ -719,6 +785,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         if (mounted.current && threadEpochRef.current === originEpoch) {
           onNotify(err instanceof Error ? err.message : '附件上传失败');
         }
+      } finally {
+        done();
       }
     };
     reader.readAsDataURL(file);
@@ -774,21 +842,37 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
   };
 
+  const setThinking = (value: number | undefined) => {
+    if (value === undefined && !thinkingRef.current) return;
+    thinkingRef.current = value !== undefined;
+    setThinkingMs(value);
+  };
+
   const connectRun = useStableCallback((runId: string) => {
     unsubscribeRef.current?.();
     setActiveRunId(runId);
     setIsStreaming(true);
+    setThinking(undefined);
     unsubscribeRef.current = subscribeRunEvents(runId, 0, (event) => {
       if (event.type === 'delta' && event.delta && event.messageId) {
+        setThinking(undefined);
         queueDelta(event.messageId, event.delta);
+        return;
+      }
+      if (event.type === 'thinking') {
+        // Transient heartbeat while the model reasons: "正在思考 · 3 秒".
+        if (typeof event.elapsedMs === 'number') setThinking(event.elapsedMs);
         return;
       }
       flushDeltas();
       if (event.run) {
+        setThinking(undefined);
         applyRun(event.run, true);
       } else if (event.type === 'tool_start') {
+        setThinking(undefined);
         setActiveToolName(event.toolName ?? null);
       } else if (event.receipt && event.messageId) {
+        setThinking(undefined);
         setActiveToolName(null);
         const receipt = event.receipt;
         setMessages((items) => {
@@ -802,33 +886,35 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       } else if (event.type === 'status') {
         setErrorBanner(null);
       }
-    }, (error) => setErrorBanner(error.message));
+    }, (error) => setErrorBanner(friendlyRunError(error.message)));
   });
 
-  const handleSend = async (retryPrompt?: string, continuationOf?: string): Promise<boolean> => {
+  const handleSend = async (
+    retryPrompt?: string,
+    continuationOf?: string,
+    options: { regenerateOf?: string; origin?: AiRunOrigin } = {},
+  ): Promise<boolean> => {
     const prompt = (retryPrompt ?? input).trim();
     if (!prompt || isStreaming || sendingRef.current) return false;
+    const isComposerSend = retryPrompt === undefined;
+    if (isComposerSend && attachmentsBusy) {
+      setErrorBanner('附件还在上传或解析，请稍等几秒再发送');
+      return false;
+    }
     if (!modelRef) {
-      setShowModelSheet(true);
-      setErrorBanner('请先选择一个模型后再发送');
+      if (hasConnectedProvider) setShowModelSheet(true);
+      setErrorBanner(hasConnectedProvider ? '请先选择一个模型后再发送' : '先连接一个 AI 服务');
       return false;
     }
     sendingRef.current = true;
     const sendEpoch = threadEpochRef.current;
+    const regenerateOf = options.regenerateOf;
     let userId = '';
     let assistantId = '';
     try {
       stickToBottomRef.current = true;
       setErrorBanner(null);
-      const isComposerSend = retryPrompt === undefined;
       const sendAttachments = isComposerSend ? attachments.slice() : [];
-      const timeZone = (() => {
-        try {
-          return Intl.DateTimeFormat().resolvedOptions().timeZone;
-        } catch {
-          return undefined;
-        }
-      })();
       const payload = {
         threadId: activeThreadId,
         prompt,
@@ -837,7 +923,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         scope,
         attachments: sendAttachments,
         continuationOf,
-        timeZone,
+        timeZone: deviceTimeZone(),
+        regenerateOf,
+        origin: options.origin ?? (isComposerSend ? 'composer' as const : undefined),
       };
       const fingerprint = JSON.stringify(payload);
       const requestId = pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : generateUuid();
@@ -845,13 +933,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (isComposerSend) {
         void offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current }).catch(() => {});
       }
-      userId = 'msg-user-' + requestId;
+      userId = regenerateOf ? '' : 'msg-user-' + requestId;
       assistantId = 'msg-assistant-' + requestId;
       const now = new Date().toISOString();
       setIsStreaming(true);
       setMessages((items) => [
-        ...items.filter((message) => message.id !== userId && message.id !== assistantId),
-        { id: userId, threadId: activeThreadId || 'pending', role: 'user', content: prompt, status: 'complete', attachments: sendAttachments, createdAt: now },
+        // Regenerate replaces the old reply in place: hide it and reuse its question.
+        ...items
+          .filter((message) => message.id !== userId && message.id !== assistantId)
+          .map((message) => (regenerateOf && message.id === regenerateOf ? { ...message, supersededBy: assistantId } : message)),
+        ...(regenerateOf ? [] : [{ id: userId, threadId: activeThreadId || 'pending', role: 'user' as const, content: prompt, status: 'complete' as const, attachments: sendAttachments, createdAt: now }]),
         { id: assistantId, threadId: activeThreadId || 'pending', role: 'assistant', content: '', status: 'streaming', modelRef, toolReceipts: [], createdAt: now },
       ]);
 
@@ -883,10 +974,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       setIsStreaming(false);
       setActiveRunId(null);
-      setErrorBanner(error instanceof Error ? error.message : '发送失败');
-      if (userId || assistantId) {
-        setMessages((items) => items.filter((message) => message.id !== userId && message.id !== assistantId));
-      }
+      setErrorBanner(friendlyRunError(error instanceof Error ? error.message : '发送失败'));
+      setMessages((items) => items
+        .filter((message) => message.id !== userId && message.id !== assistantId)
+        .map((message) => (regenerateOf && message.id === regenerateOf ? { ...message, supersededBy: undefined } : message)));
       return false;
     } finally {
       sendingRef.current = false;
@@ -923,10 +1014,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
     try {
       const current = await api.getPage(targetPageId);
-      const parsed = parseMarkdownToBlocks(markdown, () => `blk-${generateUuid()}`);
+      const parsed = parseMarkdownToBlocks(markdown, () => `blk-${generateUuid()}`, { extractTitle: false });
       let after: string | undefined = current.blocks[current.blocks.length - 1]?.id;
+      // Inserted in document order; nested list items keep their parentBlockId.
       const operations = parsed.blocks.map((b) => {
-        const op = { type: 'insert' as const, afterBlockId: after, block: { id: b.id, parentBlockId: null, type: b.type, content: b.content, props: b.props } };
+        const op = { type: 'insert' as const, afterBlockId: after, block: { id: b.id, parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props } };
         after = b.id;
         return op;
       });
@@ -964,6 +1056,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       });
       if (!approve) {
         onNotify('已取消操作');
+      } else if (res.expired) {
+        onNotify('确认已过期，未执行');
       } else if (res.receipt.status === 'error') {
         onNotify(res.receipt.summary || '操作执行失败');
       } else {
@@ -1000,9 +1094,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     });
   };
 
-  const isBlank = messages.length === 0 && !loadingThread && !loadThreadError;
-  const messageWindow = computeVisibleMessageWindow(messages.length, visibleCount);
-  const visibleMessages = messageWindow.startIndex > 0 ? messages.slice(messageWindow.startIndex) : messages;
+  const visibleThreadMessages = useMemo(() => messages.filter((m) => !m.supersededBy), [messages]);
+  const isBlank = visibleThreadMessages.length === 0 && !loadingThread && !loadThreadError;
+  const messageWindow = computeVisibleMessageWindow(visibleThreadMessages.length, visibleCount);
+  const visibleMessages = messageWindow.startIndex > 0 ? visibleThreadMessages.slice(messageWindow.startIndex) : visibleThreadMessages;
+  const latestAssistantId = useMemo(
+    () => [...visibleThreadMessages].reverse().find((m) => m.role === 'assistant')?.id ?? null,
+    [visibleThreadMessages],
+  );
   const hasBoundPages = scope.pageIds.length > 0 || Boolean(scope.selection);
   const canInsert = scope.pageIds.length > 0;
 
@@ -1018,20 +1117,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       .catch(() => onNotify('复制失败，请手动选中文本'));
   });
   const onRegenerate = useStableCallback(() => {
-    const lastUser = [...messagesRef.current].reverse().find((m) => m.role === 'user');
-    if (lastUser) {
-      const continuing = latestRun && latestRun.receipts.some((item) => item.workspaceChanged);
-      void handleSend(continuing ? '请根据已完成的操作继续原任务，核对结果。' : lastUser.content, continuing ? latestRun.runId : undefined);
-    }
+    const visible = messagesRef.current.filter((m) => !m.supersededBy);
+    const target = [...visible].reverse().find((m) => m.role === 'assistant');
+    const lastUser = [...visible].reverse().find((m) => m.role === 'user');
+    if (!target || !lastUser) return;
+    // Replaces the reply in place; changes the old reply already made stay attached to the new one.
+    void handleSend(lastUser.content, undefined, { regenerateOf: target.id, origin: 'regenerate' });
   });
   const onContinue = useStableCallback(() => {
-    if (latestRun) void handleSend('继续上一项任务，保留已完成的操作。', latestRun.runId);
+    if (latestRun) void handleSend('继续上一项任务，保留已完成的操作。', latestRun.runId, { origin: 'continue' });
   });
   const onUndoReceipt = useStableCallback((receipt: ToolReceipt) => void handleUndoToolReceipt(receipt));
   const onConfirmTool = useStableCallback((messageId: string, receipt: ToolReceipt, approve: boolean) =>
     handleConfirmTool(messageId, receipt, approve)
   );
-  const onSelectChoice = useStableCallback((reply: string) => handleSend(reply));
+  // A tapped choice card never authorizes destructive actions by itself (the server forces a confirmation card).
+  const onSelectChoice = useStableCallback((reply: string) => handleSend(reply, undefined, { origin: 'choice' }));
   const onInsertMessage = useStableCallback((markdown: string) => void handleInsertIntoPage(markdown));
   const onOpenPageStable = useStableCallback((pageId: string) => onOpenPage(pageId));
 
@@ -1186,11 +1287,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </NotionGlassButton>
           )}
 
-          {/* Sleek Notion AI agent pill */}
+          {/* AI assistant switcher pill */}
           <NotionGlassButton
             variant="header"
             onClick={() => setShowAgentSheet(true)}
-            aria-label="切换个人代理"
+            aria-label="切换 AI 助手"
             className="h-10 px-3.5 rounded-full inline-flex items-center gap-2 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0"
           >
             <span className="relative z-10 flex items-center gap-2 min-w-0">
@@ -1199,7 +1300,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               ) : (
                 <span className="text-[16px] leading-none shrink-0">{activeAgent?.icon || '✦'}</span>
               )}
-              <span className="truncate max-w-[140px]">{activeAgent?.name || 'Notion AI'}</span>
+              <span className="truncate max-w-[140px]">{activeAgent?.name || 'AI 助手'}</span>
               <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A]" />
             </span>
           </NotionGlassButton>
@@ -1328,9 +1429,26 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               {primaryScopedPage
                 ? '可直接总结、改写、扩写或将生成内容一键写回页面。'
                 : isDialogueAgent
-                ? '保持模型原生对话与思辨能力，没有强制系统规则；聊完随时可整理排版并存成笔记。'
-                : '默认总控代理，可管理整个工作区、读写整理笔记并执行系统操作。'}
+                ? '只聊天；需要时把内容存成新笔记，不会改已有页面。'
+                : '可以搜索、新建、修改和整理你的所有页面。'}
             </p>
+            {!hasConnectedProvider ? (
+              <div className="w-full p-4 rounded-2xl bg-[#F7F6F4] dark:bg-[#222220] border border-black/[0.06] dark:border-white/[0.07]">
+                <div className="text-[15.5px] font-semibold text-[#191919] dark:text-[#EBEBEB]">先连接一个 AI 服务</div>
+                <p className="mt-1 text-[13.5px] leading-[1.5] text-[#787774] dark:text-[#9B9A97]">
+                  在设置里填入任意一家服务（如 DeepSeek、OpenAI）的 API Key，就可以开始对话。
+                </p>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="notion-press mt-3 h-9 px-4 rounded-full bg-[#2383E2] text-white text-[14px] font-medium"
+                  >
+                    去设置
+                  </button>
+                )}
+              </div>
+            ) : (
             <div className="w-full space-y-1.5">
               {starterPrompts.map((item) => (
                 <button
@@ -1349,6 +1467,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 </button>
               ))}
             </div>
+            )}
           </div>
         ) : (
           <div ref={messageContentRef} className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
@@ -1385,17 +1504,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     msg={msg}
                     activeToolName={isMsgStreaming ? activeToolName : null}
                     elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
+                    thinkingElapsedMs={isMsgStreaming ? thinkingMs : undefined}
                     hasBoundPages={hasBoundPages}
                     canInsert={canInsert}
                     choicesInteractive={!isStreaming && idx === visibleMessages.length - 1}
+                    confirmationsExpired={msg.id !== latestAssistantId || (msg.toolReceipts || []).some((r) =>
+                      r.status === 'pending_confirmation' && Date.now() - Date.parse(r.proposedAt || msg.createdAt) > CONFIRMATION_TTL_MS)}
+                    showUsage={showUsage}
                     onOpenPage={onOpenPageStable}
                     onUndoReceipt={onUndoReceipt}
                     onConfirmTool={onConfirmTool}
                     onSelectChoice={onSelectChoice}
                     onCopy={onCopyMessage}
-                    onRegenerate={onRegenerate}
+                    onRegenerate={msg.id === latestAssistantId && !isStreaming ? onRegenerate : undefined}
                     onContinue={latestRun?.assistantMessageId === msg.id ? onContinue : undefined}
                     onInsert={onInsertMessage}
+                    onOpenSettings={onOpenSettings}
                   />
                 </div>
               );
@@ -1405,21 +1529,36 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         )}
       </main>
 
-      {/* Error banner above floating composer */}
+      {/* Error banner above floating composer (z-30 so the composer dock never covers it) */}
       {errorBanner && (
         <div
+          role="alert"
           style={{ bottom: 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 4px)' }}
-          className="absolute inset-x-4 z-20 max-w-[720px] mx-auto px-3.5 py-2.5 rounded-xl bg-red-500/12 backdrop-blur-md border border-red-500/25 text-red-500 text-[13.5px] flex items-center justify-between gap-2"
+          className="absolute inset-x-4 z-30 max-w-[720px] mx-auto px-3.5 py-2.5 rounded-xl bg-red-500/12 backdrop-blur-md border border-red-500/25 text-red-500 text-[13.5px] flex items-center justify-between gap-2"
         >
-          <span className="truncate">{errorBanner}</span>
-          <button
-            type="button"
-            onClick={() => setErrorBanner(null)}
-            aria-label="关闭错误提示"
-            className="shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <span className="min-w-0 line-clamp-2 break-words">{errorBanner}</span>
+          <div className="shrink-0 flex items-center gap-2">
+            {onOpenSettings && (isSettingsError(errorBanner) || /连接一个 AI 服务/.test(errorBanner)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorBanner(null);
+                  onOpenSettings();
+                }}
+                className="font-medium text-[#2383E2]"
+              >
+                去设置
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setErrorBanner(null)}
+              aria-label="关闭错误提示"
+              className="shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1437,7 +1576,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           className="notion-glass notion-composer pointer-events-auto max-w-[720px] mx-auto"
         >
           {/* Removable Context Scope & Attachments Row */}
-          {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0) && (
+          {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0 || uploadingCount > 0) && (
             <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
               {scope.pageIds.map((pid) => {
                 const p = pageMap.get(pid);
@@ -1481,7 +1620,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   <Paperclip className="w-3 h-3 shrink-0" />
                   <span className="truncate">{att.name}</span>
                   {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && (
-                    <span aria-label="附件解析中">…</span>
+                    <span aria-label="附件解析中" title="解析中，完成后才能发送">解析中…</span>
                   )}
                   {att.parseStatus === 'failed' && (
                     <button
@@ -1512,6 +1651,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   </button>
                 </span>
               ))}
+
+              {uploadingCount > 0 && (
+                <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#787774] dark:text-[#ABA9A4]">
+                  <Paperclip className="w-3 h-3 shrink-0" />
+                  <span>上传中…</span>
+                </span>
+              )}
             </div>
           )}
 
@@ -1602,8 +1748,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               type="button"
               onMouseDown={(event) => event.preventDefault()}
               onClick={isStreaming ? handleStop : () => void handleSend()}
-              disabled={!isStreaming && !input.trim()}
-              aria-label={isStreaming ? '停止生成' : '发送消息'}
+              disabled={!isStreaming && (!input.trim() || attachmentsBusy)}
+              aria-label={isStreaming ? '停止生成' : attachmentsBusy ? '附件处理中，稍后发送' : '发送消息'}
               data-running={isStreaming ? '' : undefined}
               className="notion-composer-submit notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2] text-white disabled:bg-black/[0.09] dark:disabled:bg-white/[0.11] disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
             >
@@ -1670,11 +1816,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </div>
       </ActionSheet>
 
-      {/* Agent Switcher Sheet */}
+      {/* AI assistant switcher sheet */}
       <ActionSheet
         open={showAgentSheet}
-        title="选择个人代理"
-        subtitle="切换不同能力边界的代理，随时在当前会话中生效"
+        title="选择 AI 助手"
+        subtitle="切换后在当前对话中生效"
         onClose={() => setShowAgentSheet(false)}
       >
         <div className="space-y-1 p-1">
@@ -1699,7 +1845,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 <div className="flex-1 min-w-0">
                   <div className="text-[15px] font-medium truncate">{ag.name}</div>
                   <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">
-                    {ag.description || (agIsDialogue ? '自由探讨 · 仅开放笔记创建与排版' : '默认总控 · 全部系统权限')}
+                    {ag.description || (agIsDialogue ? '只聊天；需要时把内容存成新笔记，不会改已有页面' : '可以搜索、新建、修改和整理你的所有页面')}
                   </div>
                 </div>
                 {ag.id === agentId && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}
@@ -1709,20 +1855,35 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </div>
       </ActionSheet>
 
-      {/* Model Selector Sheet (All 4 protocols, remembers per-thread, zero silent fallback) */}
+      {/* Model sheet: only services that are connected (have a key) are listed. */}
       <ActionSheet
         open={showModelSheet}
         title="选择模型"
-        subtitle="选择后仅记住当前对话线程，不会跨线程强制路由或静默切换"
+        subtitle="只对这次对话生效"
         onClose={() => setShowModelSheet(false)}
       >
         <div className="space-y-4 p-1.5">
-          {providers.map((prov) => (
+          {!hasConnectedProvider && (
+            <div className="px-2 py-3 text-center space-y-2.5">
+              <div className="text-[15px] font-medium">先连接一个 AI 服务</div>
+              <p className="text-[13px] text-[#777773] dark:text-[#8E8C87]">在设置里填入 API Key 后，这里会列出可用的模型。</p>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowModelSheet(false);
+                    onOpenSettings();
+                  }}
+                  className="notion-press h-9 px-4 rounded-full bg-[#2383E2] text-white text-[14px] font-medium"
+                >
+                  去设置
+                </button>
+              )}
+            </div>
+          )}
+          {connectedProviders.map((prov) => (
             <div key={prov.id}>
-              <div className="px-2 pb-1 flex items-center justify-between text-[12.5px] text-[#777773] dark:text-[#8E8C87]">
-                <span className="font-medium">{prov.name}</span>
-                <span>{prov.configured ? '服务端已就绪' : '待配置密钥'}</span>
-              </div>
+              <div className="px-2 pb-1 text-[12.5px] font-medium text-[#777773] dark:text-[#8E8C87]">{prov.name}</div>
               <div className="space-y-1">
                 {prov.models.map((m) => {
                   const isCurrent = m.id === modelRef;
@@ -1745,9 +1906,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="text-[14.5px] font-medium truncate">{m.label}</div>
-                        <div className="text-[12px] text-[#777773] dark:text-[#8E8C87]">
-                          {m.capabilities.streaming ? '流式' : '非流式'} · {m.capabilities.tools ? '可读写页面' : '仅聊天'} · {Math.round(m.capabilities.contextWindow / 1000)}K 上下文
-                        </div>
+                        {!m.capabilities.tools && (
+                          <div className="text-[12px] text-[#777773] dark:text-[#8E8C87]">仅聊天</div>
+                        )}
                       </div>
                       {isCurrent && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}
                     </button>
@@ -1762,8 +1923,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {/* @ Context Page Picker Sheet */}
       <ActionSheet
         open={showPagePicker}
-        title="绑定上下文页面"
-        subtitle="选中的页面内容将作为本次对话的直接上下文"
+        title="引用页面"
+        subtitle="AI 会参考选中页面的内容"
         onClose={() => setShowPagePicker(false)}
       >
         <div className="space-y-0.5 p-1">

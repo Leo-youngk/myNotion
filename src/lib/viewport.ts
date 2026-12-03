@@ -13,6 +13,11 @@ export interface IOSDeviceEnv {
   portrait: boolean;
   envTop: number;
   envBottom: number;
+  /**
+   * The Home Screen app draws under a translucent status bar (it was installed while the page
+   * still asked for black-translucent). Inferred from a non-zero top inset when omitted.
+   */
+  translucent?: boolean;
 }
 
 export interface SafeAreaComputation {
@@ -23,9 +28,14 @@ export interface SafeAreaComputation {
   effectiveSafeBottom: number;
 }
 
+function isTranslucentStandalone(env: IOSDeviceEnv): boolean {
+  return env.translucent ?? env.envTop > 20;
+}
+
 /**
  * Pure safe-area resolver for Face ID / Dynamic Island iPhones running in Standalone PWA mode.
- * Use native insets whenever available. Some standalone launches report zero at startup.
+ * Use native insets whenever available. Translucent installs can report zero at startup; opaque
+ * installs (no black-translucent key) start below the status bar and genuinely have no top inset.
  */
 export function computeSafeAreaInsets(env: IOSDeviceEnv): SafeAreaComputation {
   const shortSide = Math.min(env.screenWidth, env.screenHeight);
@@ -56,7 +66,7 @@ export function computeSafeAreaInsets(env: IOSDeviceEnv): SafeAreaComputation {
   const minTop = isDynamicIsland ? (longSide === 874 || longSide >= 956 ? 62 : 59) : 47;
   const minBottom = 34;
 
-  const safeTopFallback = env.envTop === 0 ? minTop : 0;
+  const safeTopFallback = env.envTop === 0 && isTranslucentStandalone(env) ? minTop : 0;
   const safeBottomFallback = env.envBottom === 0 ? minBottom : 0;
 
   return {
@@ -97,19 +107,20 @@ export function computeKeyboardState(params: {
 }
 
 /**
- * Floating controls sit snugly above the 13px Home Indicator when the keyboard is closed.
- * Matches CSS `--dock-bottom: max(8px, calc(var(--safe-bottom) - 22px))`.
+ * Native Notion iOS dock: the 48pt capsules end 29pt above the glass on Face ID iPhones.
+ * Matches CSS `--dock-bottom: max(12px, calc(var(--safe-bottom) - 5px))`.
  */
 export function computeDockBottomPx(safeBottom: number, isKeyboardOpen: boolean): number {
   if (isKeyboardOpen) return 6;
-  return Math.max(8, Math.round(safeBottom) - 22);
+  return Math.max(12, Math.round(safeBottom) - 5);
 }
 
 /**
  * Detects the iOS Standalone WebClip bug where `innerHeight` / `#root` height is truncated by
  * the status bar height (~47-62pt) on cold launch or after dismissing the software keyboard.
+ * Only translucent installs are affected: an opaque status bar legitimately takes that height.
  * Returns the physical portrait screen height in px when an explicit `--app-height` override
- * is needed, or `null` to let CSS `100vh`/`100dvh` drive the height naturally.
+ * is needed, or `null` to let CSS drive the height naturally.
  */
 export function computeStandaloneAppHeight(
   env: IOSDeviceEnv,
@@ -117,6 +128,7 @@ export function computeStandaloneAppHeight(
   isKeyboardOpen: boolean,
 ): number | null {
   if (isKeyboardOpen || !env.portrait) return null;
+  if (!isTranslucentStandalone(env)) return null;
   const { isStandaloneFaceIdIPhone } = computeSafeAreaInsets(env);
   if (!isStandaloneFaceIdIPhone) return null;
   const expectedHeight = Math.max(env.screenWidth, env.screenHeight);
@@ -152,6 +164,16 @@ function ensureProbe(): HTMLDivElement | null {
   return el;
 }
 
+const STATUSBAR_KEY = 'mynotion_statusbar';
+
+function rememberedTranslucent(): boolean {
+  try {
+    return localStorage.getItem(STATUSBAR_KEY) === 'translucent';
+  } catch {
+    return false;
+  }
+}
+
 function readCurrentEnv(probe: HTMLDivElement | null): IOSDeviceEnv {
   const cs = probe ? window.getComputedStyle(probe) : null;
   const envTop = cs ? parseFloat(cs.paddingTop) || 0 : 0;
@@ -171,7 +193,24 @@ function readCurrentEnv(probe: HTMLDivElement | null): IOSDeviceEnv {
     portrait: window.screen.orientation?.type.startsWith('portrait') ?? !window.matchMedia('(orientation: landscape)').matches,
     envTop,
     envBottom,
+    translucent: standalone && (envTop > 20 || rememberedTranslucent()),
   };
+}
+
+/** iPhone Dynamic Type body size relative to the 17pt default, so lists match native Notion. */
+function syncDynamicType(): void {
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 2);
+  if (!isIOS || !document.body) return;
+  const el = document.createElement('div');
+  el.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden;pointer-events:none;font:-apple-system-body';
+  document.body.appendChild(el);
+  const size = parseFloat(window.getComputedStyle(el).fontSize) || 17;
+  el.remove();
+  const scale = Math.min(1.35, Math.max(0.82, size / 17)).toFixed(3);
+  if (document.documentElement.style.getPropertyValue('--dt-scale') !== scale) {
+    document.documentElement.style.setProperty('--dt-scale', scale);
+  }
 }
 
 export function getViewportRect(): { x: number; y: number; width: number; height: number; safeTop: number; safeBottom: number } {
@@ -215,8 +254,21 @@ export function installViewportController(): void {
     const env = readCurrentEnv(probe);
     const computed = computeSafeAreaInsets(env);
 
+    if (env.standalone && computed.isStandaloneFaceIdIPhone) {
+      if (env.envTop > 20) {
+        try {
+          localStorage.setItem(STATUSBAR_KEY, 'translucent');
+        } catch {
+          /* storage disabled */
+        }
+      }
+      const mode = env.translucent ? 'translucent' : 'opaque';
+      if (root.getAttribute('data-statusbar') !== mode) root.setAttribute('data-statusbar', mode);
+    }
+
     setPixelVariable('--safe-top-fallback', computed.safeTopFallback);
     setPixelVariable('--safe-bottom-fallback', computed.safeBottomFallback);
+    syncDynamicType();
 
     const rootHeight = document.getElementById('root')?.getBoundingClientRect().height || window.innerHeight;
     const measured = Math.min(window.innerHeight, Math.round(rootHeight));
@@ -308,6 +360,9 @@ export function installViewportController(): void {
 
   syncSafeAreaFallbacks();
   update();
+  // env(safe-area-inset-*) can read 0 for the first few hundred ms of a cold start (WebKit 191872).
+  window.setTimeout(refresh, 350);
+  window.setTimeout(refresh, 1200);
   window.addEventListener('resize', refresh, { passive: true });
   window.addEventListener(
     'orientationchange',
@@ -324,6 +379,13 @@ export function installViewportController(): void {
   document.addEventListener('focusin', () => {
     blurAt = 0;
     schedule();
+    // #root is in normal flow (see index.css), so undo iOS's document scroll on focus right away;
+    // the keyboard layout itself comes from --viewport-height / --viewport-offset-top.
+    for (const delay of [0, 16, 50, 100, 200]) {
+      window.setTimeout(() => {
+        if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
+      }, delay);
+    }
   });
   document.addEventListener('focusout', () => {
     blurAt = performance.now();
