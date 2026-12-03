@@ -5,63 +5,57 @@ import { installViewportController } from './lib/viewport';
 import { installGlassPress } from './lib/glassPress';
 import { applyTypographyPreferences, loadTypographyPreferences } from './lib/typography';
 import { installPWAInstallCapture } from './hooks/usePWAInstall';
+import { PwaUpdateController, prepareForAppUpdate } from './lib/pwaUpdates';
+import { persistLocalPageDrafts } from './lib/offlineSync';
+import { PwaUpdateNotice } from './components/PwaUpdateNotice';
 
 applyTypographyPreferences(loadTypographyPreferences());
 installViewportController();
 installGlassPress();
 installPWAInstallCapture();
 
-createRoot(document.getElementById('root')!).render(<App />);
+const updates = new PwaUpdateController({
+  prepare: async () => {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await prepareForAppUpdate();
+    await persistLocalPageDrafts();
+  },
+  reload: () => window.location.reload(),
+});
+
+createRoot(document.getElementById('root')!).render(<><App /><PwaUpdateNotice controller={updates} /></>);
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   const sw = navigator.serviceWorker;
-  const hadController = Boolean(sw.controller);
-  let reloading = false;
-
-  const isEditing = () => {
-    const active = document.activeElement;
-    return (
-      active instanceof HTMLElement &&
-      (active.isContentEditable || active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')
-    );
-  };
-
-  const safeReload = () => {
-    if (reloading) return;
-    if (isEditing()) {
-      const onDone = () => {
-        // Wait a tick so moving focus from one form field to another doesn't wipe an active form.
-        window.setTimeout(() => {
-          if (reloading) return;
-          if (isEditing()) {
-            window.addEventListener('focusout', onDone, { once: true });
-            return;
-          }
-          reloading = true;
-          window.location.reload();
-        }, 60);
-      };
-      window.addEventListener('focusout', onDone, { once: true });
-      return;
-    }
-    reloading = true;
-    window.location.reload();
-  };
-
-  sw.addEventListener('controllerchange', () => {
-    if (hadController) safeReload();
-  });
-
+  let registered = false;
+  let registering = false;
   const checkForUpdate = () => {
-    void sw.getRegistration().then((reg) => reg?.update()).catch(() => {});
+    if (document.visibilityState !== 'visible' || navigator.onLine === false) return;
+    if (registered) void updates.check();
+    else void registerServiceWorker();
+  };
+  const registerServiceWorker = async () => {
+    if (registering) return;
+    registering = true;
+    try {
+      const registration = await sw.register('/sw.js', { scope: '/', updateViaCache: 'none' });
+      updates.connect(registration, sw);
+      registered = true;
+      try {
+        const cache = await caches.open('mynotion-update-policy-v1');
+        await cache.put(new URL('__prompt_ready__', registration.scope).href, new Response('1'));
+      } catch { /* The update UI also works without the capability marker. */ }
+      checkForUpdate();
+    } catch { /* Retry registration on the next wake or interval. */ }
+    finally { registering = false; }
   };
   checkForUpdate();
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') checkForUpdate();
-  });
-  window.addEventListener('pageshow', (event) => {
-    if (event.persisted) checkForUpdate();
-  });
+  document.addEventListener('visibilitychange', checkForUpdate);
+  window.addEventListener('pageshow', checkForUpdate);
+  window.addEventListener('focus', checkForUpdate);
+  window.addEventListener('online', checkForUpdate);
+  window.setInterval(checkForUpdate, 60_000);
 }
 
 if (import.meta.env.DEV && new URLSearchParams(location.search).get('uiDiagnostics') === '1') {

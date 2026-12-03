@@ -36,6 +36,7 @@ import type {
 import { api, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
 import { offlineStore } from '../lib/offlineStore';
+import { registerUpdatePreparation } from '../lib/pwaUpdates';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
 import {
   AgentAvatarBadge,
@@ -409,13 +410,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const messageScrollRef = useRef<HTMLElement | null>(null);
-  const messageContentRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
-  const lastScrollTopRef = useRef(0);
   const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const modalPullActiveRef = useRef(false);
-  const scrollRafRef = useRef<number | null>(null);
-  const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const headerTouchStartY = useRef<number | null>(null);
@@ -545,7 +541,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     pendingRequest.current = null;
     pendingPrependScrollRef.current = null;
     modalPullActiveRef.current = false;
-    lastScrollTopRef.current = 0;
     draftTouched.current = false;
     setLatestRun(null);
     activeThreadIdRef.current = threadId;
@@ -559,7 +554,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setLoadThreadError(null);
     setVisibleCount(28);
     setComposerFocused(!threadId);
-    stickToBottomRef.current = true;
 
     const defaults = initialDefaultsRef.current;
 
@@ -637,18 +631,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
 
-  const followLatest = useCallback(() => {
-    if (!stickToBottomRef.current || scrollRafRef.current !== null) return;
-    scrollRafRef.current = window.requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      const el = messageScrollRef.current;
-      if (el && stickToBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
-        lastScrollTopRef.current = el.scrollTop;
-      }
-    });
-  }, []);
-
   const loadOlderMessages = useCallback(() => {
     if (pendingPrependScrollRef.current) return;
     const el = messageScrollRef.current;
@@ -665,11 +647,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const delta = el.scrollHeight - pending.prevHeight;
     if (delta > 0) {
       el.scrollTop = pending.prevTop + delta;
-      lastScrollTopRef.current = el.scrollTop;
     }
   }, [visibleCount]);
-
-  useEffect(followLatest, [messages, isStreaming, followLatest]);
 
   const hasMessageList = messages.length > 0;
   const isBlankLayout = !hasMessageList && !loadingThread && !loadThreadError;
@@ -677,22 +656,19 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const panel = chatPanelRef.current;
     const dock = composerDockRef.current;
     const feed = messageScrollRef.current;
-    const content = messageContentRef.current;
     if (!panel || !dock || !feed || isBlankLayout) return;
     const update = () => {
       const height = `${dock.offsetHeight}px`;
       if (panel.style.getPropertyValue('--chat-dock-height') !== height) {
         panel.style.setProperty('--chat-dock-height', height);
       }
-      followLatest();
     };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(dock, { box: 'border-box' });
     observer.observe(feed, { box: 'border-box' });
-    if (content) observer.observe(content, { box: 'border-box' });
     return () => observer.disconnect();
-  }, [followLatest, hasMessageList, isBlankLayout]);
+  }, [hasMessageList, isBlankLayout]);
 
   useEffect(() => {
     mounted.current = true;
@@ -707,10 +683,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         persistLiveThread(tid, snapshotMsgs);
       }
       unsubscribeRef.current?.();
-      if (scrollRafRef.current !== null) {
-        window.cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
       if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
       if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
     };
@@ -750,6 +722,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }, 240);
     return () => window.clearTimeout(timer);
   }, [draftHydrated, draftKey, input, attachments, scope]);
+
+  const persistDraftForUpdate = useStableCallback(async () => {
+    if (uploadingCount > 0) throw new Error('附件还在上传，完成后再更新');
+    if (!draftTouched.current) return;
+    if (!input && attachments.length === 0 && !pendingRequest.current) await offlineStore.remove(draftKey);
+    else await offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current });
+  });
+  useEffect(() => registerUpdatePreparation(persistDraftForUpdate), [persistDraftForUpdate]);
 
   // Keep model/scope synced when updated from settings or another panel
   useEffect(() => {
@@ -1051,7 +1031,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     let userId = '';
     let assistantId = '';
     try {
-      stickToBottomRef.current = true;
       setErrorBanner(null);
       const sendAttachments = isComposerSend ? attachments.slice() : [];
       const payload = {
@@ -1423,17 +1402,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ref={messageScrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          const prevTop = lastScrollTopRef.current;
-          const curTop = el.scrollTop;
-          lastScrollTopRef.current = curTop;
-          const distFromBottom = el.scrollHeight - curTop - el.clientHeight;
-          // Only detach sticky bottom when user explicitly scrolls upward; never detach just because streaming content grew below.
-          if (curTop < prevTop - 2 && distFromBottom >= 24) {
-            stickToBottomRef.current = false;
-          } else if (distFromBottom < 48) {
-            stickToBottomRef.current = true;
-          }
-          if (curTop < 120 && messageWindow.hiddenCount > 0) {
+          if (el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
             loadOlderMessages();
           }
         }}
@@ -1464,6 +1433,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
         style={{
+          overflowAnchor: 'none',
           paddingTop: compact ? '62px' : 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
           paddingBottom: isBlank ? '0px' : 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 8px)',
         }}
@@ -1498,7 +1468,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           /* Pure serene whitespace when empty; the centered Muse avatar + composer stage floats cleanly above */
           <div className="flex-1" aria-hidden="true" />
         ) : (
-          <div ref={messageContentRef} className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
+          <div className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
             {messageWindow.hiddenCount > 0 && (
               <div className="flex justify-center pt-1">
                 <button
@@ -1552,7 +1522,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 </div>
               );
             })}
-            <div ref={scrollEndRef} />
           </div>
         )}
       </main>

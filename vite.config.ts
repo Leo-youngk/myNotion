@@ -10,8 +10,14 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'pwa-build-marker',
+        // Include backend-only releases in Service Worker update detection.
+        transformIndexHtml: () => [{ tag: 'meta', attrs: { name: 'app-build', content: new Date().toISOString() }, injectTo: 'head' }],
+      },
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
+        injectRegister: false,
         includeManifestIcons: false,
         manifest: {
           id: '/',
@@ -49,7 +55,8 @@ export default defineConfig(() => {
           // BlockNote ships ~20 locale chunks (~3.5 MB) that this zh-only app never loads; keep the iPhone install light.
           globIgnores: ['**/assets/{ar,de,es,fa,fr,he,hr,is,it,ja,ko,nb,nl,pl,pt,ru,sk,tr,uk,uz,vi,zh-hant}-*.js'],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
-          skipWaiting: true,
+          skipWaiting: false,
+          importScripts: ['/pwa-update-policy.js'],
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           navigateFallbackDenylist: [/^\/api\//],
