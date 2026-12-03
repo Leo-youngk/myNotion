@@ -1,3 +1,4 @@
+import { parseAttachment } from '../files/parse';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { iterateSse } from './sse';
@@ -123,7 +124,7 @@ test('POST /api/ai/confirm syncs aiRuns snapshot so GET /api/threads/:id never r
 
   const blobs = { put: async () => {}, get: async () => null, delete: async () => {} };
   const providers = new ProviderSettings(store, () => undefined);
-  const attachments = new AttachmentService(store, blobs);
+  const attachments = new AttachmentService(store, blobs, parseAttachment);
   const orchestrator = new AgentOrchestrator(store, () => providers.read(), blobs, attachments);
   const app = createApiApp({
     store,

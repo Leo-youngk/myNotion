@@ -1,3 +1,4 @@
+import { parseAttachment } from './server/files/parse';
 import 'dotenv/config';
 import http from 'node:http';
 import path from 'node:path';
@@ -30,7 +31,7 @@ const store = new WorkspaceStore(new FilePersistence(path.join(DATA_DIR, 'worksp
 const blobs = new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments'));
 const accessCode = () => process.env.ACCESS_CODE?.trim() || undefined;
 const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode());
-const attachments = new AttachmentService(store, blobs);
+const attachments = new AttachmentService(store, blobs, parseAttachment);
 const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments);
 const scheduleWork = async () => {
   setImmediate(() => {

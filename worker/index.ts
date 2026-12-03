@@ -16,6 +16,7 @@ import { AttachmentService } from '../server/files/attachments';
 interface Env {
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
   ASSETS: Fetcher;
+  PARSER: Fetcher;
   ACCESS_CODE?: string;
   MYNOTION_CONFIG_KEY?: string;
 }
@@ -60,6 +61,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   private orchestrator!: AgentOrchestrator;
   private attachments!: AttachmentService;
   private alarmActive = false;
+  private backgroundWork: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -69,7 +71,15 @@ export class WorkspaceDO extends DurableObject<Env> {
       const blobs = new DurableObjectBlobs(ctx.storage);
       const accessCode = () => this.env.ACCESS_CODE?.trim() || undefined;
       const providers = new ProviderSettings(store, () => this.env.MYNOTION_CONFIG_KEY || accessCode());
-      this.attachments = new AttachmentService(store, blobs);
+      this.attachments = new AttachmentService(store, blobs, async (bytes, mimeType) => {
+        const response = await this.env.PARSER.fetch('https://parser.internal/parse', {
+          method: 'POST', headers: { 'Content-Type': mimeType }, body: bytes as unknown as BodyInit,
+          signal: AbortSignal.timeout(60_000),
+        });
+        const result = await response.json<{ text?: string; error?: string }>();
+        if (!response.ok || typeof result.text !== 'string') throw new Error(result.error || '附件解析服务暂时不可用');
+        return result.text;
+      });
       this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments);
       this.app = createApiApp({
         store, orchestrator: this.orchestrator, providers, attachments: this.attachments, blobs, accessCode,
@@ -80,24 +90,25 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   private async scheduleWork(): Promise<void> {
-    // Start queued runs right away instead of waiting for the alarm loop to notice them: processQueue shares
-    // one `running` map, so calling it again only picks up runs that are not already executing.
-    this.ctx.waitUntil(
-      this.orchestrator.processQueue().then(() => this.ctx.storage.sync()).catch((err) => console.error('Background AI task failed', err)),
-    );
-    if (this.attachments.hasPending()) {
-      this.ctx.waitUntil(
-        this.attachments.process().then(() => this.ctx.storage.sync()).catch((err) => console.error('Background attachment task failed', err)),
-      );
-    }
-    // The alarm stays as a keep-alive: its own processQueue() awaits every running job.
-    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now());
+    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
+    if (this.backgroundWork) return;
+    // Yield once so preparing a long AI history does not run inline with the create-run response.
+    const work = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
+      while (this.attachments.hasPending() || this.orchestrator.hasQueued()) {
+        await Promise.all([this.orchestrator.processQueue(), this.attachments.process()]);
+        await this.ctx.storage.sync();
+      }
+    }).catch((error) => console.error('Background task failed', error instanceof Error ? error.name : 'Error'))
+      .finally(() => { if (this.backgroundWork === work) this.backgroundWork = null; });
+    this.backgroundWork = work;
+    this.ctx.waitUntil(work);
   }
 
   async alarm(): Promise<void> {
     this.alarmActive = true;
     try {
-      await Promise.allSettled([this.orchestrator.processQueue(), this.attachments.process()]);
+      if (this.backgroundWork) await this.backgroundWork;
+      else await Promise.allSettled([this.orchestrator.processQueue(), this.attachments.process()]);
       await this.ctx.storage.sync();
     } finally {
       this.alarmActive = false;

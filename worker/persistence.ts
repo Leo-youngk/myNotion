@@ -51,23 +51,17 @@ export class DurableWorkspacePersistence implements StorePersistence {
   private constructor(
     private readonly storage: WorkspaceSqlStorage,
     private readonly saved: Map<WorkspaceField, SavedField>,
+    private readonly fields: Set<WorkspaceField>,
   ) {}
 
   static async open(storage: WorkspaceSqlStorage): Promise<DurableWorkspacePersistence> {
     const sql = storage.sql;
     sql.exec('CREATE TABLE IF NOT EXISTS workspace_records (field TEXT, entity TEXT, part INTEGER, position INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (field, entity, part)) WITHOUT ROWID');
     const saved = new Map<WorkspaceField, SavedField>();
-    const rows = sql.exec(
-      'SELECT field, entity, part, position, value FROM workspace_records ORDER BY field, entity, part',
-    ) as Iterable<{ field: WorkspaceField; entity: string; part: number; position: number; value: string }>;
-    for (const row of rows) {
-      const field = saved.get(row.field) ?? new Map<string, SavedRow>();
-      saved.set(row.field, field);
-      const previous = field.get(row.entity);
-      field.set(row.entity, { position: row.position, json: (previous?.json ?? '') + row.value });
-    }
-    const persistence = new DurableWorkspacePersistence(storage, saved);
-    if (saved.size) return persistence;
+    const fields = new Set<WorkspaceField>();
+    for (const row of sql.exec('SELECT DISTINCT field FROM workspace_records')) fields.add(row.field as WorkspaceField);
+    const persistence = new DurableWorkspacePersistence(storage, saved, fields);
+    if (fields.size) return persistence;
 
     const manifest = await storage.get<Record<string, number>>('db:manifest');
     if (!manifest) return persistence;
@@ -92,8 +86,34 @@ export class DurableWorkspacePersistence implements StorePersistence {
   }
 
   load(): WorkspaceDatabase | null {
-    if (!this.saved.size) return null;
-    return Object.fromEntries([...this.saved].map(([field, rows]) => [field, decodeField(field, rows)])) as unknown as WorkspaceDatabase;
+    if (!this.fields.size) return null;
+    const db = {} as WorkspaceDatabase;
+    for (const field of this.fields) {
+      // Keep revisions and attachment bodies out of cold-start work until first used.
+      // Every load gets a new decoded view; saved JSON remains the rollback boundary.
+      const assign = (value: unknown) => Object.defineProperty(db, field, { value, writable: true, configurable: true, enumerable: true });
+      Object.defineProperty(db, field, {
+        configurable: true, enumerable: true,
+        get: () => { const value = decodeField(field, this.readRows(field)); assign(value); return value; },
+        set: assign,
+      });
+    }
+    return db;
+  }
+
+  private readRows(field: WorkspaceField): SavedField {
+    const cached = this.saved.get(field);
+    if (cached) return cached;
+    const rows: SavedField = new Map();
+    if (this.fields.has(field)) {
+      for (const row of this.storage.sql.exec('SELECT entity, part, position, value FROM workspace_records WHERE field=? ORDER BY entity, part', field)) {
+        const key = String(row.entity);
+        const prior = rows.get(key);
+        rows.set(key, { position: Number(row.position), json: (prior?.json ?? '') + String(row.value) });
+      }
+    }
+    this.saved.set(field, rows);
+    return rows;
   }
 
   save(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, entities?: ReadonlyMap<WorkspaceField, ReadonlySet<string>>): void {
@@ -112,7 +132,7 @@ export class DurableWorkspacePersistence implements StorePersistence {
     };
     this.storage.transactionSync(() => {
       for (const field of fields) {
-        const previous = this.saved.get(field) ?? new Map<string, SavedRow>();
+        const previous = this.readRows(field);
         const incremental = incrementalRows(field, db[field], previous, entities?.get(field));
         if (incremental) {
           // Only the hinted entities are re-serialized; everything else is compared by key alone.
@@ -142,12 +162,12 @@ export class DurableWorkspacePersistence implements StorePersistence {
         }
       }
     });
-    for (const [field, rows] of next) this.saved.set(field, rows);
+    for (const [field, rows] of next) { this.saved.set(field, rows); this.fields.add(field); }
   }
 }
 
 /** Fields whose row position does not depend on array index, so single entities can be rewritten in place. */
-const incrementalFields = new Set<WorkspaceField>(['aiRuns', 'messages', 'workspaceEvents']);
+const incrementalFields = new Set<WorkspaceField>(['pages', 'blocks', 'threads', 'revisions', 'agents', 'attachments', 'aiRuns', 'messages', 'workspaceEvents']);
 
 /**
  * Incremental encoding for hot array fields (streaming run checkpoints, chat messages, workspace events):
@@ -163,12 +183,14 @@ function incrementalRows(
   if (!hint || !keyName || !incrementalFields.has(field) || !Array.isArray(value) || !value.length || !previous.size || previous.has('')) return null;
   const present = new Set<string>();
   const upserts = new Map<string, SavedRow>();
-  for (const item of value as Record<string, unknown>[]) {
+  for (const [index, item] of (value as Record<string, unknown>[]).entries()) {
     const key = String(item[keyName]);
     present.add(key);
-    if (hint.has(key) || !previous.has(key)) {
-      upserts.set(key, { json: JSON.stringify(item), position: field === 'workspaceEvents' ? Number(item.seq) : 0 });
-    }
+    const position = field === 'workspaceEvents' ? Number(item.seq) : field === 'revisions' ? -Number(item.newRevision)
+      : orderIndependent.has(field) ? 0 : index;
+    const prior = previous.get(key);
+    if (hint.has(key) || !prior) upserts.set(key, { json: JSON.stringify(item), position });
+    else if (prior.position !== position) upserts.set(key, { json: prior.json, position });
   }
   const deleted = [...previous.keys()].filter((key) => !present.has(key));
   return { upserts, deleted };

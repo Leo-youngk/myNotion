@@ -14,8 +14,8 @@ export class WorkspaceEvents {
     this.capture(db, new Set(['pages', 'threads', 'agents', 'attachments', 'theme', 'recent']));
   }
 
-  append(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, context: EventContext): WorkspaceEvent[] {
-    const changes = this.capture(db, fields);
+  append(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, context: EventContext, entities?: ReadonlyMap<WorkspaceField, ReadonlySet<string>>): WorkspaceEvent[] {
+    const changes = this.capture(db, fields, entities);
     if (!changes.length) return [];
     let cursor = db.eventCursor ?? 0;
     const events: WorkspaceEvent[] = changes.map((change) => ({ ...change, ...context, seq: ++cursor }));
@@ -24,7 +24,7 @@ export class WorkspaceEvents {
     return events;
   }
 
-  private capture(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>): Change[] {
+  private capture(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, entities?: ReadonlyMap<WorkspaceField, ReadonlySet<string>>): Change[] {
     const changes: Change[] = [];
     const diff = <T extends { id: string }>(
       prefix: string,
@@ -33,10 +33,13 @@ export class WorkspaceEvents {
       remove: (item: T) => Change,
     ) => {
       const seen = new Set<string>();
+      const field = ({ 'page:': 'pages', 'thread:': 'threads', 'agent:': 'agents', 'attachment:': 'attachments' } as const)[prefix as 'page:'];
+      const hint = entities?.get(field);
       for (const item of records) {
         const key = prefix + item.id;
         seen.add(key);
         const prior = this.snapshots.get(key);
+        if (hint && prior !== undefined && !hint.has(item.id)) continue;
         const json = JSON.stringify(item);
         if (prior === json) continue;
         this.snapshots.set(key, json);

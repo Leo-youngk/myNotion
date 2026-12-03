@@ -8,6 +8,7 @@ import { buildAgentSystemPrompt, getAllowedToolNames, resolveAgentCapabilityProf
 import { ProviderStreamError } from './sse';
 import { buildTimeLine, resolveTimeZone } from './clock';
 import { buildReceiptNote, buildWorkspaceOutline, deriveThreadTitle, renderPageForContext } from './context';
+import { VersionCache } from '../cache';
 
 interface LiveRun {
   snapshot: AiRunSnapshot;
@@ -53,6 +54,7 @@ function composeInstruction(root: string | undefined, latest: string): string {
 export class AgentOrchestrator {
   private live = new Map<string, LiveRun>();
   private running = new Map<string, Promise<void>>();
+  private contextCache = new VersionCache<string>(48);
 
   constructor(
     private readonly store: WorkspaceStore,
@@ -193,6 +195,10 @@ export class AgentOrchestrator {
 
   /** Lets attachments that are still being parsed finish (up to ~20 s) instead of failing read_attachment. */
   private async waitForAttachments(attachments: MessageAttachment[] | undefined, signal: AbortSignal) {
+    if (this.attachments) {
+      await this.attachments.waitForParsed((attachments || []).map((item) => item.id), signal, ATTACHMENT_WAIT_MS);
+      return;
+    }
     const pending = () => (attachments || []).some((item) => {
       const status = this.store.getAttachment(item.id)?.parseStatus;
       return status === 'uploaded' || status === 'parsing';
@@ -207,7 +213,7 @@ export class AgentOrchestrator {
   /** Data block appended to the latest user message: time, outline, attached pages, attachment text. */
   private buildContextBlock(snapshot: AiRunSnapshot, latest: ChatMessage, scope: ContextScope, includeOutline: boolean, now: Date): string {
     const parts: string[] = [buildTimeLine(now, snapshot.timeZone || '')];
-    if (includeOutline) parts.push(buildWorkspaceOutline(this.store));
+    if (includeOutline) parts.push(this.contextCache.get('outline', this.store.cacheVersion('pages'), () => buildWorkspaceOutline(this.store)));
     let pageBudget = PREFETCH_TOTAL_PAGE_CHARS;
     for (const id of scope.pageIds.slice(0, PREFETCH_PAGE_LIMIT)) {
       const page = this.store.getPage(id);
@@ -219,7 +225,8 @@ export class AgentOrchestrator {
         parts.push(`[引用页面] ${page.id}「${page.title || '无标题'}」r${page.revision} · 共 ${page.blocks.length} 块（内容未附带，用 get_page 读取）`);
         continue;
       }
-      const rendered = renderPageForContext(this.store, page, Math.min(PREFETCH_PAGE_CHARS, pageBudget));
+      const maxChars = Math.min(PREFETCH_PAGE_CHARS, pageBudget);
+      const rendered = this.contextCache.get('page:' + id + ':' + maxChars, this.store.cacheVersion('pages', 'blocks'), () => renderPageForContext(this.store, page, maxChars));
       pageBudget -= rendered.length;
       parts.push(rendered);
     }
@@ -245,6 +252,9 @@ export class AgentOrchestrator {
 
   private async execute(run: LiveRun): Promise<void> {
     const snapshot = run.snapshot;
+    const executingAt = Date.now();
+    let preparedAt = executingAt;
+    let firstTextAt: number | undefined;
     const signal = AbortSignal.any([run.abort.signal, AbortSignal.timeout(12 * 60_000)]);
     try {
       snapshot.state = 'running';
@@ -273,12 +283,14 @@ export class AgentOrchestrator {
       const replacedRun = snapshot.regenerateOf ? this.store.listRuns().find((item) => item.assistantMessageId === snapshot.regenerateOf) : undefined;
       const images: ModelImage[] = [];
       if (model?.capabilities.vision && this.blobs) {
-        for (const attachment of latest.attachments || []) {
-          const record = this.store.getAttachment(attachment.id);
-          if (!record || !/^image\/(png|jpeg|webp|gif)$/.test(record.mimeType) || record.size > 5 * 1024 * 1024) continue;
-          const data = await this.blobs.get(record.storagePath);
-          if (data) images.push({ mimeType: record.mimeType, base64: Buffer.from(data).toString('base64') });
-          if (images.length >= 3) break;
+        const records = (latest.attachments || []).map((attachment) => this.store.getAttachment(attachment.id))
+          .filter((record) => record && /^image\/(png|jpeg|webp|gif)$/.test(record.mimeType) && record.size <= 5 * 1024 * 1024);
+        for (let start = 0; start < records.length && images.length < 3; start += 3) {
+          const loaded = await Promise.all(records.slice(start, start + 3).map(async (record) => {
+            const data = await this.blobs!.get(record!.storagePath);
+            return data ? { mimeType: record!.mimeType, base64: Buffer.from(data).toString('base64') } : null;
+          }));
+          for (const image of loaded) if (image && images.length < 3) images.push(image);
         }
       }
       const contextBlock = this.buildContextBlock(snapshot, latest, scope, capabilityProfile === 'workspace_admin', now);
@@ -325,6 +337,7 @@ export class AgentOrchestrator {
       const bytes = history.reduce((sum, message) => sum + new TextEncoder().encode(message.content).byteLength, 0);
       if (contextLimit && bytes > contextLimit * 4) throw new Error('历史对话可能超过所选模型的上下文上限，请手动整理上下文');
       const toolRoundBudget = Number(process.env.MYNOTION_TOOL_ROUND_BUDGET || 36);
+      preparedAt = Date.now();
       const result = await runAgentTurn({
         store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, overrides, systemInstruction: effectiveSystem, history,
         userInstruction: composeInstruction(snapshot.rootInstruction, latest.content), scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
@@ -334,6 +347,7 @@ export class AgentOrchestrator {
         cancelThread: (id) => this.cancelThread(id),
         callbacks: {
           onDelta: (delta) => {
+            firstTextAt ??= Date.now();
             snapshot.text += delta;
             this.emit(run, { type: 'delta', delta, messageId: snapshot.assistantMessageId });
             if (Date.now() - run.checkpointAt >= 2000 || snapshot.text.length - run.savedLength >= 8192) this.checkpoint(run);
@@ -361,6 +375,10 @@ export class AgentOrchestrator {
         : signal.aborted || (error instanceof ProviderStreamError && (error.partial || hasProgress)) ? 'interrupted' : 'error';
       this.finish(run, state, state === 'cancelled' ? '已停止生成' : message);
     } finally {
+      console.info('ai_latency', JSON.stringify({ runId: snapshot.runId, state: snapshot.state,
+        queueMs: executingAt - Date.parse(snapshot.startedAt), prepareMs: preparedAt - executingAt,
+        firstTextMs: firstTextAt === undefined ? null : firstTextAt - executingAt,
+        totalMs: Date.now() - executingAt, outputChars: snapshot.text.length }));
       this.live.delete(snapshot.runId);
     }
   }

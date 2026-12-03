@@ -15,6 +15,7 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WorkspaceDO"] }],
   "observability": { "enabled": true },
+  "services": [{ "binding": "PARSER", "service": "mynotion-parser" }],
   // Secrets (set with `wrangler secret put`): ACCESS_CODE, OPENCODE_GO_API_KEY, optional DEEPSEEK_API_KEY etc.
   "vars": {}
 }

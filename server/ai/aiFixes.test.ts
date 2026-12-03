@@ -1,3 +1,4 @@
+import { parseAttachment } from '../files/parse';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkspaceStore, type StorePersistence } from '../db/store';
@@ -35,7 +36,7 @@ const toolReply = (name: string, args: object) => sse([
 function orchestratorFixture() {
   const store = new WorkspaceStore();
   const blobs = { put: async () => {}, get: async () => null, delete: async () => {} };
-  const attachments = new AttachmentService(store, blobs);
+  const attachments = new AttachmentService(store, blobs, parseAttachment);
   const orchestrator = new AgentOrchestrator(store, () => COMPAT, blobs, attachments);
   return { store, orchestrator };
 }
@@ -194,7 +195,7 @@ test('confirmation cards expire after 30 minutes or once a newer run exists', as
   const store = new WorkspaceStore();
   const blobs = { put: async () => {}, get: async () => null, delete: async () => {} };
   const providers = new ProviderSettings(store, () => undefined);
-  const attachments = new AttachmentService(store, blobs);
+  const attachments = new AttachmentService(store, blobs, parseAttachment);
   const orchestrator = new AgentOrchestrator(store, () => COMPAT, blobs, attachments);
   const app = createApiApp({ store, orchestrator, blobs, providers, attachments, scheduleWork: async () => {}, accessCode: () => undefined });
   const page = store.createPage({ title: '草稿' });

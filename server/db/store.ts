@@ -78,9 +78,18 @@ export class WorkspaceStore {
   // Lazy O(1) read indexes, invalidated whenever the underlying field mutates or rolls back.
   private pageIndex: Map<string, Page> | null = null;
   private blocksByPageIndex: Map<string, Block[]> | null = null;
+  private blockIndex: Map<string, Block> | null = null;
   private backlinksIndex: Map<string, Set<string>> | null = null;
   private threadIndex: Map<string, ChatThread> | null = null;
   private messagesByThreadIndex: Map<string, ChatMessage[]> | null = null;
+  private searchBlocks: Map<string, { block: Block; text: string; normalized: string }[]> | null = null;
+  private searchMessages: Map<string, { message: ChatMessage; normalized: string }[]> | null = null;
+  private fieldVersions = new Map<WorkspaceField, number>();
+
+  /** Dependency versions also cover children/backlinks; a page revision alone does not. */
+  cacheVersion(...fields: WorkspaceField[]): string {
+    return fields.map((field) => this.fieldVersions.get(field) ?? 0).join(':');
+  }
 
   constructor(private readonly persistence: StorePersistence | null = null) {
     const loaded = persistence?.load();
@@ -161,21 +170,29 @@ export class WorkspaceStore {
     if (!fields) {
       this.pageIndex = null;
       this.blocksByPageIndex = null;
+      this.blockIndex = null;
       this.backlinksIndex = null;
       this.threadIndex = null;
       this.messagesByThreadIndex = null;
+      this.searchBlocks = null;
+      this.searchMessages = null;
+      for (const field of Object.keys(this.db) as WorkspaceField[]) this.fieldVersions.set(field, (this.fieldVersions.get(field) ?? 0) + 1);
       return;
     }
     for (const field of fields) {
+      this.fieldVersions.set(field, (this.fieldVersions.get(field) ?? 0) + 1);
       if (field === 'pages') {
         this.pageIndex = null;
       } else if (field === 'blocks') {
         this.blocksByPageIndex = null;
+        this.blockIndex = null;
         this.backlinksIndex = null;
+        this.searchBlocks = null;
       } else if (field === 'threads') {
         this.threadIndex = null;
       } else if (field === 'messages') {
         this.messagesByThreadIndex = null;
+        this.searchMessages = null;
       }
     }
   }
@@ -278,7 +295,9 @@ export class WorkspaceStore {
   flush(): void {
     if (!this.dirty.size) return;
     try {
-      const appended = this.events.append(this.db, this.dirty, this.eventContext);
+      const hints = new Map<WorkspaceField, ReadonlySet<string>>();
+      for (const [field, keys] of this.dirtyEntities) if (keys !== 'all' && this.dirty.has(field)) hints.set(field, keys);
+      const appended = this.events.append(this.db, this.dirty, this.eventContext, hints);
       if (appended.length) {
         this.dirty.add('eventCursor').add('workspaceEvents');
         this.dirtyEntities.set('eventCursor', 'all');
@@ -289,7 +308,6 @@ export class WorkspaceStore {
           this.dirtyEntities.set('workspaceEvents', set);
         }
       }
-      const hints = new Map<WorkspaceField, ReadonlySet<string>>();
       for (const [field, keys] of this.dirtyEntities) if (keys !== 'all' && this.dirty.has(field)) hints.set(field, keys);
       this.persistence?.save(this.db, this.dirty, hints);
       this.dirty.clear();
@@ -593,7 +611,8 @@ export class WorkspaceStore {
     this.validateBlocks(initialBlocks, id);
     this.db.pages.push(page);
     this.db.blocks.push(...initialBlocks);
-    this.persist('pages', 'blocks');
+    this.persistEntities('pages', [page.id]);
+    this.persistEntities('blocks', initialBlocks.map((block) => block.id));
 
     if (parentId) this.addSubpageLink(parentId, page, input.actor);
 
@@ -608,13 +627,14 @@ export class WorkspaceStore {
       summary: input.actor === 'ai' ? 'AI 创建页面' : '创建页面',
       createdAt: now,
     });
+    this.persistEntities('revisions', [this.db.revisions[0].id]);
 
     if (input.opId) {
       this.recordAppliedOp(input.opId, { pageId: id, revision: 1, createdAt: now });
     }
 
     this.touchRecent('page', id);
-    this.persist('pages', 'blocks', 'revisions', 'appliedOps');
+    this.persist('appliedOps');
     return this.getPage(id)!;
   }
 
@@ -647,10 +667,11 @@ export class WorkspaceStore {
 
   private validateBlocks(blocks: Block[], pageId: string) {
     const index = new Map(blocks.map((block) => [block.id, block]));
-    const elsewhere = new Set(this.db.blocks.filter((block) => block.pageId !== pageId).map((block) => block.id));
+    this.blockIndex ??= new Map(this.db.blocks.map((block) => [block.id, block]));
     if (index.size !== blocks.length) throw new Error('内容块 ID 重复');
     for (const block of blocks) {
-      if (elsewhere.has(block.id) || !isValidBlockType(block.type) || typeof block.content !== 'string') throw new Error('内容块无效');
+      const previous = this.blockIndex.get(block.id);
+      if ((previous && previous.pageId !== pageId) || !isValidBlockType(block.type) || typeof block.content !== 'string') throw new Error('内容块无效');
       for (let cursor = block.parentBlockId, visited = new Set([block.id]); cursor;) {
         if (visited.has(cursor) || !index.has(cursor)) throw new Error('内容块层级无效');
         visited.add(cursor);
@@ -686,7 +707,7 @@ export class WorkspaceStore {
       if (wouldCreateCycle(this.db.pages, pageId, patch.parentId)) throw new Error('不能将页面移动到自身或其子页面下');
       const oldParent = page.parentId;
       page.parentId = patch.parentId;
-      this.persist('pages');
+      this.persistEntities('pages', [pageId]);
       if (oldParent && this.db.pages.some((p) => p.id === oldParent && !p.deletedAt)) {
         const links = this.db.blocks.filter((block) => block.pageId === oldParent && block.type === 'subpage' && block.props.targetPageId === pageId);
         if (links.length) this.applyPageOps(oldParent, { operations: links.map((block) => ({ type: 'delete', blockId: block.id })), actor: patch.actor, summary: '移动子页面链接' });
@@ -697,7 +718,7 @@ export class WorkspaceStore {
     const now = new Date().toISOString();
     page.revision += 1;
     page.updatedAt = now;
-    this.persist('pages');
+    this.persistEntities('pages', [pageId]);
     return this.getPage(pageId)!;
   }
 
@@ -726,6 +747,7 @@ export class WorkspaceStore {
     if (input.baseRevision !== undefined && input.baseRevision !== page.revision) throw new RevisionConflictError(this.getPage(pageId)!);
 
     const prevRev = page.revision;
+    const touchedRevisions: string[] = [];
     const now = new Date().toISOString();
     const existingBlocks = this.db.blocks.filter((b) => b.pageId === pageId).sort((a, b) => a.orderKey - b.orderKey);
     const titleBefore = page.title;
@@ -738,6 +760,10 @@ export class WorkspaceStore {
     );
 
     this.validateBlocks(updatedBlocks, pageId);
+    const cachedIds = this.blockIndex;
+    const cachedByPage = this.blocksByPageIndex;
+    const cachedBacklinks = this.backlinksIndex;
+    const cachedSearch = this.searchBlocks;
 
     // Replace blocks for this page atomically in memory
     this.db.blocks = [
@@ -756,6 +782,7 @@ export class WorkspaceStore {
         id: this.nextId('rev'), pageId, baseRevision: Math.max(0, prevRev - 1), newRevision: prevRev,
         title: titleBefore, blocksSnapshot: existingBlocks, actor: 'system', summary: '编辑前快照', createdAt: now,
       });
+      touchedRevisions.push(this.db.revisions[0].id);
     }
     this.db.revisions.unshift({
       id: this.nextId('rev'),
@@ -768,6 +795,7 @@ export class WorkspaceStore {
       summary: input.summary || (input.actor === 'ai' ? 'AI 编辑内容块' : '编辑页面内容'),
       createdAt: now,
     });
+    touchedRevisions.push(this.db.revisions[0].id);
     const pageRevs = this.db.revisions.filter((r) => r.pageId === pageId);
     if (pageRevs.length > 40) {
       const keepIds = new Set(pageRevs.slice(0, 40).map((r) => r.id));
@@ -778,7 +806,41 @@ export class WorkspaceStore {
       this.recordAppliedOp(input.opId, { pageId, revision: page.revision, createdAt: now, fingerprint });
     }
 
-    this.persist('pages', 'blocks', 'revisions', 'appliedOps');
+    const beforeById = new Map(existingBlocks.map((block) => [block.id, block]));
+    const changedBlocks = updatedBlocks.filter((block) => {
+      const before = beforeById.get(block.id);
+      return !before || before.updatedAt !== block.updatedAt || before.orderKey !== block.orderKey
+        || before.parentBlockId !== block.parentBlockId || before.type !== block.type || before.content !== block.content
+        || JSON.stringify(before.props) !== JSON.stringify(block.props);
+    }).map((block) => block.id);
+    this.persistEntities('pages', [pageId]);
+    this.persistEntities('blocks', changedBlocks);
+    this.persistEntities('revisions', touchedRevisions);
+    this.persist('appliedOps');
+    // A single-page edit only changes that page's index entries. Bulk operations still invalidate all.
+    if (cachedIds) {
+      for (const block of existingBlocks) cachedIds.delete(block.id);
+      for (const block of updatedBlocks) cachedIds.set(block.id, block);
+      this.blockIndex = cachedIds;
+    }
+    if (cachedByPage) { cachedByPage.set(pageId, updatedBlocks); this.blocksByPageIndex = cachedByPage; }
+    if (cachedBacklinks) {
+      const oldTargets = new Set(extractBacklinkIds(existingBlocks));
+      const newTargets = new Set(extractBacklinkIds(updatedBlocks));
+      for (const target of oldTargets) if (!newTargets.has(target)) {
+        cachedBacklinks.get(target)?.delete(pageId);
+        if (!cachedBacklinks.get(target)?.size) cachedBacklinks.delete(target);
+      }
+      for (const target of newTargets) if (target !== pageId) {
+        const sources = cachedBacklinks.get(target) ?? new Set<string>();
+        sources.add(pageId); cachedBacklinks.set(target, sources);
+      }
+      this.backlinksIndex = cachedBacklinks;
+    }
+    if (cachedSearch) {
+      cachedSearch.set(pageId, updatedBlocks.map((block) => { const text = extractBlockPlainText(block); return { block, text, normalized: normalizeSearchText(text) }; }));
+      this.searchBlocks = cachedSearch;
+    }
     return { page: this.getPage(pageId)!, deduplicated: false, previousRevision: prevRev, appliedRevision: page.revision };
   }
 
@@ -951,7 +1013,7 @@ export class WorkspaceStore {
     };
     this.db.threads.unshift(thread);
     this.touchRecent('thread', thread.id);
-    this.persist('threads');
+    this.persistEntities('threads', [thread.id]);
     return thread;
   }
 
@@ -970,7 +1032,7 @@ export class WorkspaceStore {
     if (patch.state !== undefined) thread.state = patch.state;
     if (patch.linkedPageId !== undefined) thread.linkedPageId = patch.linkedPageId;
     thread.updatedAt = new Date().toISOString();
-    this.persist('threads');
+    this.persistEntities('threads', [threadId]);
     return thread;
   }
 
@@ -1002,7 +1064,11 @@ export class WorkspaceStore {
     }
     // One flush for both fields: mark threads first, then persistEntities flushes.
     this.dirty.add('threads');
-    this.dirtyEntities.set('threads', 'all');
+    if (this.dirtyEntities.get('threads') !== 'all') {
+      const keys = this.dirtyEntities.get('threads') as Set<string> | undefined ?? new Set<string>();
+      keys.add(msg.threadId);
+      this.dirtyEntities.set('threads', keys);
+    }
     this.invalidateIndexes(['threads']);
     this.persistEntities('messages', [record.id]);
     return record;
@@ -1132,11 +1198,18 @@ export class WorkspaceStore {
             updatedAt: page.updatedAt,
           });
         }
-        const pageBlocks = this.db.blocks.filter((b) => b.pageId === page.id);
-        for (const blk of pageBlocks) {
-          const text = extractBlockPlainText(blk);
+        if (!this.searchBlocks) {
+          this.searchBlocks = new Map();
+          for (const block of this.db.blocks) {
+            const text = extractBlockPlainText(block);
+            const list = this.searchBlocks.get(block.pageId) ?? [];
+            list.push({ block, text, normalized: normalizeSearchText(text) });
+            this.searchBlocks.set(block.pageId, list);
+          }
+        }
+        for (const { block: blk, text, normalized } of this.searchBlocks.get(page.id) ?? []) {
           if (!text) continue;
-          if (normalizeSearchText(text).includes(normQ)) {
+          if (normalized.includes(normQ)) {
             contentMatches.push({
               kind: 'page',
               id: page.id,
@@ -1165,9 +1238,16 @@ export class WorkspaceStore {
             updatedAt: thread.updatedAt,
           });
         } else {
-          const threadMsgs = this.db.messages.filter((m) => m.threadId === thread.id);
-          for (const m of threadMsgs) {
-            if (normalizeSearchText(m.content).includes(normQ)) {
+          if (!this.searchMessages) {
+            this.searchMessages = new Map();
+            for (const message of this.db.messages) {
+              const list = this.searchMessages.get(message.threadId) ?? [];
+              list.push({ message, normalized: normalizeSearchText(message.content) });
+              this.searchMessages.set(message.threadId, list);
+            }
+          }
+          for (const { message: m, normalized } of this.searchMessages.get(thread.id) ?? []) {
+            if (normalized.includes(normQ)) {
               contentMatches.push({
                 kind: 'thread',
                 id: thread.id,
@@ -1196,8 +1276,10 @@ export class WorkspaceStore {
   // ---- Attachments ----
 
   saveAttachmentRecord(record: AttachmentRecord): AttachmentRecord {
-    this.db.attachments = [...this.db.attachments.filter((item) => item.id !== record.id), record];
-    this.persist('attachments');
+    const index = this.db.attachments.findIndex((item) => item.id === record.id);
+    if (index < 0) this.db.attachments.push(record);
+    else this.db.attachments[index] = record;
+    this.persistEntities('attachments', [record.id]);
     return record;
   }
 

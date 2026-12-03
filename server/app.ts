@@ -26,6 +26,8 @@ import type { AgentOrchestrator } from './ai/orchestrator';
 import type { ProviderSettings } from './ai/providerSettings';
 import type { AttachmentService } from './files/attachments';
 import { executeWorkspaceTool, CONFIRMATION_TTL_MS } from './ai/tools';
+import { VersionCache } from './cache';
+import { SseTransport } from './sseTransport';
 
 export interface BlobStorage {
   put(name: string, data: Uint8Array): Promise<void>;
@@ -149,6 +151,9 @@ export function createApiApp(deps: AppDeps): Hono {
   const loginAttempts = new Map<string, number[]>();
   const providerTestTimestamps = new Map<string, number[]>();
   const confirmingOps = new Set<string>();
+  const jsonCache = new VersionCache<string>(24, (value) => value.length <= 256_000);
+  const cachedJson = (c: Context, key: string, version: string, build: () => unknown) =>
+    c.body(jsonCache.get(key, version, () => JSON.stringify(build())), 200, { 'Content-Type': 'application/json; charset=UTF-8' });
 
   const rateLimited = (bucket: Map<string, number[]>, key: string, max: number): boolean => {
     const now = Date.now();
@@ -170,14 +175,17 @@ export function createApiApp(deps: AppDeps): Hono {
   };
 
   app.use('/api/*', async (c, next) => {
+    const started = performance.now();
     c.header('Cache-Control', 'no-store');
-    c.header('X-MyNotion-Release', '2.4.0');
+    c.header('X-MyNotion-Release', '2.5.0');
+    c.header('X-MyNotion-Backend', '20261203.1');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
       return c.json({ error: '请求来源无效' }, 403);
     }
     if (deps.requireAuthentication && !deps.accessCode()) return c.json({ error: '工作区尚未配置访问认证', authRequired: true }, 503);
     await next();
+    c.header('Server-Timing', `app;dur=${Math.max(0, performance.now() - started).toFixed(1)}`);
   });
 
   app.onError((error, c) => {
@@ -230,7 +238,11 @@ export function createApiApp(deps: AppDeps): Hono {
 
   // ---- Bootstrap & settings ----
   app.get('/api/bootstrap', (c) => {
-    const payload: BootstrapPayload = {
+    const overrides = providers.read();
+    const metadata = getProvidersMetadata(overrides);
+    const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault')
+      + ':' + store.eventsSince(0).cursor + ':' + JSON.stringify(metadata);
+    return cachedJson(c, 'bootstrap', version, (): BootstrapPayload => ({
       user: { initial: 'L', name: '个人工作区' },
       theme: store.getTheme(),
       pages: store.listActivePages(),
@@ -238,13 +250,12 @@ export function createApiApp(deps: AppDeps): Hono {
       threads: store.listThreads(),
       recent: store.getRecent(),
       agents: store.listAgents(),
-      providers: getProvidersMetadata(providers.read()),
-      defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), providers.read()),
+      providers: metadata,
+      defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), overrides),
       fastModelRef: store.getFastModelRef(),
       aiAvatar: store.getAiAvatar(),
       eventCursor: store.eventsSince(0).cursor,
-    };
-    return c.json(payload);
+    }));
   });
 
   app.get('/api/workspace/events', (c) => {
@@ -281,12 +292,13 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/pages/:id', (c) => {
     const page = store.getPage(c.req.param('id'));
     if (!page) return c.json({ error: '页面不存在' }, 404);
-    const etag = `"page-${page.id}-r${page.revision}"`;
+    const version = store.cacheVersion('pages', 'blocks');
+    const etag = `"page-${page.id}-r${page.revision}-v${version}"`;
     c.header('ETag', etag);
     if (c.req.header('If-None-Match') === etag) {
       return c.body(null, 304);
     }
-    return c.json(page);
+    return cachedJson(c, 'page:' + page.id, version, () => page);
   });
 
   app.post('/api/pages', async (c) => {
@@ -433,7 +445,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const q = c.req.query('q') || '';
     const kindParam = c.req.query('kind') || 'all';
     const kinds: ('page' | 'thread')[] = kindParam === 'page' ? ['page'] : kindParam === 'thread' ? ['thread'] : ['page', 'thread'];
-    return c.json(store.searchWorkspace(q, kinds, 30));
+    return cachedJson(c, 'search:' + JSON.stringify([q, kinds]), store.cacheVersion('pages', 'blocks', 'threads', 'messages'), () => store.searchWorkspace(q, kinds, 30));
   });
 
   // ---- Threads & agents ----
@@ -616,37 +628,17 @@ export function createApiApp(deps: AppDeps): Hono {
     const runId = c.req.param('id');
     const afterSeq = Math.max(0, Number(c.req.query('afterSeq')) || 0);
     if (!orchestrator.getRun(runId)) return c.json({ error: '运行记录不存在' }, 404);
-    const encoder = new TextEncoder();
-    let stop = () => {};
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        let closed = false;
-        let unsubscribe = () => {};
-        let heartbeat: ReturnType<typeof setInterval> | undefined;
-        const close = () => {
-          if (closed) return;
-          closed = true;
-          clearInterval(heartbeat);
-          unsubscribe();
-          c.req.raw.signal.removeEventListener('abort', close);
-          try { controller.close(); } catch { /* already disconnected */ }
-        };
-        stop = close;
-        const enqueue = (text: string) => {
-          if (closed) return;
-          try { controller.enqueue(encoder.encode(text)); } catch { close(); }
-        };
-        unsubscribe = orchestrator.subscribe(runId, afterSeq, (event) => {
-          enqueue('id: ' + event.seq + '\ndata: ' + JSON.stringify(event) + '\n\n');
-          if (event.run && event.run.state !== 'queued' && event.run.state !== 'running') close();
-        });
-        if (closed) { unsubscribe(); return; }
-        c.req.raw.signal.addEventListener('abort', close, { once: true });
-        heartbeat = setInterval(() => enqueue(': heartbeat\n\n'), 12_000);
-      },
-      cancel() { stop(); },
+    const transport = new SseTransport(c.req.raw.signal);
+    let firstDelta = true;
+    const unsubscribe = orchestrator.subscribe(runId, afterSeq, (event) => {
+      transport.send('id: ' + event.seq + '\ndata: ' + JSON.stringify(event) + '\n\n', event.type !== 'delta' || firstDelta);
+      if (event.type === 'delta') firstDelta = false;
+      if (event.run && event.run.state !== 'queued' && event.run.state !== 'running') transport.close();
     });
-    return new Response(stream, { headers: sseHeaders() });
+    transport.onClose(unsubscribe);
+    const heartbeat = setInterval(() => transport.send(': heartbeat\n\n', true), 12_000);
+    transport.onClose(() => clearInterval(heartbeat));
+    return new Response(transport.stream, { headers: sseHeaders() });
   });
 
   app.post('/api/ai/runs/:id/cancel', (c) => c.json({ ok: orchestrator.cancelRun(c.req.param('id')) }));
@@ -765,18 +757,14 @@ export function createApiApp(deps: AppDeps): Hono {
     if (!parsed) return c.json({ error: '缺少 AI 指令或选中文本' }, 400);
     const modelRef = resolveInlineModel(typeof body.modelRef === 'string' ? body.modelRef : undefined);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 80) : undefined;
-    const encoder = new TextEncoder();
     const controller = new AbortController();
-    c.req.raw.signal?.addEventListener('abort', () => controller.abort(), { once: true });
-
-    const stream = new ReadableStream<Uint8Array>({
-      async start(out) {
+    const transport = new SseTransport(c.req.raw.signal);
+    transport.onClose(() => controller.abort());
+    void (async () => {
+        let firstDelta = true;
         const send = (payload: Record<string, unknown>) => {
-          try {
-            out.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-          } catch {
-            controller.abort();
-          }
+          transport.send(`data: ${JSON.stringify(payload)}\n\n`, payload.type !== 'delta' || firstDelta);
+          if (payload.type === 'delta') firstDelta = false;
         };
         send({ type: 'start', modelRef });
         const started = Date.now();
@@ -797,18 +785,10 @@ export function createApiApp(deps: AppDeps): Hono {
         } catch (err) {
           if (!controller.signal.aborted) send({ type: 'error', error: errMessage(err, 'AI 生成失败') });
         } finally {
-          try {
-            out.close();
-          } catch {
-            // closed by client
-          }
+          transport.close();
         }
-      },
-      cancel() {
-        controller.abort();
-      },
-    });
-    return new Response(stream, { headers: sseHeaders() });
+    })();
+    return new Response(transport.stream, { headers: sseHeaders() });
   });
 
   // ---- Providers and attachments ----

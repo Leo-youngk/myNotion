@@ -1,3 +1,4 @@
+import { parseAttachment } from './files/parse';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WorkspaceStore } from './db/store';
@@ -17,7 +18,7 @@ function createFixture() {
     delete: async (path: string) => { memory.delete(path); },
   };
   const providers = new ProviderSettings(store, () => 'test-secret');
-  const attachments = new AttachmentService(store, blobs);
+  const attachments = new AttachmentService(store, blobs, parseAttachment);
   const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments);
   const app = createApiApp({
     store,

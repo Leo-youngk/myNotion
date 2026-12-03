@@ -46,6 +46,16 @@ npm test && npm run lint
 
 静态前端走 Workers Assets，API 跑在一个 Durable Object 里（SQLite 存储）。
 
+文件解析通过内部服务绑定调用 `mynotion-parser`，不开放公共网址，不持有工作区或模型密钥。`npm run deploy` 会先发布解析服务再发布主服务。已有 SQLite 表、Durable Object 名称和数据保持兼容，无需清空或迁移历史数据。
+
+后端使用按实体增量持久化、按需加载大字段、检索索引和有版本失效的内存缓存；AI 草稿仍只保存在浏览器本地。接口返回结构和 SSE 事件保持兼容。普通接口提供 `Server-Timing`，AI 阶段耗时写入 `ai_latency` 日志，不记录提示词、附件正文或密钥。
+
+```bash
+npm test && npm run lint
+npm run benchmark:backend  # 本地模拟 1000 页 / 10000 块，不访问线上数据
+npm run smoke:workers     # 本地 Workers + SQLite + 内部解析服务 + 模拟模型，不消耗模型额度
+```
+
 ```bash
 export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=...
 npx wrangler secret put ACCESS_CODE          # 登录访问码（公网部署必须设置）

@@ -8,6 +8,7 @@ import type {
   ProviderProtocol,
   ToolReceipt,
 } from '../../src/types/workspace';
+import { createHash } from 'node:crypto';
 import { validateSafeExternalUrl } from '../../src/lib/workspaceLogic';
 import type { AttachmentService } from '../files/attachments';
 import type { ProviderSetup } from '../db/seed';
@@ -186,11 +187,16 @@ const PROVIDERS: ProviderDef[] = [
 ];
 
 export type ProviderOverrides = Record<string, ProviderSetup>;
+let metadataSignature = '';
+let cachedMetadata: ProviderMetadata[] = [];
+const discoveryCache = new Map<string, { expires: number; promise: Promise<string[]> }>();
 const processSessionId = 'mynotion-' + Math.random().toString(36).slice(2);
 const getProviderDef = (id: string) => PROVIDERS.find((provider) => provider.id === id);
 
 export function getProvidersMetadata(overrides: ProviderOverrides = {}): ProviderMetadata[] {
-  return PROVIDERS.map((provider) => {
+  const signature = JSON.stringify([overrides, PROVIDERS.map((provider) => [Boolean(provider.apiKey()), provider.baseUrl(), provider.models()])]);
+  if (signature === metadataSignature) return cachedMetadata;
+  const metadata = PROVIDERS.map((provider) => {
     const setup = overrides[provider.id];
     const endpoint = setup?.endpoint || provider.baseUrl();
     const names = setup?.models?.length ? setup.models : provider.models();
@@ -208,6 +214,9 @@ export function getProvidersMetadata(overrides: ProviderOverrides = {}): Provide
       }); }),
     };
   });
+  metadataSignature = signature;
+  cachedMetadata = metadata;
+  return metadata;
 }
 
 export function resolveModelRef(modelRef: string) {
@@ -320,6 +329,16 @@ async function retryConnect(request: () => Promise<Response>, signal: AbortSigna
 
 export async function listProviderModels(providerId: string, overrides: ProviderOverrides = {}): Promise<string[]> {
   const ep = endpoint(providerId + ':discovery', overrides);
+  const key = createHash('sha256').update(JSON.stringify([ep.def.id, ep.base, ep.key])).digest('hex');
+  const cached = discoveryCache.get(key);
+  if (cached && cached.expires > Date.now()) return (await cached.promise).slice();
+  const promise = discoverProviderModels(ep).catch((error) => { if (discoveryCache.get(key)?.promise === promise) discoveryCache.delete(key); throw error; });
+  if (discoveryCache.size >= 24) discoveryCache.clear();
+  discoveryCache.set(key, { expires: Date.now() + 60_000, promise });
+  return (await promise).slice();
+}
+
+async function discoverProviderModels(ep: Endpoint): Promise<string[]> {
   const url = ep.def.protocol === 'gemini' ? geminiPath(ep.base, '/models?pageSize=100')
     : ep.def.protocol === 'anthropic' ? anthropicPath(ep.base, '/models?limit=100') : ep.base + '/models';
   const signal = AbortSignal.timeout(20_000);

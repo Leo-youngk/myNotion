@@ -11,7 +11,8 @@ function fakeStorage() {
   const sql = {
     exec(query: string, ...params: unknown[]) {
       if (query.startsWith('CREATE')) return [];
-      if (query.startsWith('SELECT')) return [...rows.values()].sort((a, b) => (a.field + a.entity + a.part).localeCompare(b.field + b.entity + b.part));
+      if (query.startsWith('SELECT DISTINCT')) return [...new Set([...rows.values()].map((row) => row.field))].map((field) => ({ field }));
+      if (query.startsWith('SELECT')) return [...rows.values()].filter((row) => !query.includes('WHERE field=?') || row.field === params[0]).sort((a, b) => (a.field + a.entity + a.part).localeCompare(b.field + b.entity + b.part));
       if (query.startsWith('DELETE')) {
         const [field, entity] = params as string[];
         for (const [key, row] of rows) if (row.field === field && row.entity === entity) rows.delete(key);

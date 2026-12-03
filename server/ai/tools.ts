@@ -153,6 +153,7 @@ export const workspaceTools = [
 ];
 
 const toolsByName = new Map(workspaceTools.map((tool) => [tool.name, tool]));
+const toolSchemasByPermissions = new Map<string, { openai: typeof OPENAI_TOOLS_SCHEMA; anthropic: typeof ANTHROPIC_TOOLS_SCHEMA; gemini: typeof GEMINI_TOOL_DECLARATIONS }>();
 
 export const OPENAI_TOOLS_SCHEMA = workspaceTools.map(({ name, description, schema }) => ({
   type: 'function', function: { name, description, parameters: schema },
@@ -170,8 +171,11 @@ export function getToolSchemasForAllowed(allowedTools?: ReadonlySet<string> | nu
       gemini: GEMINI_TOOL_DECLARATIONS,
     };
   }
+  const key = [...allowedTools].sort().join('\0');
+  const cached = toolSchemasByPermissions.get(key);
+  if (cached) return cached;
   const filtered = workspaceTools.filter((tool) => allowedTools.has(tool.name));
-  return {
+  const schemas = {
     openai: filtered.map(({ name, description, schema }) => ({
       type: 'function', function: { name, description, parameters: schema },
     })),
@@ -180,6 +184,9 @@ export function getToolSchemasForAllowed(allowedTools?: ReadonlySet<string> | nu
       name, description, parametersJsonSchema: schema,
     })),
   };
+  if (toolSchemasByPermissions.size >= 16) toolSchemasByPermissions.clear();
+  toolSchemasByPermissions.set(key, schemas);
+  return schemas;
 }
 
 export function getToolSchemasForProfile(profile: AgentCapabilityProfile) {

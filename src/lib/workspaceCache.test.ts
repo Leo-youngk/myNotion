@@ -247,7 +247,8 @@ test('GET /api/threads/:id embeds latestRun and hydrates live streaming text in 
     delete: async () => {},
   };
   const providers = new ProviderSettings(store, () => undefined);
-  const attachments = new AttachmentService(store, blobs);
+  const { parseAttachment } = await import('../../server/files/parse');
+  const attachments = new AttachmentService(store, blobs, parseAttachment);
   const orchestrator = new AgentOrchestrator(store, () => providers.read(), blobs, attachments);
   const app = createApiApp({
     store,

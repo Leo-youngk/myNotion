@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+
+const bundleRoot = resolve(process.argv[2] || '..');
+const fixtureModel = `export default {async fetch(request) {
+ const body=await request.json();
+ const text=JSON.stringify(body).includes('内部解析测试正文')?'已读取内部解析测试正文':'模拟模型回复';
+ const encoder=new TextEncoder();
+ const stream=new ReadableStream({start(c){
+  c.enqueue(encoder.encode('data: '+JSON.stringify({choices:[{delta:{content:text}}]})+'\\n\\n'));
+  setTimeout(()=>{c.enqueue(encoder.encode('data: '+JSON.stringify({choices:[{delta:{},finish_reason:'stop'}]})+'\\n\\ndata: [DONE]\\n\\n'));c.close();},40);
+ }});
+ return new Response(stream,{headers:{'Content-Type':'text/event-stream'}});
+}}`;
+const mf = new Miniflare(convertV4MiniflareOptions({
+  cf: false,
+  rootPath: bundleRoot,
+  workers: [
+    { name: 'mynotion', modules: true, modulesRoot: bundleRoot + '/backend-worker-bundle', scriptPath: bundleRoot + '/backend-worker-bundle/index.js',
+      compatibilityDate: '2026-10-15', compatibilityFlags: ['nodejs_compat'],
+      durableObjects: { WORKSPACE: { className: 'WorkspaceDO', useSQLite: true } },
+      serviceBindings: { PARSER: 'mynotion-parser', ASSETS: 'fixture-model' },
+      outboundService: 'fixture-model',
+      bindings: { ACCESS_CODE: 'local-test-access', OPENCODE_GO_API_KEY: 'local-model-fixture', OPENCODE_GO_BASE_URL: 'https://fixture-provider.test/v1' } },
+    { name: 'mynotion-parser', modules: true, modulesRoot: bundleRoot + '/parser-worker-bundle', scriptPath: bundleRoot + '/parser-worker-bundle/parser.js', compatibilityDate: '2026-10-15', compatibilityFlags: ['nodejs_compat'] },
+    { name: 'fixture-model', modules: true, script: fixtureModel, compatibilityDate: '2026-10-15' },
+  ],
+}));
+try {
+  await mf.ready;
+  const worker = await mf.getWorker('mynotion');
+  let cookie = '';
+  const call = (path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') => worker.fetch('https://local.test' + path, {
+    method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  assert.equal((await call('/api/bootstrap')).status, 401);
+  const login = await call('/api/auth/login', { code: 'local-test-access' });
+  assert.equal(login.status, 200);
+  cookie = login.headers.get('Set-Cookie')!.split(';')[0];
+  const boot = await call('/api/bootstrap').then((r) => r.json() as Promise<any>);
+  assert.ok(boot.pages.length);
+  const created = await call('/api/pages', { title: 'runtime-check', blocks: [{ type: 'paragraph', content: 'before', parentBlockId: null, props: {} }] }).then((r) => r.json() as Promise<any>);
+  assert.ok(created.id);
+  const saved = await call('/api/pages/' + created.id + '/ops', { baseRevision: created.revision, opId: 'runtime-change', operations: [{ type: 'update', blockId: created.blocks[0].id, content: 'runtime-after' }] });
+  assert.equal(saved.status, 200, await saved.clone().text());
+  const search = await call('/api/search?q=runtime-after').then((r) => r.json() as Promise<any>);
+  assert.equal(search.contentMatches[0].id, created.id);
+  const attachment = await call('/api/attachments', { fileName: 'fixture.txt', mimeType: 'text/plain', base64Data: Buffer.from('内部解析测试正文').toString('base64') }).then((r) => r.json() as Promise<any>);
+  assert.ok(attachment.id);
+  let status = '';
+  for (let i = 0; i < 100; i++) {
+    status = (await call('/api/attachments/' + attachment.id + '/status').then((r) => r.json() as Promise<any>)).parseStatus;
+    if (status === 'ready' || status === 'failed') break;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(status, 'ready');
+  const started = await call('/api/ai/runs', { requestId: 'local-runtime-request', prompt: '读取测试附件', modelRef: 'opencode_go:deepseek-v4.1-flash', scope: { mode: 'workspace', pageIds: [] }, attachments: [{ id: attachment.id, name: 'fixture.txt', mimeType: 'text/plain', size: 30, parseStatus: 'ready' }] });
+  assert.equal(started.status, 201, await started.clone().text());
+  const run = await started.json() as any;
+  const events = await call('/api/ai/runs/' + run.runId + '/events').then((r) => r.text());
+  assert.ok(events.includes('已读取内部解析测试正文'), events);
+  const thread = await call('/api/threads/' + run.threadId).then((r) => r.json() as Promise<any>);
+  assert.equal(thread.latestRun.state, 'completed');
+  assert.equal(thread.messages.at(-1).content, '已读取内部解析测试正文');
+  console.log('Workers runtime smoke passed: auth, SQLite writes/search, internal parser binding, background scheduling, mock AI streaming, final persistence.');
+} finally { await mf.dispose(); }

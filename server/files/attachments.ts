@@ -3,15 +3,17 @@ import type { AttachmentRecord } from '../../src/types/workspace';
 import type { BlobStorage } from '../app';
 import type { WorkspaceStore } from '../db/store';
 import type { WorkspaceDatabase } from '../db/seed';
-import { attachmentMime, parseAttachment, validateAttachmentBytes } from './parse';
+import { attachmentMime, validateAttachmentBytes } from './types';
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export type AttachmentParser = (bytes: Uint8Array, mimeType: string) => Promise<string>;
 
 export class AttachmentService {
   private active = new Set<string>();
   private inFlightUploads = new Map<string, Promise<AttachmentRecord>>();
+  private statusListeners = new Set<() => void>();
 
-  constructor(private readonly store: WorkspaceStore, private readonly blobs: BlobStorage) {
+  constructor(private readonly store: WorkspaceStore, private readonly blobs: BlobStorage, private readonly parser: AttachmentParser) {
     // Recover from prior isolate OOM/restart during parsing so a poison-pill file never crash-loops the DO.
     for (const item of store.listAttachments()) {
       if (item.parseStatus === 'parsing') {
@@ -74,6 +76,27 @@ export class AttachmentService {
     return this.active.size > 0;
   }
 
+  /** Wake an AI run on completion instead of adding a 300ms polling tail. */
+  waitForParsed(ids: readonly string[], signal: AbortSignal, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (error?: unknown) => {
+        clearTimeout(timer);
+        this.statusListeners.delete(check);
+        signal.removeEventListener('abort', abort);
+        if (error) reject(error); else resolve();
+      };
+      const check = () => {
+        if (!ids.some((id) => ['uploaded', 'parsing'].includes(this.store.getAttachment(id)?.parseStatus ?? ''))) done();
+      };
+      const abort = () => done(signal.reason ?? new Error('请求已停止'));
+      this.statusListeners.add(check);
+      signal.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(() => done(), timeoutMs);
+      if (signal.aborted) abort(); else check();
+    });
+  }
+
   retry(id: string) {
     const current = this.store.getAttachment(id);
     if (!current || current.parseStatus === 'vision') throw new Error('附件无法进行文本解析');
@@ -92,7 +115,7 @@ export class AttachmentService {
         this.store.saveAttachmentRecord({ ...attachment, parseStatus: 'parsing' });
         const bytes = await this.blobs.get(attachment.storagePath);
         if (!bytes) throw new Error('附件原文件不存在');
-        const text = await parseAttachment(bytes, attachment.mimeType);
+        const text = await this.parser(bytes, attachment.mimeType);
         const latest = this.store.getAttachment(attachment.id);
         if (latest && latest.storagePath === attachment.storagePath) {
           this.store.saveAttachmentRecord({ ...latest, extractedText: text, parseStatus: 'ready', parseError: undefined });
@@ -106,6 +129,7 @@ export class AttachmentService {
         }
       } finally {
         this.active.delete(attachment.id);
+        for (const notify of this.statusListeners) notify();
       }
     }
     for (const path of this.store.pendingBlobDeletes()) {

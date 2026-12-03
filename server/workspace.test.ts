@@ -23,7 +23,7 @@ function fixture() {
     delete: async (path: string) => { memory.delete(path); },
   };
   const providers = new ProviderSettings(store, () => 'unit-fixture-configuration-secret');
-  const attachments = new AttachmentService(store, blobs);
+  const attachments = new AttachmentService(store, blobs, parseAttachment);
   const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments);
   const schedule = { count: 0 };
   const app = createApiApp({ store, providers, attachments, orchestrator, blobs, requireAuthentication: true, accessCode: () => 'fixture-access', scheduleWork: async () => { schedule.count++; } });
