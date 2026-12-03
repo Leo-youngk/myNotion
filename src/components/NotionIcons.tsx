@@ -1,89 +1,21 @@
 import React from 'react';
+import {
+  AgentAvatarBadge,
+  AiCompanionAvatar,
+  useGlobalAiAvatar,
+  type AiCompanionAvatarProps,
+  type NotionAiMood,
+} from './AiAvatars';
 
-export type NotionAiMood = 'idle' | 'thinking' | 'searching' | 'writing';
+export type { NotionAiMood, AiCompanionAvatarProps };
+export { AgentAvatarBadge, AiCompanionAvatar, useGlobalAiAvatar };
 
 /**
- * Signature minimalist Notion AI circular face emblem ("Nosy") inspired by real Notion iOS.
- * Supports subtle GPU-composited facial micro-expressions while thinking, searching, or writing.
+ * Animated AI companion emblem (9 selectable hand-crafted companions synced across the workspace).
+ * Supports GPU-composited Muse / Dot-like living motion for idle, thinking, searching, and writing moods.
  */
-export const NotionAiAvatar: React.FC<{
-  size?: number;
-  className?: string;
-  mood?: NotionAiMood;
-  /** `white`: the dock's white disc with a hairline outline (native Notion iOS 26 "??? AI"). */
-  disc?: 'gray' | 'white';
-}> = ({ size = 24, className = '', mood = 'idle', disc = 'gray' }) => {
-  const moodClass =
-    mood === 'thinking'
-      ? 'notion-ai-thinking'
-      : mood === 'searching'
-      ? 'notion-ai-searching'
-      : mood === 'writing'
-      ? 'notion-ai-writing'
-      : '';
+export const NotionAiAvatar: React.FC<AiCompanionAvatarProps> = AiCompanionAvatar;
 
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 36 36"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={`${moodClass} ${className}`.trim()}
-      aria-hidden="true"
-    >
-      {disc === 'white' ? (
-        <circle cx="18" cy="18" r="16.6" className="fill-white dark:fill-[#DAD9D5]" stroke="rgba(0,0,0,0.13)" strokeWidth="0.9" />
-      ) : (
-        <circle cx="18" cy="18" r="17" className="fill-[#EBEBEB] dark:fill-[#EBEBEB]" />
-      )}
-      {/* Expressive eyebrows */}
-      <g className="notion-ai-brows">
-        <path
-          d="M10.5 14.2C11.8 12.6 13.7 12.4 15.2 13.4"
-          stroke="#191919"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-        />
-        <path
-          d="M20.8 13.4C22.3 12.4 24.2 12.6 25.5 14.2"
-          stroke="#191919"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-        />
-      </g>
-      {/* Expressive glancing eyes */}
-      <g className="notion-ai-eyes">
-        <circle cx="13.2" cy="17.2" r="1.45" fill="#191919" />
-        <circle cx="22.8" cy="17.2" r="1.45" fill="#191919" />
-      </g>
-      {/* Iconic minimalist nose */}
-      <path
-        d="M17.8 14.8L16.3 20.6C16.1 21.3 16.6 22 17.4 22H19.4"
-        stroke="#191919"
-        strokeWidth="1.9"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      {/* Mouth: gentle thoughtful line when thinking/searching, warm smile when idle/writing */}
-      {mood === 'thinking' || mood === 'searching' ? (
-        <path
-          d="M15.2 25.1C16.8 24.8 19.2 24.8 20.8 25.2"
-          stroke="#191919"
-          strokeWidth="1.85"
-          strokeLinecap="round"
-        />
-      ) : (
-        <path
-          d="M14.2 24.8C15.5 26 17 26.5 18.8 26.2C20.2 26 21.3 25.3 22 24.5"
-          stroke="#191919"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-        />
-      )}
-    </svg>
-  );
-};
 
 export const NotionHomeIcon: React.FC<{ filled?: boolean; className?: string }> = ({
   filled = false,

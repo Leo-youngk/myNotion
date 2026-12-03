@@ -1,4 +1,5 @@
 import type {
+  AiAvatarId,
   AttachmentRecord,
   AiRunSnapshot,
   WorkspaceEvent,
@@ -12,6 +13,7 @@ import type {
   RecentItem,
   ThemePreference,
 } from '../../src/types/workspace';
+import { DEFAULT_AI_AVATAR } from '../../src/lib/aiAvatar';
 
 import { BUILT_IN_AGENTS } from '../ai/agentProfiles';
 
@@ -34,6 +36,7 @@ export interface WorkspaceDatabase {
   theme: ThemePreference;
   defaultModelRef: string;
   fastModelRef?: string;
+  aiAvatar?: AiAvatarId;
   pages: Page[];
   blocks: Block[];
   revisions: PageRevision[];
@@ -118,6 +121,7 @@ export function createSeedDatabase(options: { welcome?: boolean } = {}): Workspa
     theme: 'system',
     defaultModelRef: '',
     fastModelRef: '',
+    aiAvatar: DEFAULT_AI_AVATAR,
     pages: welcome ? [welcome.page] : [],
     blocks: welcome ? welcome.blocks : [],
     revisions: welcome ? [welcome.revision] : [],

@@ -12,7 +12,12 @@ import type { AgentCapabilityProfile, ChatThread, PersonalAgent } from '../types
 import { groupThreadsByDate } from '../lib/workspaceLogic';
 import { threadCache } from '../lib/workspaceCache';
 import { usePersistedScroll } from '../lib/hooks';
-import { NotionAiAvatar } from './NotionIcons';
+import { AgentAvatarBadge, AiCompanionAvatar, NotionAiAvatar } from './NotionIcons';
+import {
+  AI_AVATAR_CATALOG,
+  formatAgentAvatarIcon,
+  parseAgentAvatarIcon,
+} from '../lib/aiAvatar';
 import { ActionSheet } from './ActionSheet';
 
 interface ChatsViewProps {
@@ -351,14 +356,7 @@ export const ChatsView = memo(function ChatsView({
         {editingAgent ? (
           <form onSubmit={handleAgentSubmit} className="p-2 space-y-3">
             <div className="flex gap-2">
-              {editingAgent.icon === 'notion-ai' ? (
-                <div
-                  title="默认系统图标"
-                  className="shrink-0 w-12 h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] flex items-center justify-center"
-                >
-                  <NotionAiAvatar size={24} />
-                </div>
-              ) : (
+              {parseAgentAvatarIcon(editingAgent.icon).kind === 'emoji' ? (
                 <input
                   type="text"
                   value={editingAgent.icon || ''}
@@ -367,6 +365,13 @@ export const ChatsView = memo(function ChatsView({
                   aria-label="AI 助手图标"
                   className="w-14 h-11 px-2 text-center rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10]"
                 />
+              ) : (
+                <div
+                  title="灵动头像"
+                  className="shrink-0 w-12 h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] flex items-center justify-center"
+                >
+                  <AgentAvatarBadge icon={editingAgent.icon} size={28} />
+                </div>
               )}
               <input
                 type="text"
@@ -377,6 +382,64 @@ export const ChatsView = memo(function ChatsView({
                 aria-label="AI 助手名称"
                 className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10]"
               />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[12.5px] text-[#777773] dark:text-[#ABA9A4]">
+                <span>助手头像</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingAgent({ ...editingAgent, icon: 'notion-ai' })}
+                    className={`h-6 px-2 rounded-md text-[12px] transition-colors ${
+                      editingAgent.icon === 'notion-ai'
+                        ? 'bg-[#2383E2] text-white'
+                        : 'bg-black/[0.05] dark:bg-white/[0.08] text-[#555552] dark:text-[#CFCFC9]'
+                    }`}
+                  >
+                    跟随全局
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (parseAgentAvatarIcon(editingAgent.icon).kind !== 'emoji') {
+                        setEditingAgent({ ...editingAgent, icon: '✦' });
+                      }
+                    }}
+                    className={`h-6 px-2 rounded-md text-[12px] transition-colors ${
+                      parseAgentAvatarIcon(editingAgent.icon).kind === 'emoji'
+                        ? 'bg-[#2383E2] text-white'
+                        : 'bg-black/[0.05] dark:bg-white/[0.08] text-[#555552] dark:text-[#CFCFC9]'
+                    }`}
+                  >
+                    自定义符号
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-9 gap-1.5" role="radiogroup" aria-label="选择助手专属头像">
+                {AI_AVATAR_CATALOG.map((item) => {
+                  const iconToken = formatAgentAvatarIcon(item.id);
+                  const selected = editingAgent.icon === iconToken;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      aria-label={item.name}
+                      title={item.name}
+                      onClick={() => setEditingAgent({ ...editingAgent, icon: iconToken })}
+                      className={`aspect-square rounded-full flex items-center justify-center transition-all ${
+                        selected
+                          ? 'ring-2 ring-[#2383E2] ring-offset-2 ring-offset-white dark:ring-offset-[#262624] scale-[1.04]'
+                          : 'opacity-85 hover:opacity-100'
+                      }`}
+                    >
+                      <AiCompanionAvatar avatar={item.id} size={30} />
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <input
@@ -470,7 +533,7 @@ export const ChatsView = memo(function ChatsView({
                     className="flex-1 min-w-0 flex items-center gap-3 text-left"
                   >
                     <span className="shrink-0 w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center text-[17px]">
-                      {agent.icon === 'notion-ai' ? <NotionAiAvatar size={26} /> : agent.icon}
+                      <AgentAvatarBadge icon={agent.icon} size={28} />
                     </span>
                     <div className="min-w-0">
                       <div className="text-[15.5px] font-medium text-[#272725] dark:text-[#EBEBEB] truncate">
@@ -519,7 +582,7 @@ export const ChatsView = memo(function ChatsView({
               onClick={() =>
                 setEditingAgent({
                   name: '',
-                  icon: '✦',
+                  icon: 'notion-ai',
                   description: '',
                   instructions: '',
                   defaultScope: 'workspace',

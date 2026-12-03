@@ -1,6 +1,8 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { animate, AnimatePresence, motion, MotionConfig, useMotionValue, useTransform } from 'motion/react';
 import type {
+  AiAvatarId,
   BootstrapPayload,
   ChatThread,
   ClientAction,
@@ -10,6 +12,7 @@ import type {
   ThemePreference,
 } from './types/workspace';
 import { api } from './lib/api';
+import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
 import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
 import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCache';
@@ -40,10 +43,23 @@ import {
 import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT, requestBlockNavigation, setRegisteredPages } from './editor/pagesRegistry';
 
 // Secondary screens load on demand (and are warmed on idle) to keep cold start light.
-const loadAiChatPanel = () => import('./components/AiChatPanel');
+// Caching the resolved AiChatPanel component lets blank chat open mount synchronously inside
+// flushSync so tapping "万事问 AI" focuses the textarea on the very first tap (including iOS).
+type AiChatPanelComponent = typeof import('./components/AiChatPanel').AiChatPanel;
+let resolvedAiChatPanel: AiChatPanelComponent | null = null;
+let aiChatPanelImport: Promise<{ default: AiChatPanelComponent }> | null = null;
+const loadAiChatPanel = () => {
+  if (!aiChatPanelImport) {
+    aiChatPanelImport = import('./components/AiChatPanel').then((m) => {
+      resolvedAiChatPanel = m.AiChatPanel;
+      return { default: m.AiChatPanel };
+    });
+  }
+  return aiChatPanelImport;
+};
 const loadSearchView = () => import('./components/SearchView');
 const loadSettingsView = () => import('./components/SettingsView');
-const AiChatPanel = lazyWithReload(() => loadAiChatPanel().then((m) => ({ default: m.AiChatPanel })));
+const AiChatPanel = lazyWithReload(loadAiChatPanel);
 const SearchView = lazyWithReload(() => loadSearchView().then((m) => ({ default: m.SearchView })));
 const SettingsView = lazyWithReload(() => loadSettingsView().then((m) => ({ default: m.SettingsView })));
 
@@ -331,9 +347,11 @@ export default function App() {
     else commitStack(cur.filter((e) => e.key !== key));
   };
 
-  // Capture clicked control rect on capture-phase click (never on pointerdown, so touch scrolling never flushes layout).
+  // Capture clicked control rect on capture-phase click on mobile only (desktop never runs origin-rect card zooms,
+  // so skipping getBoundingClientRect eliminates forced layout reflows on every desktop click).
   useEffect(() => {
     const onClickCapture = (e: MouseEvent) => {
+      if (isDesktopRef.current) return;
       const el = (e.target as Element | null)?.closest?.('button, [role="button"], a');
       if (!el) return;
       const r = el.getBoundingClientRect();
@@ -371,6 +389,7 @@ export default function App() {
       dataRef.current = fresh;
       setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
       applyThemeToDocument(fresh.theme);
+      if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
       void offlineStore.setBootstrap(fresh);
       return true;
     }).catch(() => false).finally(() => { refreshRef.current = null; });
@@ -408,7 +427,11 @@ export default function App() {
   }, [endSession]);
 
   useEffect(() => {
-    // Warm the editor & AI panel chunks while the user is still on the home screen.
+    // Warm AiChatPanel quickly so tapping "万事问 AI" mounts synchronously and focuses immediately.
+    const aiWarmTimer = window.setTimeout(() => {
+      void loadAiChatPanel().catch(() => {});
+    }, 120);
+    // Warm the editor & other secondary chunks while idle on the home screen.
     const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
     const warm = () => {
       void loadAiChatPanel().catch(() => {});
@@ -416,8 +439,13 @@ export default function App() {
       void loadSearchView().catch(() => {});
       void loadSettingsView().catch(() => {});
     };
+    let fallbackTimer: number | undefined;
     if (idle) idle(warm);
-    else window.setTimeout(warm, 1200);
+    else fallbackTimer = window.setTimeout(warm, 900);
+    return () => {
+      window.clearTimeout(aiWarmTimer);
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -440,6 +468,7 @@ export default function App() {
       setSessionOpen(true);
       setData(cached);
       applyThemeToDocument(cached.theme);
+      if (cached.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(cached.aiAvatar));
     };
     // Stale-while-revalidate startup: paint cached workspace immediately (sub-50ms on iOS PWA)
     // while refreshing from the server in parallel.
@@ -454,20 +483,28 @@ export default function App() {
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [refreshBootstrap]);
 
-  // Warm the top 3 recent AI threads on idle so tapping recent chat history opens in 0ms.
+  // Warm top recent AI threads and recent pages on idle so opening recent items is instant.
   useEffect(() => {
     if (!sessionOpen || needsLogin || !data || warmedThreadsRef.current) return;
     const topThreads = data.threads.slice(0, 3);
-    if (!topThreads.length) return;
+    const recentPageIds = data.recent
+      .filter((r) => r.kind === 'page')
+      .map((r) => r.targetId)
+      .slice(0, 2);
+    const fallbackPageIds = recentPageIds.length > 0 ? recentPageIds : data.pages.slice(0, 2).map((p) => p.id);
+    if (!topThreads.length && !fallbackPageIds.length) return;
     warmedThreadsRef.current = true;
     const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
-    const warmThreads = () => {
+    const warmWorkspace = () => {
       for (const t of topThreads) {
         threadCache.prefetch(t.id);
       }
+      for (const pid of fallbackPageIds) {
+        pageCache.prefetch(pid);
+      }
     };
-    if (idle) idle(warmThreads);
-    else window.setTimeout(warmThreads, 900);
+    if (idle) idle(warmWorkspace);
+    else window.setTimeout(warmWorkspace, 900);
   }, [sessionOpen, needsLogin, data]);
 
   useEffect(() => {
@@ -727,16 +764,27 @@ export default function App() {
 
   const handleOpenBlankAi = useStableCallback(
     (options?: { scope?: ContextScope; agentId?: string; presentation?: Presentation; origin?: RectLike | null }) => {
-      pushRoute(
-        {
-          kind: 'chat',
-          threadId: null,
-          scope: options?.scope || WORKSPACE_SCOPE,
-          agentId: options?.agentId || dataRef.current?.agents[0]?.id || 'agent-personal',
-        },
-        options?.presentation ?? 'modal',
-        options?.origin ?? recentPressRect()
-      );
+      const open = () => {
+        pushRoute(
+          {
+            kind: 'chat',
+            threadId: null,
+            scope: options?.scope || WORKSPACE_SCOPE,
+            agentId: options?.agentId || dataRef.current?.agents[0]?.id || 'agent-personal',
+          },
+          options?.presentation ?? 'modal',
+          options?.origin ?? recentPressRect()
+        );
+      };
+      if (resolvedAiChatPanel) {
+        try {
+          flushSync(open);
+          return;
+        } catch {
+          // Fall back to regular async state update if invoked inside an active render/effect.
+        }
+      }
+      open();
     }
   );
 
@@ -915,6 +963,17 @@ export default function App() {
     }
   });
 
+  const handleChangeAiAvatar = useStableCallback(async (aiAvatar: AiAvatarId) => {
+    setGlobalAiAvatar(aiAvatar);
+    setData((prev) => (prev ? { ...prev, aiAvatar } : prev));
+    notify(`已切换头像为「${getAiAvatarMeta(aiAvatar).name}」`);
+    try {
+      await api.updateSettings({ aiAvatar });
+    } catch {
+      // local preference already applied and will persist on next sync
+    }
+  });
+
   const handleChangeDefaultModel = useStableCallback(async (defaultModelRef: string) => {
     setData((prev) => (prev ? { ...prev, defaultModelRef } : prev));
     try {
@@ -955,7 +1014,10 @@ export default function App() {
       cursorRef.current = cursor;
       dataRef.current = fresh;
       setData(fresh);
-      if (events.some((event) => event.type === 'settings.updated')) applyThemeToDocument(fresh.theme);
+      if (events.some((event) => event.type === 'settings.updated')) {
+        applyThemeToDocument(fresh.theme);
+        if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
+      }
       void offlineStore.setBootstrap(fresh);
       const changedPages = new Set<string>();
       const removedPages = new Set<string>();
@@ -985,16 +1047,45 @@ export default function App() {
   const workspaceReady = Boolean(data);
   useEffect(() => {
     if (!isOnline || needsLogin || !workspaceReady) return;
-    const poll = () => {
-      if (document.visibilityState === 'visible') void handleWorkspaceMutated();
+    let timer: number | undefined;
+    let idlePolls = 0;
+    let cancelled = false;
+    const POLL_DELAYS = [5_000, 8_000, 12_000] as const;
+
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (cancelled || document.visibilityState !== 'visible') return;
+      const delay = POLL_DELAYS[Math.min(idlePolls, POLL_DELAYS.length - 1)];
+      timer = window.setTimeout(runPoll, delay);
     };
-    const timer = window.setInterval(poll, 5_000);
-    window.addEventListener('pageshow', poll);
-    document.addEventListener('visibilitychange', poll);
+
+    const runPoll = () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      const before = cursorRef.current;
+      void handleWorkspaceMutated().finally(() => {
+        if (cancelled) return;
+        idlePolls = cursorRef.current !== before ? 0 : Math.min(idlePolls + 1, POLL_DELAYS.length - 1);
+        schedule();
+      });
+    };
+
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        idlePolls = 0;
+        runPoll();
+      } else {
+        window.clearTimeout(timer);
+      }
+    };
+
+    schedule();
+    window.addEventListener('pageshow', onResume);
+    document.addEventListener('visibilitychange', onResume);
     return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', poll);
-      window.removeEventListener('pageshow', poll);
+      cancelled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('pageshow', onResume);
     };
   }, [isOnline, needsLogin, workspaceReady, handleWorkspaceMutated]);
 
@@ -1045,7 +1136,18 @@ export default function App() {
         selection: selection ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text } : undefined,
       };
       if (isDesktopRef.current && isWide) {
-        setSideAi({ scope, agentId: dataRef.current?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
+        const openSide = () => {
+          setSideAi({ scope, agentId: dataRef.current?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
+        };
+        if (resolvedAiChatPanel) {
+          try {
+            flushSync(openSide);
+            return;
+          } catch {
+            // Fall through to async update.
+          }
+        }
+        openSide();
         return;
       }
       handleOpenBlankAi({ scope, origin });
@@ -1138,11 +1240,12 @@ export default function App() {
 
   const renderSideAi = () => {
     if (!sideAi) return null;
+    const ActiveAiChatPanel = resolvedAiChatPanel ?? AiChatPanel;
     return (
       <aside className="w-[420px] shrink-0 h-full flex flex-col border-l border-black/[0.07] dark:border-white/[0.07]">
         <ErrorBoundary key={`side-err-${sideAi.key}`} fallbackTitle="侧边 AI 视图出现异常" onReset={() => setSideAi(null)}>
           <Suspense fallback={screenFallback}>
-            <AiChatPanel
+            <ActiveAiChatPanel
               key={`side-${sideAi.key}`}
               threadId={sideAi.threadId}
               initialScope={sideAi.scope}
@@ -1152,6 +1255,7 @@ export default function App() {
               agents={agents}
               providers={providers}
               compact
+              focusRequestKey={sideAi.key}
               onClose={() => setSideAi(null)}
               onOpenHistory={() => handleSelectTab('chats')}
               onOpenPage={handleOpenPage}
@@ -1159,6 +1263,8 @@ export default function App() {
               onThreadChanged={(newTid) => setSideAi((prev) => (prev ? { ...prev, threadId: newTid } : prev))}
               onWorkspaceMutated={handleWorkspaceMutated}
               onOpenSettings={handleOpenSettings}
+              aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
+              onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
               onNotify={notify}
             />
           </Suspense>
@@ -1190,8 +1296,9 @@ export default function App() {
 
     if (route?.kind === 'chat' && entry) {
       const isModal = !isDesktop && entry.presentation === 'modal';
+      const ActiveAiChatPanel = resolvedAiChatPanel ?? AiChatPanel;
       return (
-        <AiChatPanel
+        <ActiveAiChatPanel
           key={isDesktop ? 'ai-chat-panel' : `ai-chat-${entry.key}`}
           threadId={route.threadId}
           initialScope={route.scope}
@@ -1202,6 +1309,7 @@ export default function App() {
           providers={providers}
           isModal={isModal}
           modalPullHandlers={isModal ? modalPullHandlers : undefined}
+          focusRequestKey={entry.key}
           onClose={handleCloseOverlay}
           onOpenHistory={handleOpenHistory}
           onOpenPage={handleOpenPage}
@@ -1211,6 +1319,8 @@ export default function App() {
           }
           onWorkspaceMutated={handleWorkspaceMutated}
           onOpenSettings={handleOpenSettings}
+          aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
+          onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
           onNotify={notify}
         />
       );
@@ -1233,6 +1343,7 @@ export default function App() {
       return (
         <SettingsView
           theme={data?.theme || 'dark'}
+          aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
           defaultModelRef={defaultModelRef}
           fastModelRef={data?.fastModelRef || ''}
           onChangeFastModel={handleChangeFastModel}
@@ -1244,6 +1355,7 @@ export default function App() {
           onLogout={async () => { await api.logout(); await endSession(); }}
           onProvidersChanged={(providers) => setData((previous) => previous && { ...previous, providers })}
           onChangeTheme={(t) => void handleChangeTheme(t)}
+          onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
           onChangeDefaultModel={(m) => void handleChangeDefaultModel(m)}
           onRestorePage={(pid) => void handleRestorePage(pid)}
           onPermanentDeletePage={(pid) => void handlePermanentDeletePage(pid)}

@@ -10,14 +10,11 @@ import {
   FileInput,
   FileText,
   Layers,
-  ListChecks,
   MoreHorizontal,
   Paperclip,
   Plus,
   RefreshCw,
-  Sparkles,
   Square,
-  Wand2,
   X,
 } from 'lucide-react';
 import type {
@@ -38,7 +35,15 @@ import { api, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
 import { offlineStore } from '../lib/offlineStore';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
-import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
+import {
+  AgentAvatarBadge,
+  NotionAiAvatar,
+  NotionComposeIcon,
+  useGlobalAiAvatar,
+  type NotionAiMood,
+} from './NotionIcons';
+import { getAiAvatarMeta, setGlobalAiAvatar, type AiAvatarId } from '../lib/aiAvatar';
+import { AiAvatarPickerSheet } from './AiAvatarPicker';
 import { AiThinkingActivity } from './AiThinkingActivity';
 import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
@@ -284,6 +289,11 @@ interface AiChatPanelProps {
   modalPullHandlers?: ModalPullHandlers;
   /** Opens Settings (AI 服务). Optional: when absent the "去设置" buttons are hidden. */
   onOpenSettings?: () => void;
+  /** Optional controlled global AI avatar + updater. Falls back to the shared global store when omitted. */
+  aiAvatar?: AiAvatarId;
+  onChangeAiAvatar?: (avatar: AiAvatarId) => void;
+  /** Bumped when the user opens a fresh chat from the dock/sidebar so focus returns immediately. */
+  focusRequestKey?: number;
 }
 
 /** Pending confirmation cards older than this can't be confirmed anymore (server enforces the same). */
@@ -323,7 +333,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   isModal = false,
   modalPullHandlers,
   onOpenSettings,
+  aiAvatar: propAiAvatar,
+  onChangeAiAvatar,
+  focusRequestKey,
 }) => {
+  const globalAiAvatar = useGlobalAiAvatar();
+  const effectiveAiAvatar = propAiAvatar ?? globalAiAvatar;
   const initialCachedThread = threadId ? threadCache.getSync(threadId) : undefined;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId);
   const [messages, setMessages] = useState<ChatMessage[]>(() => initialCachedThread?.messages ?? []);
@@ -349,10 +364,24 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   // Sheets & adaptive dual-state composer
   const [showAgentSheet, setShowAgentSheet] = useState(false);
+  const [showAvatarSheet, setShowAvatarSheet] = useState(false);
   const [showModelSheet, setShowModelSheet] = useState(false);
   const [showPagePicker, setShowPagePicker] = useState(false);
   const [showChatMenu, setShowChatMenu] = useState(false);
   const [composerFocused, setComposerFocused] = useState(() => !threadId);
+
+  const handleSelectAiAvatar = useCallback(
+    (nextAvatar: AiAvatarId) => {
+      if (onChangeAiAvatar) {
+        onChangeAiAvatar(nextAvatar);
+        return;
+      }
+      setGlobalAiAvatar(nextAvatar);
+      void api.updateSettings({ aiAvatar: nextAvatar }).catch(() => {});
+      onNotify(`已切换头像为「${getAiAvatarMeta(nextAvatar).name}」`);
+    },
+    [onChangeAiAvatar, onNotify]
+  );
 
   const isComposingRef = useRef(false);
   const sendingRef = useRef(false);
@@ -635,12 +664,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(followLatest, [messages, isStreaming, followLatest]);
 
   const hasMessageList = messages.length > 0;
+  const isBlankLayout = !hasMessageList && !loadingThread && !loadThreadError;
   useLayoutEffect(() => {
     const panel = chatPanelRef.current;
     const dock = composerDockRef.current;
     const feed = messageScrollRef.current;
     const content = messageContentRef.current;
-    if (!panel || !dock || !feed) return;
+    if (!panel || !dock || !feed || isBlankLayout) return;
     const update = () => {
       const height = `${dock.offsetHeight}px`;
       if (panel.style.getPropertyValue('--chat-dock-height') !== height) {
@@ -654,7 +684,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     observer.observe(feed, { box: 'border-box' });
     if (content) observer.observe(content, { box: 'border-box' });
     return () => observer.disconnect();
-  }, [followLatest, hasMessageList]);
+  }, [followLatest, hasMessageList, isBlankLayout]);
 
   useEffect(() => {
     mounted.current = true;
@@ -747,6 +777,34 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   };
 
   useLayoutEffect(() => { adjustTextarea(textareaRef.current); }, [input]);
+
+  const focusComposer = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    setComposerFocused(true);
+    if (document.activeElement !== el) {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+    }
+  }, []);
+
+  // Entering a fresh blank chat (e.g. tapping Home "万事问 AI", "+ 新建对话", or Page AI)
+  // focuses the composer synchronously inside layout so Desktop cursors appear immediately
+  // and iOS Safari / mobile browsers preserve the tap gesture to open the keyboard without a second tap.
+  useLayoutEffect(() => {
+    if (threadId !== null) return;
+    focusComposer();
+    const raf = window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el && document.activeElement !== el) {
+        focusComposer();
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [threadId, focusRequestKey, focusComposer]);
 
   const handleAttachFile = async (file: File) => {
     const originEpoch = threadEpochRef.current;
@@ -1145,8 +1203,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     ? 'writing'
     : 'thinking';
 
-  // Dual-state composer (Video 00:07, 00:17-00:32, 01:01):
-  // Compact single-row Liquid Glass pill while reading; expands into rounded white card when typing/blank
+  // Dual-state composer:
+  // Compact single-row Liquid Glass pill while reading; expands into rounded card when typing/blank
   const composerExpanded =
     isBlank ||
     composerFocused ||
@@ -1154,61 +1212,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     attachments.length > 0 ||
     scope.pageIds.length > 0 ||
     Boolean(scope.selection);
-
-  const primaryScopedPage = scope.pageIds.length > 0 ? pageMap.get(scope.pageIds[0]) : undefined;
-  const starterPrompts = primaryScopedPage
-    ? [
-        {
-          label: '总结这篇页面的核心要点',
-          icon: <Sparkles className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: `请阅读并总结「${primaryScopedPage.title || '当前页面'}」的核心要点与关键结论。`,
-        },
-        {
-          label: '提炼可执行的待办清单',
-          icon: <ListChecks className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: `请从「${primaryScopedPage.title || '当前页面'}」中提炼出清晰可执行的下一步待办事项。`,
-        },
-        {
-          label: '润色结构并补充细节',
-          icon: <Wand2 className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: '请帮我梳理当前页面的结构，指出可以优化或补充的部分。',
-        },
-      ]
-    : isDialogueAgent
-    ? [
-        {
-          label: '带我一起精读一本书，边聊边拆解',
-          icon: <Sparkles className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: '我想和你一起精读一本书，请像共读伙伴一样按章节带我梳理核心脉络，并随时一起深入探讨。',
-        },
-        {
-          label: '围绕一个问题展开深度思辨',
-          icon: <Wand2 className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: '我想和你深度探讨一个问题，请你用开放、有深度的思路和我一步步拆解。',
-        },
-        {
-          label: '把我们的探讨整理排版成一篇笔记',
-          icon: <ListChecks className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: '请把我们刚刚探讨的内容完整整合，用清晰的标题和结构化排版创建成一篇新笔记。',
-        },
-      ]
-    : [
-        {
-          label: '梳理我最近的工作与笔记重点',
-          icon: <Sparkles className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: '帮我检索并总结工作区里最近的笔记重点与待跟进事项。',
-        },
-        {
-          label: '起草一份结构清晰的今日计划',
-          icon: <ListChecks className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: '帮我新建或起草一份结构清晰的今日计划，包含最重要的三件事与时间安排。',
-        },
-        {
-          label: '头脑风暴并创建新笔记页面',
-          icon: <Wand2 className="w-4 h-4 text-[#787774] dark:text-[#9B9A97]" />,
-          prompt: '帮我围绕近期学习或项目目标做一次头脑风暴，并整理成结构化大纲。',
-        },
-      ];
 
   return (
     <div
@@ -1295,11 +1298,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             className="h-10 px-3.5 rounded-full inline-flex items-center gap-2 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0"
           >
             <span className="relative z-10 flex items-center gap-2 min-w-0">
-              {activeAgent?.icon === 'notion-ai' ? (
-                <NotionAiAvatar size={21} mood={headerMood} className="shrink-0" />
-              ) : (
-                <span className="text-[16px] leading-none shrink-0">{activeAgent?.icon || '✦'}</span>
-              )}
+              <AgentAvatarBadge
+                icon={activeAgent?.icon}
+                size={21}
+                mood={headerMood}
+                className="shrink-0"
+              />
               <span className="truncate max-w-[140px]">{activeAgent?.name || 'AI 助手'}</span>
               <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A]" />
             </span>
@@ -1378,7 +1382,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
         style={{
           paddingTop: compact ? '62px' : 'calc(var(--safe-top) + 66px)',
-          paddingBottom: 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 8px)',
+          paddingBottom: isBlank ? '0px' : 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 8px)',
         }}
       >
         {loadingThread && messages.length === 0 ? (
@@ -1408,67 +1412,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </button>
           </div>
         ) : isBlank ? (
-          <div className="max-w-[540px] w-full mx-auto my-auto py-4 flex flex-col items-start">
-            <div className="mb-3">
-              {activeAgent?.icon && activeAgent.icon !== 'notion-ai' ? (
-                <div className="w-11 h-11 rounded-full bg-[#F4F4F3] dark:bg-[#2A2A28] flex items-center justify-center text-[22px]">
-                  {activeAgent.icon}
-                </div>
-              ) : (
-                <NotionAiAvatar size={44} mood="idle" />
-              )}
-            </div>
-            <h2 className="text-[21px] sm:text-[22px] font-semibold tracking-[-0.015em] text-[#191919] dark:text-[#EBEBEB] mb-1">
-              {primaryScopedPage
-                ? `围绕「${primaryScopedPage.title.trim() || '当前页面'}」提问`
-                : isDialogueAgent
-                ? '想聊点什么，或一起读哪本书？'
-                : '今天有什么可以帮你？'}
-            </h2>
-            <p className="text-[14px] text-[#787774] dark:text-[#9B9A97] mb-5">
-              {primaryScopedPage
-                ? '可直接总结、改写、扩写或将生成内容一键写回页面。'
-                : isDialogueAgent
-                ? '只聊天；需要时把内容存成新笔记，不会改已有页面。'
-                : '可以搜索、新建、修改和整理你的所有页面。'}
-            </p>
-            {!hasConnectedProvider ? (
-              <div className="w-full p-4 rounded-2xl bg-[#F7F6F4] dark:bg-[#222220] border border-black/[0.06] dark:border-white/[0.07]">
-                <div className="text-[15.5px] font-semibold text-[#191919] dark:text-[#EBEBEB]">先连接一个 AI 服务</div>
-                <p className="mt-1 text-[13.5px] leading-[1.5] text-[#787774] dark:text-[#9B9A97]">
-                  在设置里填入任意一家服务（如 DeepSeek、OpenAI）的 API Key，就可以开始对话。
-                </p>
-                {onOpenSettings && (
-                  <button
-                    type="button"
-                    onClick={onOpenSettings}
-                    className="notion-press mt-3 h-9 px-4 rounded-full bg-[#2383E2] text-white text-[14px] font-medium"
-                  >
-                    去设置
-                  </button>
-                )}
-              </div>
-            ) : (
-            <div className="w-full space-y-1.5">
-              {starterPrompts.map((item) => (
-                <button
-                  key={item.label}
-                  type="button"
-                  data-glass-press="subtle"
-                  onClick={() => {
-                    draftTouched.current = true;
-                    setInput(item.prompt);
-                    requestAnimationFrame(() => textareaRef.current?.focus());
-                  }}
-                  className="notion-row w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#F7F6F4] dark:bg-[#222220] border border-black/[0.045] dark:border-white/[0.06] hover:bg-black/[0.045] dark:hover:bg-white/[0.075] flex items-center gap-2.5 text-left text-[14.5px] text-[#262624] dark:text-[#E3E3E0]"
-                >
-                  <span className="shrink-0">{item.icon}</span>
-                  <span className="truncate">{item.label}</span>
-                </button>
-              ))}
-            </div>
-            )}
-          </div>
+          /* Pure serene whitespace when empty; the centered Muse avatar + composer stage floats cleanly above */
+          <div className="flex-1" aria-hidden="true" />
         ) : (
           <div ref={messageContentRef} className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
             {messageWindow.hiddenCount > 0 && (
@@ -1529,8 +1474,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         )}
       </main>
 
-      {/* Error banner above floating composer (z-30 so the composer dock never covers it) */}
-      {errorBanner && (
+      {/* Error banner above floating composer when thread has messages */}
+      {errorBanner && !isBlank && (
         <div
           role="alert"
           style={{ bottom: 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 4px)' }}
@@ -1562,18 +1507,66 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </div>
       )}
 
-      {/* Adaptive Dual-State Floating Liquid Glass Composer */}
+      {/* Adaptive Composer: Muse-style centered stage (avatar directly above composer) when blank; floating bottom dock once conversation starts */}
       <div
         ref={composerDockRef}
         data-glass-skip=""
-        className="notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 px-3.5 sm:px-5 pt-6"
-        style={{ paddingBottom: 'var(--dock-bottom)' }}
+        data-muse-stage={isBlank ? '' : undefined}
+        className={
+          isBlank
+            ? 'pointer-events-none absolute inset-0 z-10 flex flex-col items-center px-4 sm:px-6'
+            : 'notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 px-3.5 sm:px-5 pt-6'
+        }
+        style={
+          isBlank
+            ? {
+                paddingTop: compact ? '60px' : 'calc(var(--safe-top) + 64px)',
+                paddingBottom: 'calc(var(--dock-bottom) + 6vh)',
+              }
+            : { paddingBottom: 'var(--dock-bottom)' }
+        }
       >
         <div
+          className={
+            isBlank
+              ? 'my-auto w-full max-w-[660px] flex flex-col items-center'
+              : 'w-full'
+          }
+        >
+          {isBlank && (
+            <div className="notion-muse-avatar pointer-events-auto mb-6 sm:mb-7 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setShowAvatarSheet(true)}
+                aria-label="更换 AI 助手头像"
+                title="点击更换 AI 助手头像"
+                className="group inline-flex items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-[#2383E2]"
+              >
+                <AgentAvatarBadge
+                  icon={activeAgent?.icon}
+                  size={compact ? 68 : 76}
+                  mood="idle"
+                  interactive
+                  className="shrink-0"
+                />
+              </button>
+            </div>
+          )}
+
+        <div
           data-expanded={composerExpanded ? '' : undefined}
+          data-muse-blank={isBlank ? '' : undefined}
           data-glass-static=""
           data-ui-composer
-          className="notion-glass notion-composer pointer-events-auto max-w-[720px] mx-auto"
+          onClick={(e) => {
+            const target = e.target as Element | null;
+            if (!target?.closest('button, a, input, textarea')) {
+              focusComposer();
+            }
+          }}
+          className={`notion-glass notion-composer pointer-events-auto w-full mx-auto cursor-text ${
+            isBlank ? 'max-w-[660px]' : 'max-w-[720px]'
+          }`}
         >
           {/* Removable Context Scope & Attachments Row */}
           {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0 || uploadingCount > 0) && (
@@ -1667,7 +1660,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             value={input}
             rows={1}
             placeholder={
-              isDialogueAgent
+              isBlank
+                ? ''
+                : isDialogueAgent
                 ? composerExpanded
                   ? '自由探讨、一起读书，或让我存成笔记'
                   : '继续探讨…'
@@ -1761,6 +1756,39 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Inline error banner directly beneath centered Muse composer when blank */}
+        {errorBanner && isBlank && (
+          <div
+            role="alert"
+            className="pointer-events-auto mt-3 w-full max-w-[660px] px-3.5 py-2.5 rounded-xl bg-red-500/12 backdrop-blur-md border border-red-500/25 text-red-500 text-[13.5px] flex items-center justify-between gap-2"
+          >
+            <span className="min-w-0 line-clamp-2 break-words">{errorBanner}</span>
+            <div className="shrink-0 flex items-center gap-2">
+              {onOpenSettings && (isSettingsError(errorBanner) || /连接一个 AI 服务/.test(errorBanner)) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorBanner(null);
+                    onOpenSettings();
+                  }}
+                  className="font-medium text-[#2383E2]"
+                >
+                  去设置
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                aria-label="关闭错误提示"
+                className="shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+        </div>
       </div>
 
       {/* Chat Overflow Menu (···) */}
@@ -1840,7 +1868,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >
                 <span className="w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-                  {ag.icon === 'notion-ai' ? <NotionAiAvatar size={26} /> : ag.icon}
+                  <AgentAvatarBadge icon={ag.icon} size={28} />
                 </span>
                 <div className="flex-1 min-w-0">
                   <div className="text-[15px] font-medium truncate">{ag.name}</div>
@@ -1852,8 +1880,36 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </button>
             );
           })}
+
+          <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.07]" />
+          <button
+            type="button"
+            onClick={() => {
+              setShowAgentSheet(false);
+              setShowAvatarSheet(true);
+            }}
+            className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+          >
+            <span className="w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
+              <NotionAiAvatar avatar={effectiveAiAvatar} size={28} />
+            </span>
+            <div className="flex-1 min-w-0">
+              <div className="text-[15px] font-medium truncate">更换 AI 助手头像</div>
+              <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">
+                当前：{getAiAvatarMeta(effectiveAiAvatar).name} · 9 款灵动形象可选
+              </div>
+            </div>
+          </button>
         </div>
       </ActionSheet>
+
+      {/* Quick AI Avatar Picker Sheet */}
+      <AiAvatarPickerSheet
+        open={showAvatarSheet}
+        value={effectiveAiAvatar}
+        onSelect={handleSelectAiAvatar}
+        onClose={() => setShowAvatarSheet(false)}
+      />
 
       {/* Model sheet: only services that are connected (have a key) are listed. */}
       <ActionSheet

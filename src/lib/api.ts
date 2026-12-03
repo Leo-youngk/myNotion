@@ -1,6 +1,7 @@
 import type {
   AgentCapabilityProfile,
   AgentRunEvent,
+  AiAvatarId,
   AiRunOrigin,
   AiRunSnapshot,
   AttachmentRecord,
@@ -55,49 +56,69 @@ async function requestJson<T>(
   init?: RequestInit & { timeoutMs?: number }
 ): Promise<T> {
   const { timeoutMs = 15000, signal: externalSignal, ...rest } = init || {};
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const method = (rest.method || 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' ? 2 : 1;
 
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        window.clearTimeout(timer);
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const res = await fetch(url, {
+        ...rest,
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(rest.headers || {}),
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if ((res.status === 401 || res.status === 503) && data.authRequired) {
+        window.dispatchEvent(new CustomEvent('mynotion:auth-required'));
+        throw new ApiError('需要访问码', 401);
+      }
+      if (res.status === 409 && data.currentPage) {
+        throw new ApiConflictError(data.error || '版本冲突', data.currentPage as PageWithBlocks);
+      }
+      if (!res.ok) {
+        const retryableStatus = res.status === 502 || res.status === 503 || res.status === 504;
+        if (retryableStatus && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
+          await new Promise((r) => window.setTimeout(r, 240));
+          continue;
+        }
+        throw new ApiError(data.error || `请求失败 (${res.status})`, res.status);
+      }
+      return data as T;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (externalSignal?.aborted) throw err;
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((r) => window.setTimeout(r, 240));
+          continue;
+        }
+        throw new Error('网络请求超时，请检查连接后重试');
+      }
+      const isTransientNetwork = err instanceof TypeError && attempt + 1 < maxAttempts && !externalSignal?.aborted;
+      if (isTransientNetwork) {
+        await new Promise((r) => window.setTimeout(r, 240));
+        continue;
+      }
+      throw err;
+    } finally {
       window.clearTimeout(timer);
-      throw new DOMException('Aborted', 'AbortError');
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
-
-  try {
-    const res = await fetch(url, {
-      ...rest,
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(rest.headers || {}),
-      },
-    });
-    const data = await res.json().catch(() => ({}));
-    if ((res.status === 401 || res.status === 503) && data.authRequired) {
-      window.dispatchEvent(new CustomEvent('mynotion:auth-required'));
-      throw new ApiError('需要访问码', 401);
-    }
-    if (res.status === 409 && data.currentPage) {
-      throw new ApiConflictError(data.error || '版本冲突', data.currentPage as PageWithBlocks);
-    }
-    if (!res.ok) {
-      throw new ApiError(data.error || `请求失败 (${res.status})`, res.status);
-    }
-    return data as T;
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      if (externalSignal?.aborted) throw err;
-      throw new Error('网络请求超时，请检查连接后重试');
-    }
-    throw err;
-  } finally {
-    window.clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
-  }
+  throw new Error('网络请求失败，请稍后重试');
 }
 
 export const api = {
@@ -113,8 +134,8 @@ export const api = {
   getWorkspaceEvents: (after: number) => requestJson<{ cursor: number; reset: boolean; events: import('../types/workspace').WorkspaceEvent[] }>('/api/workspace/events?after=' + after),
   getBootstrap: () => requestJson<BootstrapPayload>('/api/bootstrap'),
 
-  updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string; fastModelRef?: string }) =>
-    requestJson<{ theme: ThemePreference; defaultModelRef: string; fastModelRef: string }>('/api/settings', {
+  updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string; fastModelRef?: string; aiAvatar?: AiAvatarId }) =>
+    requestJson<{ theme: ThemePreference; defaultModelRef: string; fastModelRef: string; aiAvatar: AiAvatarId }>('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),

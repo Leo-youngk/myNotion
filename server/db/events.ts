@@ -1,4 +1,5 @@
 import type { WorkspaceChange, WorkspaceEvent } from '../../src/types/workspace';
+import { normalizeAiAvatarId } from '../../src/lib/aiAvatar';
 import type { WorkspaceDatabase } from './seed';
 
 export type WorkspaceField = keyof WorkspaceDatabase;
@@ -66,9 +67,12 @@ export class WorkspaceEvents {
       diff('attachment:', db.attachments.map(({ id, parseStatus, parseError }) => ({ id, parseStatus, parseError })),
         ({ id }) => ({ type: 'attachment.updated', entityId: id }), ({ id }) => ({ type: 'attachment.updated', entityId: id }));
     }
-    if (fields.has('theme') || fields.has('defaultModelRef') || fields.has('fastModelRef')) {
+    if (fields.has('theme') || fields.has('defaultModelRef') || fields.has('fastModelRef') || fields.has('aiAvatar')) {
       changes.push({ type: 'settings.updated', entityId: 'workspace', settings: {
-        theme: db.theme, defaultModelRef: db.defaultModelRef, fastModelRef: db.fastModelRef || '',
+        theme: db.theme,
+        defaultModelRef: db.defaultModelRef,
+        fastModelRef: db.fastModelRef || '',
+        aiAvatar: normalizeAiAvatarId(db.aiAvatar),
       } });
     }
     if (fields.has('recent')) {

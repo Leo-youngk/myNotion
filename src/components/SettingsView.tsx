@@ -15,7 +15,8 @@ import {
   Upload,
   Sparkles,
 } from 'lucide-react';
-import type { ImportPreviewItem, Page, ProviderMetadata, ThemePreference } from '../types/workspace';
+import type { AiAvatarId, ImportPreviewItem, Page, ProviderMetadata, ThemePreference } from '../types/workspace';
+import { getAiAvatarMeta } from '../lib/aiAvatar';
 import { recoverableDrafts, type LocalDraft } from '../lib/offlineSync';
 import { blocksToMarkdown } from '../lib/workspaceLogic';
 import { api } from '../lib/api';
@@ -31,10 +32,11 @@ import {
 import { describeModelChoice, providerDisplayName } from '../lib/providerDisplay';
 import { displayTitle } from '../lib/pageTitle';
 import { ActionSheet } from './ActionSheet';
+import { NotionAiAvatar } from './NotionIcons';
 import { SettingsGroup, SettingsPage, SettingsRow } from './settings/ui';
 import { SettingsStack, type StackScreen } from './settings/SettingsStack';
 import { AiServiceAdvancedPage, AiServiceDetailPage, AiServicesListPage, ModelPickerPage } from './settings/AiPages';
-import { FontPage, FontSizePage, ThemePage, themeLabel } from './settings/AppearancePages';
+import { AiAvatarPage, FontPage, FontSizePage, ThemePage, themeLabel } from './settings/AppearancePages';
 import { DraftsPage, TrashPage } from './settings/DataPages';
 import { AboutAdvancedPage, AboutPage, InstallPage, TipsPage } from './settings/MorePages';
 
@@ -44,6 +46,7 @@ export const SHOW_AI_USAGE_EVENT = 'mynotion:show-ai-usage';
 
 interface SettingsViewProps {
   theme: ThemePreference;
+  aiAvatar: AiAvatarId;
   defaultModelRef: string;
   fastModelRef: string;
   providers: ProviderMetadata[];
@@ -54,6 +57,7 @@ interface SettingsViewProps {
   onLogout: () => Promise<void>;
   onProvidersChanged: (providers: ProviderMetadata[]) => void;
   onChangeTheme: (theme: ThemePreference) => void;
+  onChangeAiAvatar: (avatar: AiAvatarId) => void;
   onChangeDefaultModel: (modelRef: string) => void;
   onChangeFastModel: (modelRef: string) => void;
   onRestorePage: (pageId: string) => void;
@@ -68,6 +72,7 @@ type Route =
   | { kind: 'ai-services' }
   | { kind: 'ai-service'; id: string }
   | { kind: 'ai-service-advanced'; id: string }
+  | { kind: 'ai-avatar' }
   | { kind: 'chat-model' }
   | { kind: 'writing-model' }
   | { kind: 'theme' }
@@ -97,6 +102,7 @@ const rowIcon = (Icon: React.ComponentType<{ className?: string; strokeWidth?: n
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   theme,
+  aiAvatar,
   defaultModelRef,
   fastModelRef,
   providers,
@@ -107,6 +113,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onLogout,
   onProvidersChanged,
   onChangeTheme,
+  onChangeAiAvatar,
   onChangeDefaultModel,
   onChangeFastModel,
   onRestorePage,
@@ -323,6 +330,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       case 'ai-service-advanced':
         return '高级';
+      case 'ai-avatar':
+        return 'AI 助手头像';
       case 'chat-model':
         return '对话默认模型';
       case 'writing-model':
@@ -387,6 +396,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         );
       }
+      case 'ai-avatar':
+        return <AiAvatarPage value={aiAvatar} onBack={pop} onChange={onChangeAiAvatar} />;
       case 'chat-model':
         return (
           <ModelPickerPage
@@ -467,6 +478,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const root = (
     <SettingsPage title="设置" onBack={onClose} largeTitle>
       <SettingsGroup header="AI" inset="icon" footer="写作助手用于编辑器里的空格、“/AI”和选中文字改写。">
+        <SettingsRow
+          icon={<NotionAiAvatar avatar={aiAvatar} size={23} />}
+          label="AI 助手头像"
+          detail={getAiAvatarMeta(aiAvatar).name}
+          chevron
+          onClick={() => push({ kind: 'ai-avatar' })}
+        />
         <SettingsRow
           icon={rowIcon(Sparkles)}
           label="AI 服务"

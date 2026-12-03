@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   AgentCapabilityProfile,
+  AiAvatarId,
   AttachmentRecord,
   AiRunSnapshot,
   WorkspaceEvent,
@@ -21,6 +22,7 @@ import type {
   ThemePreference,
   ToolReceipt,
 } from '../../src/types/workspace';
+import { isAiAvatarId, normalizeAiAvatarId } from '../../src/lib/aiAvatar';
 import {
   applyBlockOperations,
   cloneBlocksWithFreshIds,
@@ -370,6 +372,7 @@ export class WorkspaceStore {
       theme: cloned.theme === 'light' || cloned.theme === 'dark' || cloned.theme === 'system' ? cloned.theme : previous.theme,
       defaultModelRef: typeof cloned.defaultModelRef === 'string' ? cloned.defaultModelRef : previous.defaultModelRef,
       fastModelRef: typeof cloned.fastModelRef === 'string' ? cloned.fastModelRef : previous.fastModelRef,
+      aiAvatar: isAiAvatarId(cloned.aiAvatar) ? cloned.aiAvatar : normalizeAiAvatarId(previous.aiAvatar),
       pages,
       blocks,
       revisions,
@@ -426,6 +429,17 @@ export class WorkspaceStore {
     this.db.fastModelRef = modelRef;
     this.persist('fastModelRef');
     return modelRef;
+  }
+
+  getAiAvatar(): AiAvatarId {
+    return normalizeAiAvatarId(this.db.aiAvatar);
+  }
+
+  setAiAvatar(avatar: AiAvatarId): AiAvatarId {
+    const normalized = normalizeAiAvatarId(avatar);
+    this.db.aiAvatar = normalized;
+    this.persist('aiAvatar');
+    return normalized;
   }
 
   // ---- Recent Tracking ----

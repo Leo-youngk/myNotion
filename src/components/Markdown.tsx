@@ -25,9 +25,11 @@ import { splitMarkdownBlocks } from '../lib/markdownBlocks';
 import {
   formatCodeLanguage,
   parseCalloutHeader,
+  selectMarkdownPluginTier,
   stabilizeStreamingMarkdown,
   tableRowsToTsv,
   type CalloutKind,
+  type MarkdownPluginTier,
 } from '../lib/markdownEnhance';
 import { NotionPageIcon } from './NotionIcons';
 
@@ -45,12 +47,29 @@ interface StreamingMarkdownProps extends MarkdownProps {
   streaming?: boolean;
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath];
-const REHYPE_PLUGINS = [
+const REMARK_PLAIN = [remarkGfm];
+const REMARK_MATH = [remarkGfm, remarkMath];
+const REHYPE_PLAIN: readonly unknown[] = [];
+const REHYPE_CODE = [
   // Disable highlightAuto (detect: false) to eliminate O(35 grammars) CPU spikes & language flicker on unlabeled blocks.
   [rehypeHighlight, { detect: false, ignoreMissing: true }] as const,
-  [rehypeKatex, { strict: false, throwOnError: false }] as const,
 ];
+const REHYPE_MATH = [[rehypeKatex, { strict: false, throwOnError: false }] as const];
+const REHYPE_FULL = [...REHYPE_CODE, ...REHYPE_MATH];
+
+const REMARK_BY_TIER: Record<MarkdownPluginTier, typeof REMARK_PLAIN | typeof REMARK_MATH> = {
+  plain: REMARK_PLAIN,
+  code: REMARK_PLAIN,
+  math: REMARK_MATH,
+  full: REMARK_MATH,
+};
+
+const REHYPE_BY_TIER: Record<MarkdownPluginTier, readonly unknown[]> = {
+  plain: REHYPE_PLAIN,
+  code: REHYPE_CODE,
+  math: REHYPE_MATH,
+  full: REHYPE_FULL,
+};
 
 const COLLAPSE_LINE_THRESHOLD = 18;
 
@@ -618,14 +637,16 @@ const MarkdownFragment = memo(function MarkdownFragment({
   disableCodeCollapse?: boolean;
 }) {
   const components = useMarkdownComponents(onOpenPage, onInsert, disableCodeCollapse);
+  const processed = useMemo(() => preprocess(text), [text]);
+  const tier = selectMarkdownPluginTier(processed);
   const content = (
     <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
-      rehypePlugins={REHYPE_PLUGINS as unknown as React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']}
+      remarkPlugins={REMARK_BY_TIER[tier]}
+      rehypePlugins={REHYPE_BY_TIER[tier] as unknown as React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']}
       urlTransform={urlTransform}
       components={components}
     >
-      {preprocess(text)}
+      {processed}
     </ReactMarkdown>
   );
   if (wrapped) {

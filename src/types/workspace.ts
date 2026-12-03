@@ -1,3 +1,6 @@
+import type { AiAvatarId } from '../lib/aiAvatar';
+
+export type { AiAvatarId };
 export type ThemePreference = 'system' | 'dark' | 'light';
 
 export type BlockType =
@@ -276,6 +279,7 @@ export interface BootstrapPayload {
   providers: ProviderMetadata[];
   defaultModelRef: string;
   fastModelRef?: string;
+  aiAvatar?: AiAvatarId;
   eventCursor?: number;
 }
 
@@ -333,7 +337,7 @@ export type WorkspaceChange =
   | { seq: number; type: 'page.deleted' | 'thread.deleted' | 'agent.deleted' | 'attachment.updated'; entityId: string }
   | { seq: number; type: 'thread.updated'; entityId: string; thread: ChatThread }
   | { seq: number; type: 'agent.updated'; entityId: string; agent: PersonalAgent }
-  | { seq: number; type: 'settings.updated'; entityId: string; settings: Pick<BootstrapPayload, 'theme' | 'defaultModelRef' | 'fastModelRef'> }
+  | { seq: number; type: 'settings.updated'; entityId: string; settings: Pick<BootstrapPayload, 'theme' | 'defaultModelRef' | 'fastModelRef' | 'aiAvatar'> }
   | { seq: number; type: 'recent.updated'; entityId: string; recent: RecentItem[] }
   | { seq: number; type: 'block.created' | 'block.updated' | 'block.deleted'; entityId: string; pageId: string; revision: number };
 

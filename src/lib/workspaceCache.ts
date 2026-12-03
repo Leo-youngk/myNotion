@@ -134,6 +134,7 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
     prev.theme !== next.theme ||
     prev.defaultModelRef !== next.defaultModelRef ||
     prev.fastModelRef !== next.fastModelRef ||
+    prev.aiAvatar !== next.aiAvatar ||
     prev.pages.length !== next.pages.length ||
     prev.trashedPages.length !== next.trashedPages.length ||
     prev.threads.length !== next.threads.length ||

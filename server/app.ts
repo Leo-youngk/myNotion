@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type {
+  AiAvatarId,
   BlockOperation,
   BootstrapPayload,
   ContextScope,
@@ -14,6 +15,7 @@ import type {
   ThemePreference,
   ToolReceipt,
 } from '../src/types/workspace';
+import { isAiAvatarId } from '../src/lib/aiAvatar';
 import { buildImportPreview } from '../src/lib/workspaceLogic';
 import { PageUnavailableError, RevisionConflictError, WorkspacePersistenceError, type WorkspaceStore } from './db/store';
 import type { WorkspaceDatabase } from './db/seed';
@@ -239,6 +241,7 @@ export function createApiApp(deps: AppDeps): Hono {
       providers: getProvidersMetadata(providers.read()),
       defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), providers.read()),
       fastModelRef: store.getFastModelRef(),
+      aiAvatar: store.getAiAvatar(),
       eventCursor: store.eventsSince(0).cursor,
     };
     return c.json(payload);
@@ -250,18 +253,21 @@ export function createApiApp(deps: AppDeps): Hono {
   });
 
   app.patch('/api/settings', async (c) => {
-    const { theme, defaultModelRef, fastModelRef } = (await c.req.json().catch(() => ({}))) as {
+    const { theme, defaultModelRef, fastModelRef, aiAvatar } = (await c.req.json().catch(() => ({}))) as {
       theme?: ThemePreference;
       defaultModelRef?: string;
       fastModelRef?: string;
+      aiAvatar?: AiAvatarId;
     };
     if (theme && ['system', 'dark', 'light'].includes(theme)) store.setTheme(theme);
     if (typeof defaultModelRef === 'string' && (defaultModelRef === '' || resolveModelRef(defaultModelRef))) store.setDefaultModelRef(defaultModelRef);
     if (typeof fastModelRef === 'string' && (fastModelRef === '' || resolveModelRef(fastModelRef))) store.setFastModelRef(fastModelRef);
+    if (isAiAvatarId(aiAvatar)) store.setAiAvatar(aiAvatar);
     return c.json({
       theme: store.getTheme(),
       defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), providers.read()),
       fastModelRef: store.getFastModelRef(),
+      aiAvatar: store.getAiAvatar(),
     });
   });
 
@@ -275,7 +281,11 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/pages/:id', (c) => {
     const page = store.getPage(c.req.param('id'));
     if (!page) return c.json({ error: '页面不存在' }, 404);
-    c.header('ETag', `"page-${page.id}-r${page.revision}"`);
+    const etag = `"page-${page.id}-r${page.revision}"`;
+    c.header('ETag', etag);
+    if (c.req.header('If-None-Match') === etag) {
+      return c.body(null, 304);
+    }
     return c.json(page);
   });
 

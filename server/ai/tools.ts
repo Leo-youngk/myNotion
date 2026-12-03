@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { type FunctionDeclaration } from '@google/genai';
 import type { AgentCapabilityProfile, Block, BlockInput, BlockOperation, ClientAction, ContextScope, PageWithBlocks, ToolChoiceOption, ToolReceipt } from '../../src/types/workspace';
+import { AI_AVATAR_IDS, isAiAvatarId } from '../../src/lib/aiAvatar';
 import { applyBlockOperations, blocksToMarkdown, buildImportPreview, extractBacklinkIds, extractBlockPlainText, isValidBlockType } from '../../src/lib/workspaceLogic';
 import { RevisionConflictError, type WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
@@ -131,8 +132,8 @@ export const workspaceTools = [
   declare('attachment_references', '查询附件被哪些页面内容块或对话引用。', object({ attachment_id: id }, ['attachment_id'])),
   declare('insert_attachment', '将已上传附件作为正确类型的块插到指定页面。', object({ attachment_id: id, page_id: id, base_revision: revision, after_block_id: id }, ['attachment_id', 'page_id', 'base_revision']), 'write'),
   declare('delete_attachment', '移除未被引用的指定附件。', object({ attachment_id: id }, ['attachment_id']), 'delete_attachment'),
-  declare('get_settings', '读取主题和默认模型等非敏感设置。', object({})),
-  declare('update_settings', '按用户要求修改主题、默认模型、编辑器模型或当前对话模型。', object({ theme: { type: 'string', enum: ['system', 'light', 'dark'] }, default_model: string('provider:model'), editor_model: string('provider:model 或空字符串'), current_model: string('provider:model') }), 'settings'),
+  declare('get_settings', '读取主题、AI 助手头像和默认模型等非敏感设置。', object({})),
+  declare('update_settings', '按用户要求修改主题、AI 助手头像、默认模型、编辑器模型或当前对话模型。', object({ theme: { type: 'string', enum: ['system', 'light', 'dark'] }, ai_avatar: { type: 'string', enum: [...AI_AVATAR_IDS] }, default_model: string('provider:model'), editor_model: string('provider:model 或空字符串'), current_model: string('provider:model') }), 'settings'),
   declare('import_markdown', '把用户提供的文件正文导入工作区。可以读取已上传的 txt 或 Markdown。', object({ parent_id: id, attachment_ids: array(id), files: array(object({ name: title, content: string('Markdown 正文') }, ['name', 'content'])) }), 'write'),
   declare('export_workspace', '创建包含工作区内容与附件的本地备份下载。', object({}), 'export'),
   declare('export_page', '导出指定页面为 Markdown。', object({ page_id: id }, ['page_id']), 'export'),
@@ -878,7 +879,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       return success('已移除附件，原文件将后台清理', { attachment_id: attachment.id });
     }
     case 'get_settings':
-      return success('读取应用设置', { theme: store.getTheme(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
+      return success('读取应用设置', { theme: store.getTheme(), ai_avatar: store.getAiAvatar(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
     case 'update_settings': {
       if (typeof args.default_model === 'string' && args.default_model !== '' && !resolveModelRef(args.default_model)) {
         throw new Error('无效的默认模型标识 ' + args.default_model);
@@ -890,10 +891,11 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         throw new Error('无效的当前对话模型标识 ' + args.current_model);
       }
       if (args.theme === 'system' || args.theme === 'light' || args.theme === 'dark') store.setTheme(args.theme);
+      if (isAiAvatarId(args.ai_avatar)) store.setAiAvatar(args.ai_avatar);
       if (typeof args.default_model === 'string') store.setDefaultModelRef(args.default_model);
       if (typeof args.editor_model === 'string') store.setFastModelRef(args.editor_model);
       if (context.threadId && typeof args.current_model === 'string' && args.current_model !== '') store.updateThread(context.threadId, { modelRef: args.current_model });
-      return success('已更新指定应用设置', { theme: store.getTheme(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
+      return success('已更新指定应用设置', { theme: store.getTheme(), ai_avatar: store.getAiAvatar(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
     }
     case 'import_markdown': {
       const files = args.files ? records(args.files, 30).map((item) => ({ name: value(item, 'name'), content: String(item.content ?? '') })) : [];

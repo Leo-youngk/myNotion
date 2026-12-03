@@ -709,27 +709,193 @@
   }
 }
 
-/* Subtle animated Notion AI face micro-expressions */
-@keyframes notion-eyes-glance {
-  0%, 100% { transform: translate(0px, 0px); }
-  25% { transform: translate(-1.2px, -0.6px); }
-  55% { transform: translate(1.2px, -0.4px); }
-  80% { transform: translate(0.3px, 0.3px); }
+/* Living Muse / GPT Dot-inspired GPU-composited animations for the 9 AI companion avatars */
+.mn-avatar {
+  overflow: visible;
+  transform-origin: center;
 }
 
-@keyframes notion-eyes-scan {
-  0%, 100% { transform: translate(-1.4px, 0px); }
-  50% { transform: translate(1.4px, 0px); }
+.mn-avatar .mn-av-body,
+.mn-avatar .mn-av-eyes,
+.mn-avatar .mn-av-eye,
+.mn-avatar .mn-av-pupil,
+.mn-avatar .mn-av-smile-eye,
+.mn-avatar .mn-av-ticks,
+.mn-avatar .mn-av-tick-1,
+.mn-avatar .mn-av-tick-2,
+.mn-avatar .mn-av-tick-3,
+.mn-avatar .mn-av-star-1,
+.mn-avatar .mn-av-star-2,
+.mn-avatar .mn-av-antenna,
+.mn-avatar .mn-av-orbit,
+.mn-avatar .mn-av-back-block,
+.mn-avatar .mn-av-front-block,
+.mn-avatar .mn-av-hat,
+.mn-avatar .mn-av-petals,
+.mn-avatar .mn-av-halo,
+.mn-avatar .mn-av-halo-outer {
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
-@keyframes notion-brow-lift {
+.mn-avatar .mn-av-antenna {
+  transform-origin: 50% 100%;
+}
+
+.mn-avatar-interactive {
+  transition: transform 240ms cubic-bezier(0.22, 1.4, 0.36, 1);
+}
+
+.mn-avatar-interactive:hover {
+  transform: scale(1.07);
+}
+
+.mn-avatar-interactive:active {
+  transform: scale(0.92);
+}
+
+/* Organic idle breathing + weightless float */
+@keyframes mn-av-idle-float {
+  0%, 100% { transform: translateY(0px) scale(1); }
+  50% { transform: translateY(-2.4px) scale(1.022); }
+}
+
+@keyframes mn-av-ghost-glide {
+  0%, 100% { transform: translate(0px, 0px) rotate(0deg); }
+  35% { transform: translate(1.5px, -3.2px) rotate(2.2deg); }
+  70% { transform: translate(-1.2px, -1.4px) rotate(-1.8deg); }
+}
+
+@keyframes mn-av-cat-peek {
   0%, 100% { transform: translateY(0px); }
-  40% { transform: translateY(-1px); }
+  50% { transform: translateY(-2.8px); }
 }
 
-@keyframes notion-avatar-breathe {
+/* Natural occasional blink (crisp 140ms dip every ~5.2s, never frantic) */
+@keyframes mn-av-blink {
+  0%, 45%, 49.5%, 100% { transform: scaleY(1); }
+  47.2% { transform: scaleY(0.12); }
+}
+
+/* Subtle curious idle eye drift */
+@keyframes mn-av-idle-glance {
+  0%, 100% { transform: translate(0px, 0px); }
+  22% { transform: translate(1.6px, -0.6px); }
+  48% { transform: translate(0px, 0px); }
+  72% { transform: translate(-1.5px, 0.4px); }
+  88% { transform: translate(0px, 0px); }
+}
+
+/* Cat pupils tracking the stars above */
+@keyframes mn-av-pupil-track {
+  0%, 100% { transform: translate(0px, 0px); }
+  30% { transform: translate(1.8px, -1.4px); }
+  62% { transform: translate(-2px, -1.5px); }
+  85% { transform: translate(0.7px, 0.5px); }
+}
+
+/* Radiating Muse-like spark ticks */
+@keyframes mn-av-tick-pop {
+  0%, 70%, 100% { opacity: 0.9; transform: translate(0px, 0px) scale(1); }
+  82% { opacity: 1; transform: translate(1.8px, -2px) scale(1.18); }
+}
+
+/* 4-point star twinkle */
+@keyframes mn-av-star-twinkle {
+  0%, 100% { opacity: 0.86; transform: scale(1) rotate(0deg); }
+  50% { opacity: 1; transform: scale(1.18) rotate(12deg); }
+}
+
+/* Robot antenna gentle signal sway */
+@keyframes mn-av-antenna-sway {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-7deg); }
+  75% { transform: rotate(7deg); }
+}
+
+/* Planet orbital ring rock */
+@keyframes mn-av-orbit-rock {
+  0%, 100% { transform: rotate(0deg) scaleX(1); }
+  50% { transform: rotate(-6.5deg) scaleX(1.035); }
+}
+
+/* Layered Notion blocks subtle parallax */
+@keyframes mn-av-back-drift {
+  0%, 100% { transform: translate(0px, 0px); }
+  50% { transform: translate(-2.2px, -2.2px); }
+}
+
+@keyframes mn-av-front-drift {
+  0%, 100% { transform: translate(0px, 0px); }
+  50% { transform: translate(1.6px, 1.6px); }
+}
+
+/* Artist beret playful tip */
+@keyframes mn-av-hat-tip {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  50% { transform: translateY(-2.8px) rotate(-4deg); }
+}
+
+/* Flower gentle bloom-sway */
+@keyframes mn-av-flower-bloom {
+  0%, 100% { transform: rotate(0deg) scale(1); }
+  50% { transform: rotate(5deg) scale(1.035); }
+}
+
+/* Active Muse / GPT Dot breathing aura & energetic thinking/searching/writing states */
+@keyframes mn-av-dot-breathe {
   0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.035); }
+  50% { transform: scale(1.065); }
+}
+
+@keyframes mn-av-halo-pulse {
+  0%, 100% { opacity: 0.4; transform: scale(1.01); }
+  50% { opacity: 0.95; transform: scale(1.08); }
+}
+
+@keyframes mn-av-halo-ripple {
+  0% { opacity: 0.65; transform: scale(1.01); }
+  100% { opacity: 0; transform: scale(1.22); }
+}
+
+@keyframes mn-av-think-bob {
+  0%, 100% { transform: translateY(0px) rotate(0deg) scale(1, 1); }
+  28% { transform: translateY(-4.2px) rotate(-3.5deg) scale(0.96, 1.05); }
+  62% { transform: translateY(-1.2px) rotate(3.2deg) scale(1.04, 0.96); }
+}
+
+@keyframes mn-av-search-lean {
+  0%, 100% { transform: translateX(-2.2px) rotate(-2.8deg); }
+  50% { transform: translateX(2.2px) rotate(2.8deg); }
+}
+
+@keyframes mn-av-write-cadence {
+  0%, 100% { transform: translateY(0px) scale(1, 1); }
+  25% { transform: translateY(-3.2px) scale(0.97, 1.04); }
+  50% { transform: translateY(0.8px) scale(1.035, 0.965); }
+  75% { transform: translateY(-2.2px) scale(0.985, 1.025); }
+}
+
+@keyframes mn-av-eyes-think {
+  0%, 100% { transform: translate(0px, -1.2px); }
+  28% { transform: translate(-3px, -2.4px); }
+  60% { transform: translate(3px, -2px); }
+  84% { transform: translate(0.8px, 0.6px); }
+}
+
+@keyframes mn-av-eyes-scan {
+  0%, 100% { transform: translate(-4px, 0px); }
+  50% { transform: translate(4px, 0px); }
+}
+
+@keyframes mn-av-eyes-write {
+  0%, 100% { transform: translate(-1.8px, 0.8px); }
+  50% { transform: translate(2.2px, -0.4px); }
+}
+
+@keyframes mn-av-tick-wave {
+  0%, 100% { opacity: 0.35; transform: translate(0px, 0px) scale(0.84); }
+  50% { opacity: 1; transform: translate(2.8px, -2.8px) scale(1.24); }
 }
 
 @keyframes notion-caret-pulse {
@@ -738,27 +904,167 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .notion-ai-thinking {
-    animation: notion-avatar-breathe 2.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  /* Per-avatar natural phase offsets so the 3x3 companion grid moves organically, never in lockstep */
+  .mn-avatar-kind-cloud { --av-phase: -0.4s; }
+  .mn-avatar-kind-note { --av-phase: -1.7s; }
+  .mn-avatar-kind-cat { --av-phase: -3.1s; }
+  .mn-avatar-kind-bot { --av-phase: -0.9s; }
+  .mn-avatar-kind-planet { --av-phase: -2.4s; }
+  .mn-avatar-kind-ghost { --av-phase: -3.9s; }
+  .mn-avatar-kind-blocks { --av-phase: -1.3s; }
+  .mn-avatar-kind-beret { --av-phase: -2.8s; }
+  .mn-avatar-kind-flower { --av-phase: -4.2s; }
+
+  /* Living idle choreography (calm, organic, low-power GPU transform/opacity) */
+  .mn-avatar-idle .mn-av-float {
+    animation: mn-av-idle-float 3.8s cubic-bezier(0.37, 0, 0.63, 1) var(--av-phase, 0s) infinite;
   }
-  .notion-ai-thinking .notion-ai-eyes {
-    animation: notion-eyes-glance 2.6s ease-in-out infinite;
+  .mn-avatar-idle .mn-av-ghost-float {
+    animation: mn-av-ghost-glide 4.2s cubic-bezier(0.37, 0, 0.63, 1) var(--av-phase, 0s) infinite;
   }
-  .notion-ai-thinking .notion-ai-brows {
-    animation: notion-brow-lift 2.6s ease-in-out infinite;
+  .mn-avatar-idle .mn-av-peek {
+    animation: mn-av-cat-peek 4.4s cubic-bezier(0.37, 0, 0.63, 1) var(--av-phase, 0s) infinite;
   }
-  .notion-ai-searching {
-    animation: notion-avatar-breathe 1.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  .mn-avatar-idle .mn-av-eye {
+    animation: mn-av-blink 5.2s ease-in-out var(--av-phase, 0s) infinite;
   }
-  .notion-ai-searching .notion-ai-eyes {
-    animation: notion-eyes-scan 1.4s ease-in-out infinite;
+  .mn-avatar-idle .mn-av-eyes {
+    animation: mn-av-idle-glance 6.4s ease-in-out var(--av-phase, 0s) infinite;
   }
-  .notion-ai-searching .notion-ai-brows {
-    animation: notion-brow-lift 1.4s ease-in-out infinite;
+  .mn-avatar-idle .mn-av-pupil {
+    animation: mn-av-pupil-track 5.2s ease-in-out var(--av-phase, 0s) infinite;
   }
-  .notion-ai-writing {
-    animation: notion-avatar-breathe 2s ease-in-out infinite;
+  .mn-avatar-idle .mn-av-tick-1 {
+    animation: mn-av-tick-pop 4.4s ease-in-out var(--av-phase, 0s) infinite;
   }
+  .mn-avatar-idle .mn-av-tick-2 {
+    animation: mn-av-tick-pop 4.4s ease-in-out calc(var(--av-phase, 0s) + 0.22s) infinite;
+  }
+  .mn-avatar-idle .mn-av-tick-3 {
+    animation: mn-av-tick-pop 4.4s ease-in-out calc(var(--av-phase, 0s) + 0.44s) infinite;
+  }
+  .mn-avatar-idle .mn-av-star-1 {
+    animation: mn-av-star-twinkle 3.4s ease-in-out var(--av-phase, 0s) infinite;
+  }
+  .mn-avatar-idle .mn-av-star-2 {
+    animation: mn-av-star-twinkle 3.4s ease-in-out calc(var(--av-phase, 0s) + 1.4s) infinite;
+  }
+  .mn-avatar-idle .mn-av-antenna {
+    animation: mn-av-antenna-sway 4.2s ease-in-out var(--av-phase, 0s) infinite;
+  }
+  .mn-avatar-idle .mn-av-orbit {
+    animation: mn-av-orbit-rock 4.6s ease-in-out var(--av-phase, 0s) infinite;
+  }
+  .mn-avatar-idle .mn-av-back-block {
+    animation: mn-av-back-drift 4s ease-in-out var(--av-phase, 0s) infinite;
+  }
+  .mn-avatar-idle .mn-av-front-block {
+    animation: mn-av-front-drift 4s ease-in-out var(--av-phase, 0s) infinite;
+  }
+  .mn-avatar-idle .mn-av-hat {
+    animation: mn-av-hat-tip 4.2s ease-in-out var(--av-phase, 0s) infinite;
+  }
+  .mn-avatar-idle .mn-av-petals {
+    animation: mn-av-flower-bloom 4.8s ease-in-out var(--av-phase, 0s) infinite;
+  }
+
+  /* Active moods: thinking, searching, writing (Muse / GPT Dot pulse + expressive motion) */
+  .mn-avatar-thinking {
+    animation: mn-av-dot-breathe 1.9s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  }
+  .mn-avatar-searching {
+    animation: mn-av-dot-breathe 1.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  }
+  .mn-avatar-writing {
+    animation: mn-av-dot-breathe 1.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  }
+  .mn-avatar-thinking .mn-av-halo,
+  .mn-avatar-searching .mn-av-halo,
+  .mn-avatar-writing .mn-av-halo {
+    animation: mn-av-halo-pulse 1.5s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-halo-outer,
+  .mn-avatar-searching .mn-av-halo-outer,
+  .mn-avatar-writing .mn-av-halo-outer {
+    animation: mn-av-halo-ripple 1.7s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+  }
+  .mn-avatar-thinking .mn-av-body {
+    animation: mn-av-think-bob 1.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  }
+  .mn-avatar-searching .mn-av-body {
+    animation: mn-av-search-lean 1.15s ease-in-out infinite;
+  }
+  .mn-avatar-writing .mn-av-body {
+    animation: mn-av-write-cadence 1.35s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  }
+  .mn-avatar-thinking .mn-av-eyes,
+  .mn-avatar-thinking .mn-av-pupil {
+    animation: mn-av-eyes-think 2s ease-in-out infinite;
+  }
+  .mn-avatar-searching .mn-av-eyes,
+  .mn-avatar-searching .mn-av-pupil {
+    animation: mn-av-eyes-scan 1.1s ease-in-out infinite;
+  }
+  .mn-avatar-writing .mn-av-eyes,
+  .mn-avatar-writing .mn-av-pupil {
+    animation: mn-av-eyes-write 1.2s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-tick-1,
+  .mn-avatar-searching .mn-av-tick-1,
+  .mn-avatar-writing .mn-av-tick-1 {
+    animation: mn-av-tick-wave 1.05s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-tick-2,
+  .mn-avatar-searching .mn-av-tick-2,
+  .mn-avatar-writing .mn-av-tick-2 {
+    animation: mn-av-tick-wave 1.05s ease-in-out 0.16s infinite;
+  }
+  .mn-avatar-thinking .mn-av-tick-3,
+  .mn-avatar-searching .mn-av-tick-3,
+  .mn-avatar-writing .mn-av-tick-3 {
+    animation: mn-av-tick-wave 1.05s ease-in-out 0.32s infinite;
+  }
+  .mn-avatar-thinking .mn-av-star-1,
+  .mn-avatar-searching .mn-av-star-1,
+  .mn-avatar-writing .mn-av-star-1 {
+    animation: mn-av-star-twinkle 1.2s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-star-2,
+  .mn-avatar-searching .mn-av-star-2,
+  .mn-avatar-writing .mn-av-star-2 {
+    animation: mn-av-star-twinkle 1.2s ease-in-out 0.4s infinite;
+  }
+  .mn-avatar-thinking .mn-av-orbit,
+  .mn-avatar-searching .mn-av-orbit,
+  .mn-avatar-writing .mn-av-orbit {
+    animation: mn-av-orbit-rock 1.45s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-antenna,
+  .mn-avatar-searching .mn-av-antenna,
+  .mn-avatar-writing .mn-av-antenna {
+    animation: mn-av-antenna-sway 1.1s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-back-block,
+  .mn-avatar-searching .mn-av-back-block,
+  .mn-avatar-writing .mn-av-back-block {
+    animation: mn-av-back-drift 1.3s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-front-block,
+  .mn-avatar-searching .mn-av-front-block,
+  .mn-avatar-writing .mn-av-front-block {
+    animation: mn-av-front-drift 1.3s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-hat,
+  .mn-avatar-searching .mn-av-hat,
+  .mn-avatar-writing .mn-av-hat {
+    animation: mn-av-hat-tip 1.35s ease-in-out infinite;
+  }
+  .mn-avatar-thinking .mn-av-petals,
+  .mn-avatar-searching .mn-av-petals,
+  .mn-avatar-writing .mn-av-petals {
+    animation: mn-av-flower-bloom 1.6s ease-in-out infinite;
+  }
+
   .notion-stream-caret {
     animation: notion-caret-pulse 1.05s ease-in-out infinite;
   }
@@ -1491,6 +1797,58 @@ html .bn-default-styles {
 .notion-composer-add { grid-area: add; }
 .notion-composer-send { grid-area: send; justify-self: end; }
 .notion-composer-submit[data-running] { background: color-mix(in srgb, #2383e2 14%, transparent); color: #2383e2; }
+
+/* Muse-style centered blank chat stage: airy elevated composer directly beneath the centered avatar */
+.notion-composer[data-muse-blank] {
+  min-height: 92px;
+  border-radius: 24px;
+  padding: 13px 15px 10px;
+  row-gap: 10px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow:
+    0 2px 14px rgba(0, 0, 0, 0.045),
+    0 0 0 1px rgba(0, 0, 0, 0.07);
+}
+
+.notion-composer[data-muse-blank]:focus-within {
+  box-shadow:
+    0 6px 24px rgba(0, 0, 0, 0.075),
+    0 0 0 1px rgba(0, 0, 0, 0.12);
+}
+
+.dark .notion-composer[data-muse-blank] {
+  background: rgba(34, 34, 32, 0.94);
+  box-shadow:
+    0 8px 28px rgba(0, 0, 0, 0.34),
+    0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+.dark .notion-composer[data-muse-blank]:focus-within {
+  box-shadow:
+    0 10px 32px rgba(0, 0, 0, 0.44),
+    0 0 0 1px rgba(255, 255, 255, 0.15);
+}
+
+@keyframes notion-muse-float-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.notion-muse-avatar {
+  animation: notion-muse-float-in 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notion-muse-avatar {
+    animation: none;
+  }
+}
 
 /* Keep BlockNote slash / mention suggestion menus clear of Dynamic Island and keyboard */
 html .bn-suggestion-menu {

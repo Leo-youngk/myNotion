@@ -1,5 +1,5 @@
 import React from 'react';
-import type { ThemePreference } from '../../types/workspace';
+import type { AiAvatarId, ThemePreference } from '../../types/workspace';
 import {
   FONT_SIZE_PRESETS,
   getFontFamilyPreset,
@@ -7,6 +7,7 @@ import {
   type FontFamilyId,
   type FontSizeId,
 } from '../../lib/typography';
+import { AiAvatarShowcase } from '../AiAvatarPicker';
 import { SettingsGroup, SettingsPage, SettingsRow } from './ui';
 
 export const THEME_OPTIONS: { value: ThemePreference; label: string }[] = [
@@ -101,5 +102,20 @@ export const FontSizePage: React.FC<{
     <SettingsGroup header="预览">
       <SamplePreview key="preview" />
     </SettingsGroup>
+  </SettingsPage>
+);
+
+export const AiAvatarPage: React.FC<{
+  value: AiAvatarId;
+  onBack: () => void;
+  onChange: (avatar: AiAvatarId) => void;
+}> = ({ value, onBack, onChange }) => (
+  <SettingsPage title="AI 助手头像" backLabel="设置" onBack={onBack}>
+    <div className="mb-6">
+      <AiAvatarShowcase value={value} onSelect={onChange} />
+      <p className="mt-2.5 px-3 text-[12.5px] leading-[1.45] text-[#787774] dark:text-[#8E8C87]">
+        选择后会自动同步到底部栏、对话窗口、页内写作助手和所有使用默认形象的 AI 助手，并在待机、思考、检索与写作时呈现对应动效。
+      </p>
+    </div>
   </SettingsPage>
 );

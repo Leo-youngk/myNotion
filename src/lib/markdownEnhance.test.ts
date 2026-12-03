@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   formatCodeLanguage,
   parseCalloutHeader,
+  selectMarkdownPluginTier,
   stabilizeStreamingMarkdown,
   tableRowsToTsv,
 } from './markdownEnhance';
@@ -71,4 +72,12 @@ test('splitMarkdownBlocks and stabilizeStreamingMarkdown honor CommonMark nested
 
   assert.equal(stabilizeStreamingMarkdown('行内 ``a ` b'), '行内 ``a ` b``');
   assert.equal(stabilizeStreamingMarkdown('**第一行\n第二行'), '**第一行\n第二行**');
+});
+
+test('selectMarkdownPluginTier selects minimal plugin tier for plain, code, math, and combined blocks', () => {
+  assert.equal(selectMarkdownPluginTier('普通段落 **加粗** 与 `inline` 链接'), 'plain');
+  assert.equal(selectMarkdownPluginTier('行内公式 $E = mc^2$'), 'math');
+  assert.equal(selectMarkdownPluginTier('```ts\nconst a = 1;\n```'), 'code');
+  assert.equal(selectMarkdownPluginTier('~~~py\nprint(1)\n~~~'), 'code');
+  assert.equal(selectMarkdownPluginTier('```ts\nconst price = "$5";\n```'), 'full');
 });

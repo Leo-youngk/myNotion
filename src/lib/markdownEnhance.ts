@@ -214,3 +214,19 @@ export function stabilizeStreamingMarkdown(text: string): string {
 
   return head + tail;
 }
+
+export type MarkdownPluginTier = 'plain' | 'math' | 'code' | 'full';
+
+/**
+ * Picks the minimal remark/rehype plugin tier needed for a Markdown block.
+ * Since `rehypeHighlight` runs with `detect: false`, only fenced blocks (``` or ~~~)
+ * ever trigger syntax highlighting, and only blocks containing `$` need math/KaTeX.
+ */
+export function selectMarkdownPluginTier(text: string): MarkdownPluginTier {
+  const hasMath = text.includes('$');
+  const hasCode = text.includes('```') || text.includes('~~~');
+  if (hasMath && hasCode) return 'full';
+  if (hasMath) return 'math';
+  if (hasCode) return 'code';
+  return 'plain';
+}
