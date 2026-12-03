@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeManifestIcons: false,
         manifest: {
           id: '/',
-          name: 'Notion 个人 AI 工作台',
-          short_name: 'Notion',
+          name: 'myNotion',
+          short_name: 'myNotion',
           description: '个人 AI 知识工作台 — 无限层级块编辑与可执行页面读写工具的个人 AI Agent',
           theme_color: '#F9F9F8',
           background_color: '#F9F9F8',

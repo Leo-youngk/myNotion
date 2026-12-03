@@ -16,6 +16,7 @@ import { pageCache, threadCache } from '../lib/workspaceCache';
 import { wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { usePersistedScroll } from '../lib/hooks';
+import { isUntitledTitle } from '../lib/pageTitle';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 
@@ -30,6 +31,8 @@ interface HomeViewProps {
   onToggleFavorite: (page: Page) => void;
   onMovePage: (pageId: string, newParentId: string | null) => void;
   onTrashPage: (pageId: string) => void;
+  /** Opens Settings › 回收站 (the 私人 section's "…" menu). */
+  onOpenTrash?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -61,6 +64,7 @@ export const HomeView = memo(function HomeView({
   onToggleFavorite,
   onMovePage,
   onTrashPage,
+  onOpenTrash,
   onNotify,
 }: HomeViewProps) {
   const [recentOpen, setRecentOpen] = useState(() => readBoolPref('notion_sec_recent', true));
@@ -83,6 +87,7 @@ export const HomeView = memo(function HomeView({
   const [showAllPrivate, setShowAllPrivate] = useState(false);
   const [actionPage, setActionPage] = useState<Page | null>(null);
   const [moveTargetPage, setMoveTargetPage] = useState<Page | null>(null);
+  const [privateMenuOpen, setPrivateMenuOpen] = useState(false);
   const longPressTimer = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const longPressFiredRef = useRef(false);
@@ -185,12 +190,12 @@ export const HomeView = memo(function HomeView({
       const hasChildren = children.length > 0;
       const isExpanded = Boolean(expandedIds[page.id]);
       const isSelected = activePageId === page.id;
-      const untitled = !page.title.trim();
+      const untitled = isUntitledTitle(page.title);
 
       return (
         <div key={page.id}>
           <div
-            className={`group flex items-center min-h-[44px] md:min-h-[36px] rounded-[11px] transition-colors ${
+            className={`group notion-home-row flex items-center rounded-[11px] transition-colors ${
               isSelected
                 ? 'bg-black/[0.06] dark:bg-white/[0.085]'
                 : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
@@ -209,10 +214,10 @@ export const HomeView = memo(function HomeView({
                 e.preventDefault();
                 setActionPage(page);
               }}
-              className="notion-row flex-1 min-w-0 min-h-[44px] md:min-h-[36px] pl-2.5 py-1.5 pr-1 flex items-center gap-2.5 text-left rounded-[11px]"
+              className="notion-row notion-home-row flex-1 min-w-0 pl-2 py-1 pr-1 flex items-center gap-2.5 text-left rounded-[11px]"
             >
-              <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[18px] leading-none text-[#8A8985] dark:text-[#8E8C87]">
-                {page.icon ? page.icon : <NotionPageIcon className="w-[18.5px] h-[18.5px]" />}
+              <span className="notion-home-icon shrink-0 flex items-center justify-center leading-none text-[#7D7C78] dark:text-[#8E8C87]">
+                {page.icon ? page.icon : <NotionPageIcon className="w-[1.45em] h-[1.45em]" />}
               </span>
               <span
                 className={`notion-ui-text truncate ${
@@ -251,7 +256,7 @@ export const HomeView = memo(function HomeView({
                 setActionPage(page);
               }}
               aria-label={`更多操作：${page.title || '无标题'}`}
-              className="notion-press shrink-0 w-8 h-8 mr-1 rounded-lg flex items-center justify-center text-[#C0BFBA] dark:text-[#656460] sm:text-[#8F8E8A] dark:sm:text-[#8E8C87] sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
+              className="notion-press shrink-0 w-8 h-8 mr-1 rounded-lg hidden [@media(hover:hover)]:flex items-center justify-center text-[#8F8E8A] dark:text-[#8E8C87] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
             >
               <MoreHorizontal className="w-[16px] h-[16px]" />
             </button>
@@ -278,8 +283,8 @@ export const HomeView = memo(function HomeView({
       onScroll={onScroll}
       className="notion-scroll flex-1 px-3 sm:px-4"
       style={{
-        paddingTop: 'calc(var(--safe-top) + 66px)',
-        paddingBottom: 'calc(var(--dock-bottom) + 74px)',
+        paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 6px) + 53px)',
+        paddingBottom: 'calc(var(--dock-bottom) + 72px)',
       }}
     >
       {/* Cold-start fixed-height skeleton prevents CLS flash of empty state */}
@@ -300,17 +305,17 @@ export const HomeView = memo(function HomeView({
         <>
           {/* Recent Section */}
           {recent.length > 0 && (
-            <section aria-label="最近" className="mb-5">
-              <div className="flex items-center justify-between px-2.5 mb-0.5">
+            <section aria-label="最近" className="mb-[11px]">
+              <div className="notion-home-row flex items-center justify-between px-2">
                 <button
                   type="button"
                   onClick={() => toggleSection('notion_sec_recent', setRecentOpen)}
                   aria-expanded={recentOpen}
-                  className="flex items-center gap-1 py-1 text-[13px] font-medium tracking-[0.01em] text-[#8A8985] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
+                  className="notion-home-header flex items-center gap-1 py-1 hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
                 >
                   <span>最近</span>
                   <ChevronRight
-                    className={`w-3.5 h-3.5 text-[#A8A7A2] transition-transform duration-200 ease-out ${
+                    className={`w-[0.85em] h-[0.85em] text-[#A3A29E] transition-transform duration-200 ease-out ${
                       recentOpen ? 'rotate-90' : 'rotate-0'
                     }`}
                   />
@@ -323,7 +328,7 @@ export const HomeView = memo(function HomeView({
                     const isSelected = item.kind === 'page' && activePageId === item.targetId;
                     const livePage = item.kind === 'page' ? pageById.get(item.targetId) : undefined;
                     const rawTitle = livePage ? livePage.title : item.title;
-                    const untitled = !rawTitle.trim() || (item.kind === 'page' && !livePage && item.title === '无标题');
+                    const untitled = item.kind === 'page' ? isUntitledTitle(rawTitle) : !rawTitle.trim();
                     const displayIcon = livePage ? livePage.icon : item.icon;
                     return (
                       <button
@@ -342,19 +347,19 @@ export const HomeView = memo(function HomeView({
                         onClick={() =>
                           item.kind === 'page' ? onOpenPage(item.targetId) : onOpenThread(item.targetId)
                         }
-                        className={`notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left ${
+                        className={`notion-row notion-home-row w-full px-2 py-1 rounded-[11px] flex items-center gap-2.5 text-left ${
                           isSelected
                             ? 'bg-black/[0.06] dark:bg-white/[0.085]'
                             : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
                         }`}
                       >
-                        <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[18px] leading-none text-[#8A8985] dark:text-[#8E8C87]">
+                        <span className="notion-home-icon shrink-0 flex items-center justify-center leading-none text-[#7D7C78] dark:text-[#8E8C87]">
                           {item.kind === 'thread' ? (
-                            <NotionChatBubbleIcon className="w-[18px] h-[18px]" />
+                            <NotionChatBubbleIcon className="w-[1.3em] h-[1.3em]" />
                           ) : displayIcon ? (
                             displayIcon
                           ) : (
-                            <NotionPageIcon className="w-[18.5px] h-[18.5px]" />
+                            <NotionPageIcon className="w-[1.45em] h-[1.45em]" />
                           )}
                         </span>
                         <span
@@ -376,17 +381,17 @@ export const HomeView = memo(function HomeView({
 
           {/* Favorites Section */}
           <Collapsible open={favorites.length > 0}>
-            <section aria-label="收藏" className="mb-5">
-              <div className="flex items-center justify-between px-2.5 mb-0.5">
+            <section aria-label="收藏" className="mb-[11px]">
+              <div className="notion-home-row flex items-center justify-between px-2">
                 <button
                   type="button"
                   onClick={() => toggleSection('notion_sec_fav', setFavOpen)}
                   aria-expanded={favOpen}
-                  className="flex items-center gap-1 py-1 text-[13px] font-medium tracking-[0.01em] text-[#8A8985] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
+                  className="notion-home-header flex items-center gap-1 py-1 hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
                 >
                   <span>收藏</span>
                   <ChevronRight
-                    className={`w-3.5 h-3.5 text-[#A8A7A2] transition-transform duration-200 ease-out ${
+                    className={`w-[0.85em] h-[0.85em] text-[#A3A29E] transition-transform duration-200 ease-out ${
                       favOpen ? 'rotate-90' : 'rotate-0'
                     }`}
                   />
@@ -396,7 +401,7 @@ export const HomeView = memo(function HomeView({
                 <div>
                   <AnimatePresence initial={false}>
                     {favorites.map((page) => {
-                      const untitled = !page.title.trim();
+                      const untitled = isUntitledTitle(page.title);
                       return (
                         <motion.button
                           key={`fav-${page.id}`}
@@ -409,10 +414,10 @@ export const HomeView = memo(function HomeView({
                           onPointerEnter={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
                           onPointerDown={() => pageCache.prefetch(page.id, (p) => getPageSync(p.id).absorb(p))}
                           onClick={() => onOpenPage(page.id)}
-                          className="notion-row w-full min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
+                          className="notion-row notion-home-row w-full px-2 py-1 rounded-[11px] flex items-center gap-2.5 text-left hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
                         >
-                          <span className="shrink-0 w-6 h-6 flex items-center justify-center text-[18px] leading-none text-[#8A8985] dark:text-[#8E8C87]">
-                            {page.icon ? page.icon : <NotionPageIcon className="w-[18.5px] h-[18.5px]" />}
+                          <span className="notion-home-icon shrink-0 flex items-center justify-center leading-none text-[#7D7C78] dark:text-[#8E8C87]">
+                            {page.icon ? page.icon : <NotionPageIcon className="w-[1.45em] h-[1.45em]" />}
                           </span>
                           <span
                             className={`notion-ui-text truncate ${
@@ -434,16 +439,16 @@ export const HomeView = memo(function HomeView({
 
           {/* Private Page Tree */}
           <section aria-label="私人">
-            <div className="flex items-center justify-between pl-2.5 pr-1 mb-0.5">
+            <div className="notion-home-row flex items-center justify-between pl-2 pr-0.5">
               <button
                 type="button"
                 onClick={() => toggleSection('notion_sec_private', setPrivateOpen)}
                 aria-expanded={privateOpen}
-                className="flex items-center gap-1 py-1 text-[13px] font-medium tracking-[0.01em] text-[#8A8985] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
+                className="notion-home-header flex items-center gap-1 py-1 hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
               >
                 <span>私人</span>
                 <ChevronRight
-                  className={`w-3.5 h-3.5 text-[#A8A7A2] transition-transform duration-200 ease-out ${
+                  className={`w-[0.85em] h-[0.85em] text-[#A3A29E] transition-transform duration-200 ease-out ${
                     privateOpen ? 'rotate-90' : 'rotate-0'
                   }`}
                 />
@@ -451,20 +456,27 @@ export const HomeView = memo(function HomeView({
 
               <button
                 type="button"
-                onClick={() => onCreatePage(null)}
-                aria-label="在私人目录新建页面"
-                className="notion-press w-8 h-8 rounded-lg flex items-center justify-center text-[#8A8985] dark:text-[#8E8C87] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                onClick={() => setPrivateMenuOpen(true)}
+                aria-label="私人页面更多操作"
+                className="notion-press w-9 h-9 rounded-lg flex items-center justify-center text-[#7D7C78] dark:text-[#8E8C87] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >
-                <Plus className="w-[17px] h-[17px]" strokeWidth={1.85} />
+                <MoreHorizontal className="w-[20px] h-[20px]" strokeWidth={2} />
               </button>
             </div>
 
             <Collapsible open={privateOpen}>
               <div>
                 {rootPages.length === 0 ? (
-                  <p className="px-3 py-6 text-[14px] text-[#8A8985] dark:text-[#8E8C87]">
-                    还没有页面，点击右下角新建你的第一篇笔记。
-                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onCreatePage(null)}
+                    className="notion-row notion-home-row w-full px-2 py-1 rounded-[11px] flex items-center gap-2.5 text-left text-[#7D7C78] dark:text-[#8E8C87]"
+                  >
+                    <span className="notion-home-icon shrink-0 flex items-center justify-center">
+                      <Plus className="w-[1.1em] h-[1.1em]" />
+                    </span>
+                    <span className="notion-ui-text">新建第一篇笔记</span>
+                  </button>
                 ) : (
                   <>
                     {renderPageTree(visibleRootPages, 0)}
@@ -472,12 +484,12 @@ export const HomeView = memo(function HomeView({
                       <button
                         type="button"
                         onClick={() => setShowAllPrivate(true)}
-                        className="notion-row w-full min-h-[42px] px-2.5 py-1.5 rounded-[11px] flex items-center gap-2.5 text-left text-[15px] text-[#8A8985] dark:text-[#8E8C87] hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
+                        className="notion-row notion-home-row w-full px-2 py-1 rounded-[11px] flex items-center gap-2.5 text-left text-[#7D7C78] dark:text-[#8E8C87] hover:bg-black/[0.036] dark:hover:bg-white/[0.045]"
                       >
-                        <span className="shrink-0 w-6 h-6 flex items-center justify-center">
-                          <MoreHorizontal className="w-[18px] h-[18px]" />
+                        <span className="notion-home-icon shrink-0 flex items-center justify-center">
+                          <MoreHorizontal className="w-[1.1em] h-[1.1em]" />
                         </span>
-                        <span>查看更多（共 {rootPages.length} 页）</span>
+                        <span className="notion-ui-text">查看更多（共 {rootPages.length} 页）</span>
                       </button>
                     )}
                   </>
@@ -487,6 +499,36 @@ export const HomeView = memo(function HomeView({
           </section>
         </>
       )}
+
+      {/* 私人 section "…" menu (native Notion iOS) */}
+      <ActionSheet open={privateMenuOpen} title="私人" onClose={() => setPrivateMenuOpen(false)}>
+        <div className="space-y-0.5 px-1 pb-1">
+          <button
+            type="button"
+            onClick={() => {
+              setPrivateMenuOpen(false);
+              onCreatePage(null);
+            }}
+            className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+          >
+            <FilePlus className="w-[18px] h-[18px] text-[#787774] dark:text-[#ABA9A4]" />
+            <span>新建页面</span>
+          </button>
+          {onOpenTrash && (
+            <button
+              type="button"
+              onClick={() => {
+                setPrivateMenuOpen(false);
+                onOpenTrash();
+              }}
+              className="w-full min-h-[46px] px-3 rounded-xl flex items-center gap-3 text-[15.5px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+            >
+              <Trash2 className="w-[18px] h-[18px] text-[#787774] dark:text-[#ABA9A4]" />
+              <span>回收站</span>
+            </button>
+          )}
+        </div>
+      </ActionSheet>
 
       {/* Page Row Context Action Sheet */}
       <ActionSheet

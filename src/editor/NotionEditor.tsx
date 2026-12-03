@@ -134,6 +134,29 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 const HiddenToolbar = () => null;
 
+// ---- Slash menu grouping ----
+// BlockNote's zh locale spreads basic blocks over 基本块 / 基础 / 基础区块; show them as one 基础 group.
+const BASIC_GROUP = zh.slash_menu.paragraph.group;
+const HEADING_GROUP = zh.slash_menu.heading.group;
+const BASIC_GROUP_ALIASES = new Set<string>([BASIC_GROUP, zh.slash_menu.quote.group, zh.slash_menu.divider.group, '基本块', '基础区块']);
+// Toggle headings live with the normal headings; H4–H6 are dropped because pages only store H1–H3.
+const HEADING_SLASH_KEYS = new Set(['toggle_heading', 'toggle_heading_2', 'toggle_heading_3']);
+const UNSUPPORTED_SLASH_KEYS = new Set(['heading_4', 'heading_5', 'heading_6', 'page_break', 'video', 'audio']);
+
+function groupContiguously<T extends { group?: string }>(items: T[]): T[] {
+  const order: string[] = [];
+  const buckets = new Map<string, T[]>();
+  for (const item of items) {
+    const group = item.group || '';
+    if (!buckets.has(group)) {
+      buckets.set(group, []);
+      order.push(group);
+    }
+    buckets.get(group)!.push(item);
+  }
+  return order.flatMap((group) => buckets.get(group)!);
+}
+
 const AiToolbarButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
   const Components = useComponentsContext();
   if (!Components) return null;
@@ -176,6 +199,8 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     const lastEmittedBlocksRef = useRef<EditorBlocks>([]);
     const changeTimerRef = useRef<number | null>(null);
     const compositionEndRafRef = useRef<number | null>(null);
+    const composingRef = useRef(false);
+    const lastCompositionEndRef = useRef(-Infinity);
     const onBlocksChangeRef = useRef(onBlocksChange);
     onBlocksChangeRef.current = onBlocksChange;
     const onFocusChangeRef = useRef(onFocusChange);
@@ -585,6 +610,10 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       }
       if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
         if (!editor.isFocused()) return;
+        // Chinese pinyin confirms candidates with Space. WebKit can deliver that keydown right after
+        // compositionend (isComposing already false), so ignore spaces while/just after composing.
+        if (composingRef.current || editor.prosemirrorView?.composing) return;
+        if (performance.now() - lastCompositionEndRef.current < 400) return;
         const target = e.target;
         if (!(target instanceof Element) || !target.closest('.ProseMirror')) return;
         const view = editor.prosemirrorView;
@@ -602,7 +631,19 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
 
     const getSlashItems = useCallback(
       async (query: string): Promise<DefaultReactSuggestionItem[]> => {
-        const defaults = getDefaultReactSlashMenuItems(editor);
+        // Keyboard shortcut badges ("⌘-Alt-1") are noise on iPhone / iPad touch screens.
+        const hideBadges = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true;
+        const defaults = getDefaultReactSlashMenuItems(editor)
+          .filter((item) => !UNSUPPORTED_SLASH_KEYS.has(String((item as { key?: string }).key)))
+          .map((item) => {
+            const key = String((item as { key?: string }).key);
+            const group = HEADING_SLASH_KEYS.has(key)
+              ? HEADING_GROUP
+              : item.group && BASIC_GROUP_ALIASES.has(item.group)
+                ? BASIC_GROUP
+                : item.group;
+            return { ...item, group, badge: hideBadges ? undefined : item.badge };
+          });
         const custom: DefaultReactSuggestionItem[] = [
           {
             title: '让 AI 写作',
@@ -616,7 +657,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             title: '提示块',
             subtext: '带图标的醒目提示',
             aliases: ['callout', 'tishi', 'ts', '提示', '标注'],
-            group: '基础区块',
+            group: BASIC_GROUP,
             icon: <MessageSquareQuote size={18} />,
             onItemClick: () => {
               insertOrUpdateBlockForSlashMenu(editor, { type: 'callout' } as never);
@@ -626,24 +667,14 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             title: '子页面',
             subtext: '在当前页面中新建嵌套页面',
             aliases: ['page', 'subpage', 'yemian', 'ym', '页面'],
-            group: '基础区块',
+            group: BASIC_GROUP,
             icon: <FilePlus size={18} />,
             onItemClick: () => onCreateSubpage(),
           },
         ];
         const [aiItem, ...basicCustom] = custom;
-        // Keep custom basic blocks inside the default "basic blocks" group so group headers stay contiguous.
-        const merged = [aiItem, ...defaults];
-        const basicGroup = zh.slash_menu.paragraph.group;
-        let insertAt = merged.length;
-        for (let i = merged.length - 1; i >= 1; i--) {
-          if (merged[i].group === basicGroup) {
-            insertAt = i + 1;
-            break;
-          }
-        }
-        merged.splice(insertAt, 0, ...basicCustom.map((it) => ({ ...it, group: basicGroup })));
-        return filterSuggestionItems(merged, query);
+        // One header per group: keep items of the same group contiguous (custom basics go at the end of 基础).
+        return filterSuggestionItems(groupContiguously([aiItem, ...defaults, ...basicCustom]), query);
       },
       [editor, openAi, onCreateSubpage]
     );
@@ -685,7 +716,12 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     return (
       <div
         ref={wrapperRef}
+        onCompositionStartCapture={() => {
+          composingRef.current = true;
+        }}
         onCompositionEnd={() => {
+          composingRef.current = false;
+          lastCompositionEndRef.current = performance.now();
           if (compositionEndRafRef.current !== null) cancelAnimationFrame(compositionEndRafRef.current);
           compositionEndRafRef.current = requestAnimationFrame(() => {
             compositionEndRafRef.current = null;

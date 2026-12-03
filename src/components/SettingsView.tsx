@@ -1,39 +1,46 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
-  ChevronLeft,
+  ArchiveRestore,
+  CaseSensitive,
   Download,
-  Monitor,
-  Moon,
-  RefreshCw,
-  RotateCcw,
-  Share,
-  Smartphone,
-  Sun,
+  FileClock,
+  Info,
+  Lightbulb,
+  MessageCircle,
+  PenLine,
+  PlusSquare,
+  SunMoon,
   Trash2,
+  Type,
   Upload,
+  Sparkles,
 } from 'lucide-react';
-import type {
-  ImportPreviewItem,
-  Page,
-  ProviderMetadata,
-  ThemePreference,
-} from '../types/workspace';
-import { recoverableDrafts } from '../lib/offlineSync';
+import type { ImportPreviewItem, Page, ProviderMetadata, ThemePreference } from '../types/workspace';
+import { recoverableDrafts, type LocalDraft } from '../lib/offlineSync';
 import { blocksToMarkdown } from '../lib/workspaceLogic';
 import { api } from '../lib/api';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import {
-  FONT_SIZE_PRESETS,
+  getFontFamilyPreset,
   getFontSizePreset,
   loadTypographyPreferences,
-  NATIVE_IOS_FONTS,
   saveTypographyPreferences,
   type FontFamilyId,
   type FontSizeId,
 } from '../lib/typography';
+import { describeModelChoice, providerDisplayName } from '../lib/providerDisplay';
+import { displayTitle } from '../lib/pageTitle';
 import { ActionSheet } from './ActionSheet';
-import { NotionGlassSegmented } from './liquid-glass';
+import { SettingsGroup, SettingsPage, SettingsRow } from './settings/ui';
+import { SettingsStack, type StackScreen } from './settings/SettingsStack';
+import { AiServiceAdvancedPage, AiServiceDetailPage, AiServicesListPage, ModelPickerPage } from './settings/AiPages';
+import { FontPage, FontSizePage, ThemePage, themeLabel } from './settings/AppearancePages';
+import { DraftsPage, TrashPage } from './settings/DataPages';
+import { AboutAdvancedPage, AboutPage, InstallPage, TipsPage } from './settings/MorePages';
+
+export const APP_VERSION = '2.5.0';
+export const SHOW_AI_USAGE_STORAGE_KEY = 'notion_show_ai_usage';
+export const SHOW_AI_USAGE_EVENT = 'mynotion:show-ai-usage';
 
 interface SettingsViewProps {
   theme: ThemePreference;
@@ -53,7 +60,40 @@ interface SettingsViewProps {
   onPermanentDeletePage: (pageId: string) => void;
   onImportCommitted: () => void;
   onNotify: (msg: string) => void;
+  /** Whether the deployment uses an access code. When omitted, Settings asks `/api/auth/status`. */
+  authRequired?: boolean;
 }
+
+type Route =
+  | { kind: 'ai-services' }
+  | { kind: 'ai-service'; id: string }
+  | { kind: 'ai-service-advanced'; id: string }
+  | { kind: 'chat-model' }
+  | { kind: 'writing-model' }
+  | { kind: 'theme' }
+  | { kind: 'font' }
+  | { kind: 'font-size' }
+  | { kind: 'trash' }
+  | { kind: 'drafts' }
+  | { kind: 'install' }
+  | { kind: 'tips' }
+  | { kind: 'about' }
+  | { kind: 'about-advanced' };
+
+const readShowAiUsage = () => {
+  try {
+    return localStorage.getItem(SHOW_AI_USAGE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+};
+
+const appVersion = () =>
+  (typeof document !== 'undefined' && document.querySelector('meta[name="mynotion-release"]')?.getAttribute('content')) || APP_VERSION;
+
+const rowIcon = (Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>) => (
+  <Icon className="w-[21px] h-[21px]" strokeWidth={1.8} />
+);
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   theme,
@@ -73,151 +113,89 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPermanentDeletePage,
   onImportCommitted,
   onNotify,
+  authRequired,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [stack, setStack] = useState<Route[]>(() => (openTrash ? [{ kind: 'trash' }] : []));
   const [typography, setTypography] = useState(() => loadTypographyPreferences());
-  const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof recoverableDrafts>>>([]);
+  const [envProviderIds, setEnvProviderIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [fetchedAuthRequired, setFetchedAuthRequired] = useState(false);
+  const [showAiUsage, setShowAiUsage] = useState(readShowAiUsage);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
-  const handleChangeFontFamily = (fontFamily: FontFamilyId) => {
+  const [backup, setBackup] = useState<File | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [importPreview, setImportPreview] = useState<ImportPreviewItem[] | null>(null);
+  const [importing, setImporting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const backupInput = useRef<HTMLInputElement | null>(null);
+
+  const push = useCallback((route: Route) => setStack((prev) => [...prev, route]), []);
+  const pop = useCallback(() => setStack((prev) => prev.slice(0, -1)), []);
+
+  useEffect(() => {
+    if (!openTrash) return;
+    setStack((prev) => (prev.length === 1 && prev[0].kind === 'trash' ? prev : [{ kind: 'trash' }]));
+    onTrashHandled?.();
+  }, [openTrash, onTrashHandled]);
+
+  useEffect(() => {
+    void recoverableDrafts().then(setRecovery).catch(() => {});
+  }, [trashedPages]);
+
+  useEffect(() => {
+    if (authRequired !== undefined) return;
+    let alive = true;
+    void api
+      .authStatus()
+      .then((status) => {
+        if (alive) setFetchedAuthRequired(Boolean(status.required));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [authRequired]);
+  const showLogout = authRequired ?? fetchedAuthRequired;
+
+  // ---- Appearance ----
+  const changeFontFamily = (fontFamily: FontFamilyId) => {
     setTypography((prev) => {
       const next = { ...prev, fontFamily };
       saveTypographyPreferences(next);
       return next;
     });
   };
-
-  const handleChangeFontSize = (fontSize: FontSizeId) => {
+  const changeFontSize = (fontSize: FontSizeId) => {
     setTypography((prev) => {
       const next = { ...prev, fontSize };
       saveTypographyPreferences(next);
       return next;
     });
   };
-  const [providerEdit, setProviderEdit] = useState<ProviderMetadata | null>(null);
-  const [providerEndpoint, setProviderEndpoint] = useState('');
-  const [providerKey, setProviderKey] = useState('');
-  const [providerModels, setProviderModels] = useState('');
-  const [savingProvider, setSavingProvider] = useState(false);
-  const [providerError, setProviderError] = useState('');
-  const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof recoverableDrafts>>>([]);
-  const [backup, setBackup] = useState<File | null>(null);
-  const [backupBusy, setBackupBusy] = useState(false);
-  const [emptyingTrash, setEmptyingTrash] = useState(false);
-  const [confirmEmpty, setConfirmEmpty] = useState(false);
-  const trashSection = useRef<HTMLElement | null>(null);
-  const backupInput = useRef<HTMLInputElement | null>(null);
-  useEffect(() => {
-    if (!openTrash) return;
-    trashSection.current?.scrollIntoView({ block: 'start' });
-    onTrashHandled?.();
-  }, [openTrash, onTrashHandled]);
-  useEffect(() => { void recoverableDrafts().then(setRecovery).catch(() => {}); }, [trashedPages]);
 
-  const openProvider = (provider: ProviderMetadata) => {
-    setProviderEdit(provider);
-    setProviderEndpoint(provider.baseUrlDisplay.startsWith('https://') ? provider.baseUrlDisplay : '');
-    setProviderKey('');
-    setProviderModels(provider.models.map((model) => model.modelName).join('\n'));
-    setProviderError('');
-  };
-
-  const saveProvider = async (discover: boolean) => {
-    if (!providerEdit) return;
-    setSavingProvider(true);
-    setProviderError('');
-    try {
-      const payload = {
-        endpoint: providerEndpoint.trim(), apiKey: providerKey,
-        models: providerModels.split(/[\n,]+/).map((model) => model.trim()).filter(Boolean),
-      };
-      const saved = await api.saveProvider(providerEdit.id, payload);
-      onProvidersChanged(saved.providers);
-      setProviderKey('');
-      if (discover) {
-        const { models } = await api.discoverModels(providerEdit.id);
-        if (!models.length) throw new Error('服务商没有返回模型列表，可以手动填写模型 ID');
-        setProviderModels(models.join('\n'));
-        const discovered = await api.saveProvider(providerEdit.id, { models });
-        onProvidersChanged(discovered.providers);
-        onNotify('已获取 ' + models.length + ' 个模型');
-      } else {
-        setProviderEdit(null);
-        onNotify('已保存服务商配置');
-      }
-    } catch (error) { setProviderError(error instanceof Error ? error.message : '保存失败'); }
-    finally { setSavingProvider(false); }
-  };
-
-  const restoreBackup = async () => {
-    if (!backup || backupBusy) return;
-    setBackupBusy(true);
-    try {
-      if (backup.size > 35_000_000) throw new Error('单次备份恢复上限为 35 MB');
-      const body = await backup.text();
-      await api.restoreBackup(body);
-      onImportCommitted();
-      setBackup(null);
-      onNotify('已恢复工作区备份');
-    } catch (error) { onNotify(error instanceof Error ? error.message : '恢复失败'); }
-    finally { setBackupBusy(false); }
-  };
-
-  // Provider test states
-  const [testingProto, setTestingProto] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<
-    Record<string, { ok: boolean; latencyMs: number; message: string }>
-  >({});
-
-  // Import preview
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [importPreview, setImportPreview] = useState<ImportPreviewItem[] | null>(null);
-  const [importing, setImporting] = useState(false);
-
-  // Two-step confirmation for permanent delete
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  const handleTestProvider = async (protocol: string) => {
-    setTestingProto(protocol);
-    try {
-      const res = await api.testProvider(protocol, defaultModelRef.startsWith(protocol + ':') ? defaultModelRef : undefined);
-      setTestResults((prev) => ({ ...prev, [protocol]: res }));
-    } catch (err) {
-      setTestResults((prev) => ({
-        ...prev,
-        [protocol]: {
-          ok: false,
-          latencyMs: 0,
-          message: err instanceof Error ? err.message : '测试失败',
-        },
-      }));
-    } finally {
-      setTestingProto(null);
-    }
-  };
-
+  // ---- Data ----
   const handleSelectImportFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     try {
       const files: { name: string; content: string }[] = [];
-      for (const file of Array.from(fileList).slice(0, 20)) {
-        const content = await file.text();
-        files.push({ name: file.name, content });
-      }
+      for (const file of Array.from(fileList).slice(0, 20)) files.push({ name: file.name, content: await file.text() });
       const res = await api.previewImport(files);
       setImportPreview(res.items);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '解析导入文件失败');
+      onNotify(err instanceof Error ? err.message : '读取文件失败');
     }
   };
 
   const handleCommitImport = async () => {
-    if (!importPreview || importPreview.length === 0) return;
+    if (!importPreview || importPreview.length === 0 || importing) return;
     setImporting(true);
     try {
       const res = await api.commitImport(importPreview, null);
       setImportPreview(null);
       onImportCommitted();
-      onNotify(`已导入 ${res.created.length} 个页面至私人目录`);
+      onNotify(`已导入 ${res.created.length} 个页面`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '导入失败');
     } finally {
@@ -225,8 +203,359 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const restoreBackup = async () => {
+    if (!backup || backupBusy) return;
+    setBackupBusy(true);
+    try {
+      if (backup.size > 35_000_000) throw new Error('备份文件太大（上限 35 MB）');
+      await api.restoreBackup(await backup.text());
+      onImportCommitted();
+      setBackup(null);
+      onNotify('已从备份恢复');
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : '恢复失败');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const emptyTrash = async () => {
+    try {
+      await api.emptyTrash();
+      onImportCommitted();
+      onNotify('已清空回收站');
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : '清空失败');
+    }
+  };
+
+  const exportDraft = (draft: LocalDraft) => {
+    const blocks = draft.blocks.map((block, index) => ({
+      ...block,
+      pageId: draft.base.id,
+      orderKey: index + 1,
+      updatedAt: draft.base.updatedAt,
+    }));
+    const title = displayTitle(draft.title);
+    const url = URL.createObjectURL(new Blob([blocksToMarkdown(title, blocks)], { type: 'text/markdown;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = title.replace(/[\\/:*?"<>|]/g, '_') + '.md';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  // ---- About ----
+  const toggleAiUsage = (next: boolean) => {
+    setShowAiUsage(next);
+    try {
+      localStorage.setItem(SHOW_AI_USAGE_STORAGE_KEY, next ? '1' : '0');
+    } catch {
+      // storage unavailable (private mode)
+    }
+    window.dispatchEvent(new CustomEvent(SHOW_AI_USAGE_EVENT, { detail: next }));
+  };
+
+  const checkForUpdate = async () => {
+    if (checkingUpdate) return;
+    if (navigator.onLine === false) {
+      onNotify('现在没有网络，联网后再试');
+      return;
+    }
+    setCheckingUpdate(true);
+    try {
+      const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : undefined;
+      if (reg) await reg.update();
+      onNotify(reg && (reg.installing || reg.waiting) ? '发现新版本，马上自动更新' : '已是最新版本');
+    } catch {
+      onNotify('检查更新失败，请稍后再试');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const clearCacheAndReload = async () => {
+    if (navigator.onLine === false) {
+      onNotify('现在没有网络，联网后再试');
+      return;
+    }
+    onNotify('正在清除缓存…');
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+    } catch {
+      // ignore cleanup failures and still reload
+    }
+    window.location.reload();
+  };
+
+  const handleInstallRow = async () => {
+    if (isInstallable) {
+      const ok = await install();
+      if (ok) onNotify('已添加到主屏幕');
+      return;
+    }
+    push({ kind: 'install' });
+  };
+
+  // ---- Derived values ----
+  const connectedCount = providers.filter((p) => p.configured).length;
+  const chatChoice = describeModelChoice(providers, defaultModelRef, '自动');
+  const writingChoice = describeModelChoice(providers, fastModelRef, '与对话相同');
+  const version = appVersion();
+
+  const staleDetail = (choice: { text: string; stale: boolean }) =>
+    choice.stale ? <span className="text-[#C4610F] dark:text-[#F0A045]">{choice.text}</span> : choice.text;
+
+  const routeTitle = (route: Route): string => {
+    switch (route.kind) {
+      case 'ai-services':
+        return 'AI 服务';
+      case 'ai-service': {
+        const p = providers.find((item) => item.id === route.id);
+        return p ? providerDisplayName(p) : 'AI 服务';
+      }
+      case 'ai-service-advanced':
+        return '高级';
+      case 'chat-model':
+        return '对话默认模型';
+      case 'writing-model':
+        return '写作助手模型';
+      case 'theme':
+        return '主题';
+      case 'font':
+        return '字体';
+      case 'font-size':
+        return '字号';
+      case 'trash':
+        return '回收站';
+      case 'drafts':
+        return '未同步的草稿';
+      case 'install':
+        return '添加到主屏幕';
+      case 'tips':
+        return '使用技巧';
+      case 'about':
+        return '关于';
+      case 'about-advanced':
+        return '高级';
+    }
+  };
+
+  const renderRoute = (route: Route, index: number): React.ReactNode => {
+    const backLabel = index === 0 ? '设置' : routeTitle(stack[index - 1]);
+    switch (route.kind) {
+      case 'ai-services':
+        return (
+          <AiServicesListPage
+            providers={providers}
+            backLabel={backLabel}
+            onBack={pop}
+            onOpenService={(id) => push({ kind: 'ai-service', id })}
+          />
+        );
+      case 'ai-service':
+      case 'ai-service-advanced': {
+        const provider = providers.find((p) => p.id === route.id);
+        if (!provider) {
+          return <AiServicesListPage providers={providers} backLabel={backLabel} onBack={pop} onOpenService={(id) => push({ kind: 'ai-service', id })} />;
+        }
+        if (route.kind === 'ai-service-advanced') {
+          return <AiServiceAdvancedPage provider={provider} onBack={pop} onProvidersChanged={onProvidersChanged} onNotify={onNotify} />;
+        }
+        return (
+          <AiServiceDetailPage
+            key={provider.id}
+            provider={provider}
+            defaultModelRef={defaultModelRef}
+            fastModelRef={fastModelRef}
+            envProviderIds={envProviderIds}
+            onBack={pop}
+            onOpenAdvanced={() => push({ kind: 'ai-service-advanced', id: provider.id })}
+            onProvidersChanged={onProvidersChanged}
+            onChangeDefaultModel={onChangeDefaultModel}
+            onChangeFastModel={onChangeFastModel}
+            onLearnEnvProvider={(id) => setEnvProviderIds((prev) => new Set([...prev, id]))}
+            onRemoved={pop}
+            onNotify={onNotify}
+          />
+        );
+      }
+      case 'chat-model':
+        return (
+          <ModelPickerPage
+            title="对话默认模型"
+            backLabel={backLabel}
+            providers={providers}
+            value={defaultModelRef}
+            emptyLabel="自动"
+            emptyFooter="“自动”会使用已连接服务的第一个模型。"
+            onBack={pop}
+            onChange={onChangeDefaultModel}
+            onOpenServices={() => push({ kind: 'ai-services' })}
+          />
+        );
+      case 'writing-model':
+        return (
+          <ModelPickerPage
+            title="写作助手模型"
+            backLabel={backLabel}
+            providers={providers}
+            value={fastModelRef}
+            emptyLabel="与对话相同"
+            emptyFooter="写作助手用于编辑器里的空格、“/AI”和选中文字改写。选一个快一点的模型，响应会更及时。"
+            onBack={pop}
+            onChange={onChangeFastModel}
+            onOpenServices={() => push({ kind: 'ai-services' })}
+          />
+        );
+      case 'theme':
+        return <ThemePage theme={theme} onBack={pop} onChange={onChangeTheme} />;
+      case 'font':
+        return <FontPage value={typography.fontFamily} onBack={pop} onChange={changeFontFamily} />;
+      case 'font-size':
+        return <FontSizePage value={typography.fontSize} onBack={pop} onChange={changeFontSize} />;
+      case 'trash':
+        return (
+          <TrashPage
+            pages={trashedPages}
+            onBack={pop}
+            onRestore={onRestorePage}
+            onDelete={onPermanentDeletePage}
+            onEmpty={emptyTrash}
+          />
+        );
+      case 'drafts':
+        return <DraftsPage drafts={recovery} onBack={pop} onExport={exportDraft} />;
+      case 'install':
+        return <InstallPage isIOS={isIOS} onBack={pop} />;
+      case 'tips':
+        return <TipsPage onBack={pop} />;
+      case 'about':
+        return (
+          <AboutPage
+            version={version}
+            checking={checkingUpdate}
+            onBack={pop}
+            onCheckUpdate={() => void checkForUpdate()}
+            onOpenAdvanced={() => push({ kind: 'about-advanced' })}
+          />
+        );
+      case 'about-advanced':
+        return (
+          <AboutAdvancedPage
+            showAiUsage={showAiUsage}
+            onBack={pop}
+            onToggleAiUsage={toggleAiUsage}
+            onClearCache={() => void clearCacheAndReload()}
+          />
+        );
+    }
+  };
+
+  const screens: StackScreen[] = stack.map((route, index) => ({
+    key: `${index}:${route.kind}:${'id' in route ? route.id : ''}`,
+    node: renderRoute(route, index),
+  }));
+
+  const root = (
+    <SettingsPage title="设置" onBack={onClose} largeTitle>
+      <SettingsGroup header="AI" inset="icon" footer="写作助手用于编辑器里的空格、“/AI”和选中文字改写。">
+        <SettingsRow
+          icon={rowIcon(Sparkles)}
+          label="AI 服务"
+          detail={connectedCount > 0 ? `已连接 ${connectedCount}` : '未连接'}
+          chevron
+          onClick={() => push({ kind: 'ai-services' })}
+        />
+        <SettingsRow
+          icon={rowIcon(MessageCircle)}
+          label="对话默认模型"
+          detail={staleDetail(chatChoice)}
+          chevron
+          onClick={() => push({ kind: 'chat-model' })}
+        />
+        <SettingsRow
+          icon={rowIcon(PenLine)}
+          label="写作助手模型"
+          detail={staleDetail(writingChoice)}
+          chevron
+          onClick={() => push({ kind: 'writing-model' })}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup header="外观" inset="icon">
+        <SettingsRow icon={rowIcon(SunMoon)} label="主题" detail={themeLabel(theme)} chevron onClick={() => push({ kind: 'theme' })} />
+        <SettingsRow
+          icon={rowIcon(Type)}
+          label="字体"
+          detail={getFontFamilyPreset(typography.fontFamily).label}
+          chevron
+          onClick={() => push({ kind: 'font' })}
+        />
+        <SettingsRow
+          icon={rowIcon(CaseSensitive)}
+          label="字号"
+          detail={getFontSizePreset(typography.fontSize).label}
+          chevron
+          onClick={() => push({ kind: 'font-size' })}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup header="数据" inset="icon" footer="导出的备份包含全部笔记、对话、历史版本和附件。">
+        <SettingsRow
+          icon={rowIcon(Trash2)}
+          label="回收站"
+          detail={trashedPages.length > 0 ? String(trashedPages.length) : undefined}
+          chevron
+          onClick={() => push({ kind: 'trash' })}
+        />
+        <SettingsRow icon={rowIcon(Upload)} label="导入 Markdown / HTML" onClick={() => fileInputRef.current?.click()} />
+        <SettingsRow icon={rowIcon(Download)} label="导出备份" href="/api/export" download />
+        <SettingsRow icon={rowIcon(ArchiveRestore)} label="从备份恢复…" onClick={() => backupInput.current?.click()} />
+        {recovery.length > 0 && (
+          <SettingsRow
+            icon={rowIcon(FileClock)}
+            label="未同步的草稿"
+            detail={String(recovery.length)}
+            chevron
+            onClick={() => push({ kind: 'drafts' })}
+          />
+        )}
+      </SettingsGroup>
+
+      <SettingsGroup inset="icon">
+        {!isInstalled && (
+          <SettingsRow
+            icon={rowIcon(PlusSquare)}
+            label="添加到主屏幕"
+            chevron={!isInstallable}
+            onClick={() => void handleInstallRow()}
+          />
+        )}
+        <SettingsRow icon={rowIcon(Lightbulb)} label="使用技巧" chevron onClick={() => push({ kind: 'tips' })} />
+        <SettingsRow icon={rowIcon(Info)} label="关于" detail={version} chevron onClick={() => push({ kind: 'about' })} />
+      </SettingsGroup>
+
+      {showLogout && (
+        <SettingsGroup>
+          <SettingsRow label="退出登录" tone="destructive" center onClick={() => void onLogout().catch(() => onNotify('退出失败'))} />
+        </SettingsGroup>
+      )}
+    </SettingsPage>
+  );
+
+  const importCount = importPreview?.length ?? 0;
+  const importWarnings = useMemo(() => (importPreview || []).filter((item) => item.warnings.length > 0).length, [importPreview]);
+
   return (
-    <div className="relative min-h-0 flex-1 flex flex-col h-full bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]">
+    <div className="relative min-h-0 flex-1 flex flex-col h-full overflow-hidden">
       <input
         ref={fileInputRef}
         type="file"
@@ -238,569 +567,90 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           e.target.value = '';
         }}
       />
+      <input
+        ref={backupInput}
+        type="file"
+        accept=".json,application/json"
+        hidden
+        onChange={(event) => {
+          setBackup(event.target.files?.[0] ?? null);
+          event.target.value = '';
+        }}
+      />
 
-      <input ref={backupInput} type="file" accept=".json,application/json" hidden onChange={(event) => {
-        setBackup(event.target.files?.[0] ?? null);
-        event.target.value = '';
-      }} />
+      <SettingsStack root={root} screens={screens} onPop={pop} />
 
-      {/* Header */}
-      <header
-        data-ui-header
-        className="shrink-0 px-3.5 sm:px-5 pb-2.5 flex items-center justify-between border-b border-black/[0.06] dark:border-white/[0.07]"
-        style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
-      >
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="返回"
-          className="notion-press h-10 px-1.5 -ml-1.5 rounded-xl flex items-center gap-0.5 text-[#787774] dark:text-[#ABA9A4] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
-        >
-          <ChevronLeft className="w-[21px] h-[21px]" strokeWidth={1.95} />
-          <span className="text-[16px] font-semibold text-[#191919] dark:text-[#EBEBEB]">设置</span>
-        </button>
-      </header>
-
-      {/* Scrollable Settings Sections */}
-      <main
-        className="notion-scroll flex-1 px-4 sm:px-6 pt-5"
-        style={{ paddingBottom: 'calc(var(--safe-bottom) + 32px)' }}
-      >
-        <div className="max-w-[640px] mx-auto space-y-7 pb-8">
-          {/* 1. Theme & Appearance — Sliding Liquid Glass Droplet Lens */}
-          <section aria-label="外观与主题">
-            <h2 className="text-[13.5px] font-medium text-[#787774] dark:text-[#8E8C87] mb-2.5 px-1">
-              外观与主题
-            </h2>
-            <NotionGlassSegmented<ThemePreference>
-              ariaLabel="外观与主题"
-              value={theme}
-              onChange={onChangeTheme}
-              options={[
-                { value: 'system', label: '跟随系统', icon: <Monitor className="w-4 h-4" /> },
-                { value: 'dark', label: '深色模式', icon: <Moon className="w-4 h-4" /> },
-                { value: 'light', label: '浅色模式', icon: <Sun className="w-4 h-4" /> },
-              ]}
-            />
-          </section>
-
-          {/* 1.5. Native iPhone Typography & Font Size */}
-          <section aria-label="字体与字号">
-            <div className="flex items-baseline justify-between mb-2.5 px-1">
-              <h2 className="text-[13.5px] font-medium text-[#787774] dark:text-[#8E8C87]">
-                字体与字号
-              </h2>
-              <span className="text-[12px] text-[#9B9A97] dark:text-[#7F7E7A] tabular-nums">
-                iPhone 原生字体 · {getFontSizePreset(typography.fontSize).hint}
-              </span>
-            </div>
-
-            <div className="rounded-2xl border border-black/[0.07] dark:border-white/[0.08] bg-[#F7F6F4]/75 dark:bg-[#222220] p-3.5 space-y-4">
-              {/* Live Typography Preview */}
-              <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#191919] border border-black/[0.055] dark:border-white/[0.065] px-3.5 py-3">
-                <div
-                  className="font-semibold text-[#191919] dark:text-[#EBEBEB] leading-[1.35] mb-1"
-                  style={{ fontSize: 'calc(18px * var(--font-scale, 1))' }}
-                >
-                  我的知识工作台 · Notion
-                </div>
-                <p
-                  className="text-[#4A4945] dark:text-[#C7C6C2] leading-[1.55]"
-                  style={{ fontSize: 'calc(15px * var(--font-scale, 1))' }}
-                >
-                  记录灵感、整理思路与高效协作，支持实时预览 120Hz 排版质感。
-                </p>
-              </div>
-
-              {/* Native iOS Font Picker */}
-              <div>
-                <div className="text-[12.5px] font-medium text-[#787774] dark:text-[#9B9A97] mb-2 px-0.5">
-                  字体风格
-                </div>
-                <div
-                  role="radiogroup"
-                  aria-label="字体风格"
-                  className="grid grid-cols-2 sm:grid-cols-5 gap-2"
-                >
-                  {NATIVE_IOS_FONTS.map((font, index) => {
-                    const active = typography.fontFamily === font.id;
-                    return (
-                      <button
-                        key={font.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        data-glass-press="subtle"
-                        onClick={() => handleChangeFontFamily(font.id)}
-                        className={`relative rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer min-h-[66px] flex flex-col justify-between ${
-                          index === 0 ? 'col-span-2 sm:col-span-1' : ''
-                        } ${
-                          active
-                            ? 'bg-[#FFFFFF] dark:bg-[#2E2E2B] border border-[#2383E2] dark:border-[#529CCA] shadow-[0_1px_4px_rgba(35,131,226,0.12)]'
-                            : 'bg-[#FFFFFF]/70 dark:bg-[#1B1B1A] border border-black/[0.06] dark:border-white/[0.07] hover:bg-[#FFFFFF] dark:hover:bg-[#262624]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span
-                            className="text-[17px] font-semibold leading-none text-[#191919] dark:text-[#EBEBEB]"
-                            style={{ fontFamily: font.cssStack }}
-                          >
-                            {font.sample}
-                          </span>
-                          {active && (
-                            <span className="w-4 h-4 rounded-full bg-[#2383E2] text-white inline-flex items-center justify-center shrink-0">
-                              <Check className="w-2.5 h-2.5" strokeWidth={3} />
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1.5 min-w-0">
-                          <div className="text-[13px] font-medium text-[#191919] dark:text-[#EBEBEB] truncate">
-                            {font.label}
-                          </div>
-                          <div className="text-[11px] text-[#8A8985] dark:text-[#8E8C87] truncate mt-0.5">
-                            {font.subtitle}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Reading Font Size */}
-              <div>
-                <div className="flex items-center justify-between mb-2 px-0.5">
-                  <span className="text-[12.5px] font-medium text-[#787774] dark:text-[#9B9A97]">
-                    阅读字号
-                  </span>
-                  <span className="text-[12px] text-[#9B9A97] dark:text-[#7F7E7A] select-none" aria-hidden="true">
-                    <span className="text-[11px]">A</span>
-                    <span className="mx-1.5 opacity-50">—</span>
-                    <span className="text-[14px] font-medium">A</span>
-                  </span>
-                </div>
-                <NotionGlassSegmented<FontSizeId>
-                  ariaLabel="阅读字号"
-                  value={typography.fontSize}
-                  onChange={handleChangeFontSize}
-                  options={FONT_SIZE_PRESETS.map((preset) => ({
-                    value: preset.id,
-                    label: preset.label,
-                    ariaLabel: `${preset.label}字号（${preset.hint}）`,
-                  }))}
-                />
-              </div>
-            </div>
-          </section>
-
-          {/* 2. PWA Installation (Mandatory per pwa-integration skill) */}
-          {!isInstalled && (
-            <section aria-label="安装为桌面应用">
-              <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-2.5 px-1">
-                iPhone / 桌面 PWA 安装
-              </h2>
-              <div className="p-4 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-[15px] font-medium">安装到主屏幕</div>
-                  <div className="text-[13px] text-[#777773] dark:text-[#8E8C87] mt-0.5">
-                    全屏独立窗口运行，支持安全区适配与本地 IndexedDB 离线草稿
-                  </div>
-                </div>
-                {isInstallable ? (
-                  <button
-                    type="button"
-                    onClick={() => void install()}
-                    className="shrink-0 h-10 px-4 rounded-xl bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] text-[14px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Smartphone className="w-4 h-4" />
-                    <span>立即安装</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setShowIOSGuide(true)}
-                    className="shrink-0 h-10 px-4 rounded-xl bg-black/[0.07] dark:bg-white/[0.10] text-[14px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Share className="w-4 h-4" />
-                    <span>{isIOS ? 'iOS 安装步骤' : '安装指南'}</span>
-                  </button>
-                )}
-              </div>
-            </section>
-          )}
-
-          {/* 3. Multi-Protocol Model Registry & Verification */}
-          <section aria-label="模型与协议">
-            <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-1 px-1">
-              模型与多协议适配
-            </h2>
-            <p className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] mb-3 px-1">
-              选择要使用的默认模型。服务商配置支持自动获取模型列表和手动填写 ID，保存后密钥仅由服务端读取。
-            </p>
-            <button type="button" onClick={() => onChangeDefaultModel('')} className="mb-2 min-h-9 px-2 text-[13px] text-[#787774] underline">
-              {defaultModelRef ? '清除默认模型' : '每次新对话手动选模型'}
-            </button>
-            <div className="space-y-2.5">
-              {providers.map((prov) => {
-                const test = testResults[prov.id];
-                return (
-                  <div
-                    key={prov.id}
-                    className="p-3.5 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07] space-y-2.5"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-[15px] font-medium">{prov.name}</div>
-                        <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate mt-0.5">
-                          {prov.configured ? '服务端已就绪' : `待配置：${prov.envVarHint}`} · {prov.baseUrlDisplay}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                      <button type="button" onClick={() => openProvider(prov)} className="h-9 px-2 rounded-xl text-[13px]">配置</button>
-                      <button
-                        type="button"
-                        onClick={() => void handleTestProvider(prov.id)}
-                        disabled={testingProto === prov.id}
-                        className="shrink-0 h-9 px-3 rounded-xl bg-black/[0.06] dark:bg-white/[0.09] text-[13px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-black/[0.10] dark:hover:bg-white/[0.14]"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${testingProto === prov.id ? 'animate-spin' : ''}`}
-                        />
-                        <span>测试回复</span>
-                      </button>
-                      </div>
-                    </div>
-
-                    {test && (
-                      <div
-                        className={`text-[12.5px] px-3 py-2 rounded-xl ${
-                          test.ok
-                            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
-                        }`}
-                      >
-                        {test.message}
-                        {test.latencyMs > 0 ? ` · ${test.latencyMs}ms` : ''}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap gap-1.5">
-                      {prov.models.map((m) => {
-                        const active = m.id === defaultModelRef;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => onChangeDefaultModel(m.id)}
-                            className={`h-8 px-3 rounded-lg text-[13px] inline-flex items-center gap-1.5 transition-colors ${
-                              active
-                                ? 'bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] font-medium'
-                                : 'bg-black/[0.05] dark:bg-white/[0.06] text-[#272725] dark:text-[#EBEBEB]'
-                            }`}
-                          >
-                            {active && <Check className="w-3.5 h-3.5" />}
-                            <span>{m.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* 3b. Fast model for in-editor AI */}
-          <section aria-label="编辑器 AI 模型">
-            <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-1 px-1">编辑器 AI 模型</h2>
-            <p className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] mb-3 px-1">
-              用于选区改写、续写与空格唤起的 AI。可单独选择模型，或跟随默认模型。
-            </p>
-            <div className="flex flex-wrap gap-1.5 p-3 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07]">
-              {[{ id: '', label: '跟随默认模型' }, ...providers.filter((p) => p.configured).flatMap((p) => p.models.map((m) => ({ id: m.id, label: `${p.name} · ${m.label}` })))].map((m) => {
-                const active = (fastModelRef || '') === m.id;
-                return (
-                  <button
-                    key={m.id || 'default'}
-                    type="button"
-                    onClick={() => onChangeFastModel(m.id)}
-                    className={`h-8 px-3 rounded-lg text-[13px] inline-flex items-center gap-1.5 transition-colors ${
-                      active
-                        ? 'bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] font-medium'
-                        : 'bg-black/[0.05] dark:bg-white/[0.06] text-[#272725] dark:text-[#EBEBEB]'
-                    }`}
-                  >
-                    {active && <Check className="w-3.5 h-3.5" />}
-                    <span>{m.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* 4. Import & Backup Export */}
-          <section aria-label="导入与导出">
-            <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-2.5 px-1">
-              导入与备份导出
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="p-4 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07] flex items-center gap-3 text-left hover:bg-[#EAEAE8] dark:hover:bg-[#31312E]"
-              >
-                <span className="w-10 h-10 rounded-xl bg-black/[0.06] dark:bg-white/[0.08] flex items-center justify-center shrink-0">
-                  <Upload className="w-5 h-5" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-[15px] font-medium">导入 Markdown / HTML</div>
-                  <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87]">
-                    先预览映射结构，再批量生成页面
-                  </div>
-                </div>
-              </button>
-
-              <a
-                href="/api/export"
-                download
-                className="p-4 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07] flex items-center gap-3 text-left hover:bg-[#EAEAE8] dark:hover:bg-[#31312E]"
-              >
-                <span className="w-10 h-10 rounded-xl bg-black/[0.06] dark:bg-white/[0.08] flex items-center justify-center shrink-0">
-                  <Download className="w-5 h-5" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-[15px] font-medium">导出完整备份</div>
-                  <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87]">
-                    包含笔记、对话、历史版本及附件原件
-                  </div>
-                </div>
-              </a>
-            </div>
-          </section>
-
-          <button type="button" className="min-h-11 px-3 text-[14px] underline" onClick={() => backupInput.current?.click()}>从备份恢复</button>
-          {recovery.length > 0 && (
-            <section aria-label="本地恢复草稿" className="space-y-2">
-              <h2 className="text-[14px] font-medium">本地恢复草稿</h2>
-              {recovery.map(({ draft }) => (
-                <button type="button" key={draft.draftId} className="flex items-center gap-2 min-h-11 px-2 underline" onClick={() => {
-                  const blocks = draft.blocks.map((block, index) => ({ ...block, pageId: draft.base.id, orderKey: index + 1, updatedAt: draft.base.updatedAt }));
-                  const url = URL.createObjectURL(new Blob([blocksToMarkdown(draft.title, blocks)], { type: 'text/markdown;charset=utf-8' }));
-                  const link = document.createElement('a');
-                  link.href = url;
-                  link.download = (draft.title || '本地草稿') + '.md';
-                  link.click();
-                  setTimeout(() => URL.revokeObjectURL(url), 1000);
-                }}><Download className="w-4 h-4" />{draft.title || '无标题'}</button>
-              ))}
-            </section>
-          )}
-
-          {/* 5. Trash (Soft-deleted pages with restore & explicit confirmed delete) */}
-          <section ref={trashSection} aria-label="回收站">
-            <h2 className="text-[13.5px] font-medium text-[#777773] dark:text-[#8E8C87] mb-2.5 px-1">
-              回收站 ({trashedPages.length})
-            </h2>
-            {trashedPages.length === 0 ? (
-              <div className="p-4 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] text-[14px] text-[#777773] dark:text-[#8E8C87]">
-                回收站为空。移入回收站的页面可随时在此恢复。
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {trashedPages.map((p) => (
-                  <div
-                    key={p.id}
-                    className="p-3 rounded-2xl bg-[#F4F4F3] dark:bg-[#282826] border border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span>{p.icon || '📄'}</span>
-                      <span className="text-[15px] truncate">{p.title || '无标题'}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onRestorePage(p.id)}
-                        aria-label={`恢复页面 ${p.title}`}
-                        className="h-9 px-3 rounded-xl bg-black/[0.06] dark:bg-white/[0.09] text-[13px] inline-flex items-center gap-1"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>恢复</span>
-                      </button>
-
-                      {confirmDeleteId === p.id ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onPermanentDeletePage(p.id);
-                            setConfirmDeleteId(null);
-                          }}
-                          className="h-9 px-3 rounded-xl bg-red-600 text-white text-[13px] font-medium"
-                        >
-                          确认彻底删除
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(p.id)}
-                          aria-label={`彻底删除页面 ${p.title}`}
-                          className="w-9 h-9 rounded-xl flex items-center justify-center text-red-500 hover:bg-red-500/10"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-            {trashedPages.length > 0 && (
-              <button type="button" onClick={async () => {
-                if (!confirmEmpty) { setConfirmEmpty(true); return; }
-                setEmptyingTrash(true);
-                try { await api.emptyTrash(); onImportCommitted(); setConfirmEmpty(false); onNotify('已清空回收站'); }
-                catch (error) { onNotify(error instanceof Error ? error.message : '清空失败'); }
-                finally { setEmptyingTrash(false); }
-              }} disabled={emptyingTrash} className="min-h-11 px-2 text-red-600 text-[14px]">
-                {confirmEmpty ? '确认清空回收站' : '清空回收站'}
-              </button>
-            )}
-          </section>
-          <div className="pt-2 border-t border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between gap-3">
-            <button type="button" onClick={() => void onLogout().catch(() => onNotify('退出失败'))} className="min-h-11 px-2 text-[14px] text-[#787774]">退出登录</button>
-            <div className="flex items-center gap-2.5 text-[12.5px] text-[#8F8E8A] dark:text-[#8E8C87]">
-              <span className="tabular-nums">
-                myNotion v{document.querySelector('meta[name="mynotion-release"]')?.getAttribute('content') || '2.4.0'}
-              </span>
-              <button
-                type="button"
-                onClick={async () => {
-                  if (navigator.onLine === false) {
-                    onNotify('当前处于离线模式，联网后再刷新版本');
-                    return;
-                  }
-                  onNotify('正在检查更新并刷新缓存…');
-                  try {
-                    if ('serviceWorker' in navigator) {
-                      const regs = await navigator.serviceWorker.getRegistrations();
-                      await Promise.all(regs.map((r) => r.unregister()));
-                    }
-                    if ('caches' in window) {
-                      const keys = await caches.keys();
-                      await Promise.all(keys.map((k) => caches.delete(k)));
-                    }
-                  } catch {
-                    // ignore cache cleanup failures and still hard reload
-                  }
-                  window.location.reload();
-                }}
-                className="h-8 px-2.5 rounded-lg bg-black/[0.045] dark:bg-white/[0.06] text-[12.5px] text-[#37352F] dark:text-[#EBEBEB] inline-flex items-center gap-1 hover:bg-black/[0.08] dark:hover:bg-white/[0.1]"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>刷新版本</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </main>
-
-      <ActionSheet open={Boolean(providerEdit)} title={providerEdit?.name} onClose={() => { setProviderEdit(null); setProviderKey(''); }}>
-        <form className="space-y-3 px-3 pb-3" onSubmit={(event) => { event.preventDefault(); void saveProvider(false); }}>
-          <label className="block text-[13px]">API 地址
-            <input type="url" value={providerEndpoint} onChange={(event) => setProviderEndpoint(event.target.value)} className="mt-1 block min-h-11 w-full rounded-xl bg-black/5 dark:bg-white/8 px-3" placeholder="使用服务商默认地址" />
-          </label>
-          <label className="block text-[13px]">API Key
-            <input type="password" autoComplete="off" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} className="mt-1 block min-h-11 w-full rounded-xl bg-black/5 dark:bg-white/8 px-3" placeholder="留空沿用现有密钥" />
-          </label>
-          <label className="block text-[13px]">模型 ID，每行一个
-            <textarea rows={4} value={providerModels} onChange={(event) => setProviderModels(event.target.value)} className="mt-1 block w-full rounded-xl bg-black/5 dark:bg-white/8 px-3 py-2" />
-          </label>
-          {providerError && <p role="status" className="text-[13px] text-amber-700 dark:text-amber-400">{providerError}</p>}
-          <div className="flex justify-end gap-2">
-            <button type="button" disabled={savingProvider} onClick={() => void saveProvider(true)} className="min-h-11 px-3 text-[14px]">保存并获取模型</button>
-            <button type="submit" disabled={savingProvider} className="min-h-11 rounded-xl bg-[#272725] dark:bg-[#EBEBEB] px-4 text-[14px] text-white dark:text-[#191919]">保存</button>
-          </div>
-        </form>
-      </ActionSheet>
-      <ActionSheet open={Boolean(backup)} title="恢复工作区备份" onClose={() => { if (!backupBusy) setBackup(null); }}>
-        <div className="space-y-3 px-3 pb-3 text-[14px]">
-          <p>恢复 {backup?.name} 会替换当前工作区的已同步内容。</p>
-          <button type="button" onClick={() => void restoreBackup()} disabled={backupBusy} className="min-h-11 rounded-xl bg-[#272725] dark:bg-[#EBEBEB] px-4 text-white dark:text-[#191919]">
-            {backupBusy ? '恢复中…' : '恢复备份'}
+      {/* Restore from backup: destructive confirm */}
+      <ActionSheet open={Boolean(backup)} title="从备份恢复" onClose={() => { if (!backupBusy) setBackup(null); }}>
+        <div className="px-2 pb-2 space-y-2">
+          <p className="px-2 pt-1 text-[14.5px] leading-[1.55] text-[#3A3A3C] dark:text-[#D1D1D6]">
+            用「{backup?.name}」替换现在的全部笔记和对话？替换后无法撤销，建议先导出一份备份。
+          </p>
+          <button
+            type="button"
+            onClick={() => void restoreBackup()}
+            disabled={backupBusy}
+            className="w-full h-12 rounded-xl bg-[#FF3B30] text-white text-[16px] font-semibold disabled:opacity-50"
+          >
+            {backupBusy ? '正在恢复…' : '恢复并替换'}
+          </button>
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={() => setBackup(null)}
+            className="w-full h-12 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-[16px] text-[#191919] dark:text-[#EBEBEB]"
+          >
+            取消
           </button>
         </div>
       </ActionSheet>
 
-      {/* Import Preview Sheet */}
+      {/* Import preview */}
       <ActionSheet
         open={Boolean(importPreview)}
         title="导入预览"
-        subtitle={importPreview ? `已解析 ${importPreview.length} 个页面，确认后写入工作区` : ''}
+        subtitle={importPreview ? `将新建 ${importCount} 个页面${importWarnings ? `，${importWarnings} 个有提示` : ''}` : ''}
         onClose={() => setImportPreview(null)}
       >
         {importPreview && (
           <div className="p-2 space-y-3">
-            <div className="space-y-1.5 max-h-[45dvh] overflow-y-auto">
-              {importPreview.map((item) => (
+            <div className="max-h-[45dvh] overflow-y-auto rounded-xl bg-[#F2F2F7] dark:bg-[#1C1C1E]">
+              {importPreview.map((item, index) => (
                 <div
                   key={item.tempId}
-                  className="p-3 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C]"
+                  className={`px-3.5 py-2.5 ${index > 0 ? 'border-t border-black/[0.06] dark:border-white/[0.07]' : ''}`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[15px] font-medium truncate">
-                      {item.icon || '📄'} {item.title}
+                      {item.icon || '📄'} {displayTitle(item.title)}
                     </span>
-                    <span className="text-[12px] text-[#777773] tabular-nums shrink-0">
-                      {item.blockCount} 个块
-                    </span>
+                    <span className="text-[12.5px] text-[#8A8A8E] tabular-nums shrink-0">{item.blockCount} 段</span>
                   </div>
                   {item.warnings.length > 0 && (
-                    <div className="text-[12px] text-amber-500 mt-1">{item.warnings.join('；')}</div>
+                    <div className="text-[12.5px] text-[#C4610F] dark:text-[#F0A045] mt-1">{item.warnings.join('；')}</div>
                   )}
                 </div>
               ))}
             </div>
-            <div className="flex justify-end gap-2 pt-1">
+            <div className="flex gap-2">
               <button
                 type="button"
                 onClick={() => setImportPreview(null)}
-                className="h-10 px-4 rounded-xl text-[14px] text-[#777773]"
+                className="flex-1 h-12 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-[16px] text-[#191919] dark:text-[#EBEBEB]"
               >
                 取消
               </button>
               <button
                 type="button"
-                disabled={importing}
+                disabled={importing || importCount === 0}
                 onClick={() => void handleCommitImport()}
-                className="h-10 px-5 rounded-xl text-[14px] font-medium bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] disabled:opacity-40"
+                className="flex-1 h-12 rounded-xl bg-[#2383E2] text-white text-[16px] font-semibold disabled:opacity-40"
               >
-                {importing ? '导入中…' : '确认导入工作区'}
+                {importing ? '正在导入…' : `导入 ${importCount} 个页面`}
               </button>
             </div>
           </div>
         )}
-      </ActionSheet>
-
-      {/* iOS Safari Add to Home Screen Guide */}
-      <ActionSheet
-        open={showIOSGuide}
-        title="添加到主屏幕 (PWA)"
-        onClose={() => setShowIOSGuide(false)}
-      >
-        <div className="p-3 space-y-3 text-[14.5px] leading-[1.6] text-[#272725] dark:text-[#EBEBEB]">
-          <p>在 iPhone Safari 中安装本工作台以获得原生全屏体验：</p>
-          <ol className="list-decimal pl-5 space-y-1.5 text-[#555552] dark:text-[#C5C4BF]">
-            <li>点击 Safari 底部工具栏中的 <strong>分享</strong> 图标。</li>
-            <li>向下滚动操作列表，轻点 <strong>添加到主屏幕</strong>。</li>
-            <li>确认名称后点击右上角 <strong>添加</strong>，即可像原生 App 一样独立全屏启动。</li>
-          </ol>
-          <button
-            type="button"
-            onClick={() => setShowIOSGuide(false)}
-            className="w-full h-11 rounded-xl bg-[#272725] dark:bg-[#EBEBEB] text-white dark:text-[#191919] font-medium mt-2"
-          >
-            知道了
-          </button>
-        </div>
       </ActionSheet>
     </div>
   );

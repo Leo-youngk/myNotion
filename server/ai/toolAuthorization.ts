@@ -17,10 +17,11 @@ export type ToolIntent =
 const CONSTRUCTIVE_INTENTS = new Set<ToolIntent>(['write', 'restore', 'settings', 'navigate', 'export']);
 
 const destructiveInstructions: Partial<Record<ToolIntent, RegExp>> = {
-  trash: /删除|删掉|删这|删它|删了|删去|删一下|删吧|移入回收站|放进回收站|丢进回收站|清理|清掉|合并|\b(trash|delete|remove|merge)\b/i,
+  // 清理/合并/remove are deliberately absent: "清理一下格式" or "合并这两段" must never authorize trashing pages.
+  trash: /删除|删掉|删这|删它|删了|删去|删一下|删吧|全删|都删|删光|删干净|全部删|统统删|移入回收站|放进回收站|丢进回收站|扔进回收站|移到回收站|清掉.{0,6}(?:页面|笔记|文档|这篇|这页)|\b(trash|delete)\b/i,
   permanent: /永久.{0,10}(删除|清除|移除|删掉)|彻底.{0,10}(删除|清除|移除|删掉)|不可恢复.{0,10}(删除|删掉)|\b(permanently delete|delete permanently|permanent deletion|purge)\b/i,
   empty_trash: /清空.{0,6}回收站|回收站.{0,6}清空|清除回收站(里的)?所有|\b(empty|clear|purge) (the )?(trash|recycle bin)\b/i,
-  delete_thread: /删除|删掉|删这|删它|删了|删吧|移除|清掉|\b(delete|remove)\b/i,
+  delete_thread: /删除|删掉|删这|删它|删了|删吧|全删|都删|删光|移除|清掉|\b(delete|remove)\b/i,
   delete_agent: /删除|删掉|删这|删它|删了|删吧|移除|\b(delete|remove)\b/i,
   delete_attachment: /删除|删掉|删这|删它|删了|删吧|清理|移除|\b(delete|remove)\b/i,
   restore_backup: /从.{0,30}备份恢复|用.{0,30}备份.{0,6}(恢复|还原)|恢复.{0,12}备份|\brestore (from )?(the )?backup\b/i,
@@ -35,8 +36,12 @@ const POSITIVE_WRITE_CUE =
 const DELETE_PROHIBITION =
   /(?:不要|不能|不得|别|禁止|请勿|不需要)\s*(?:永久|彻底)?(?:删除|删掉|清空|移除|清理)|\b(do not|don't|never)\s+(delete|remove|trash|purge|empty)\b/i;
 
+/**
+ * Short follow-ups to the assistant's own question or proposal ("对/好/批准/全删/1/选第二个").
+ * For destructive tools these only ever produce a confirmation card, never a direct execution.
+ */
 const SHORT_AFFIRMATIVE_CONFIRM =
-  /^(?:对|是的?|好(?:的|呀|啊|吧)?|可以|行|嗯|确认|同意|执行|继续|就这么办|按你说的来|ok|yes|sure|confirm|go ahead|do it)[\s，,。！!？?]*$/i;
+  /^(?:对|对的|是的?|好(?:的|呀|啊|吧|嘞)?|可以|行|嗯+|确认|确定|同意|批准|执行|继续|没问题|就这样|就这么办|按你说的来|全删|都删|删吧|[1-9]|第?[一二三四五1-9]个|选第?[一二三四五1-9]个?|选项[一二三四五1-9]|ok|okay|yes|sure|confirm|go ahead|do it)[\s，,。！!？?]*$/i;
 
 function stripQuoted(prompt: string): string {
   return prompt
@@ -119,11 +124,41 @@ export function authorizeTool(intent: ToolIntent, prompt: string): boolean {
 }
 
 export function authorizePageTarget(intent: ToolIntent, prompt: string, scope: ContextScope, page: Page): boolean {
-  if (intent !== 'trash' && intent !== 'permanent') return true;
+  return matchPageTarget(intent, prompt, scope, page) !== 'none';
+}
+
+/**
+ * How a destructive instruction points at a page:
+ * - 'explicit': the page ID or its title appears in the instruction;
+ * - 'implicit': only a pronoun ("这篇") on an attached page or a wildcard ("所有笔记") matches — needs a confirmation card;
+ * - 'none': the instruction does not point at this page.
+ */
+export type PageTargetMatch = 'explicit' | 'implicit' | 'none';
+
+const PAGE_NOUN = /篇|页面|这页|此页|该页|本页|整页|笔记|文档|\b(?:pages?|notes?|docs?)\b/i;
+const BLOCK_LEVEL_UNIT = /段|句|行|块|部分|内容|格式|空行|文字|这些话|这句话|标题|图片|表格|\b(?:paragraph|line|block|sentence)s?\b/i;
+
+function titleMentioned(prompt: string, title: string): boolean {
+  const clean = title.trim();
+  if (!clean) return false;
+  if (Array.from(clean).length >= 2 && prompt.includes(clean)) return true;
+  return ['《' + clean + '》', '「' + clean + '」', '“' + clean + '”', '"' + clean + '"'].some((quoted) => prompt.includes(quoted));
+}
+
+export function matchPageTarget(intent: ToolIntent, prompt: string, scope: ContextScope, page: Page): PageTargetMatch {
+  if (intent !== 'trash' && intent !== 'permanent') return 'explicit';
   const normalized = prompt.normalize('NFKC');
-  if (!authorizeTool(intent, normalized)) return false;
-  if (normalized.includes(page.id) || (page.title && normalized.includes(page.title))) return true;
-  if (scope.pageIds.includes(page.id) && /这|该|当前|选中|所选|引用|this|current|selected|referenced/i.test(normalized)) return true;
-  return intent === 'trash' && /重复|空白|空页面|所有|全部|这些|合并|duplicate|blank|empty|\ball\b|these|merge/i.test(normalized);
+  if (!authorizeTool(intent, normalized)) return 'none';
+  if (normalized.includes(page.id) || titleMentioned(normalized, page.title)) return 'explicit';
+  const hasPageNoun = PAGE_NOUN.test(normalized);
+  if (hasPageNoun && scope.pageIds.includes(page.id) && /这|该|当前|选中|所选|引用|this|current|selected|referenced/i.test(normalized)) return 'implicit';
+  if (hasPageNoun && intent === 'trash' && /重复|空白|空页面|所有|全部|这些|duplicate|blank|empty|\ball\b|these/i.test(normalized)) return 'implicit';
+  return 'none';
+}
+
+/** "删掉这一段多余的话" asks to delete content inside a page, not the page itself. */
+export function targetsContentInsidePage(prompt: string): boolean {
+  const normalized = stripQuoted(prompt);
+  return BLOCK_LEVEL_UNIT.test(normalized) && !PAGE_NOUN.test(normalized.replace(/这篇笔记里|页面里|笔记里|文档里|页面中|笔记中/g, ''));
 }
 

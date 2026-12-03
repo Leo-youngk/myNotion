@@ -17,10 +17,13 @@ interface TopCapsuleNavProps {
   onScrubEnd?: (targetTab: MainTab) => void;
 }
 
-const COMPACT_PILL_WIDTH = 48;
+// Measured on native Notion iOS (440pt Pro Max): 44pt tall capsules, 53pt icon-only pills, 8pt gaps,
+// 22pt glyph boxes with the 16pt label 6pt after the icon.
+const COMPACT_PILL_WIDTH = 53;
 const NAV_GAP = 8;
-const LABEL_HALF_SHIFT = 18;
-const ICON_TO_LABEL_OFFSET = 15;
+const PILL_RADIUS = 22;
+const LABEL_HALF_SHIFT = 19;
+const ICON_TO_LABEL_OFFSET = 17;
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -79,7 +82,7 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
     const delta = exp - COMPACT_PILL_WIDTH;
     const splitLeft = exp - clamped * delta;
     const rightInset = Math.max(0, w - splitLeft);
-    return `inset(0px ${rightInset.toFixed(1)}px 0px 0px round 20px)`;
+    return `inset(0px ${rightInset.toFixed(1)}px 0px 0px round ${PILL_RADIUS}px)`;
   });
   const chatsClip = useTransform([smooth, trackWidthMv], ([p, w]: number[]) => {
     const clamped = clamp01(p);
@@ -87,11 +90,11 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
     const delta = exp - COMPACT_PILL_WIDTH;
     const splitRight = exp - clamped * delta + NAV_GAP;
     const leftInset = Math.max(0, splitRight);
-    return `inset(0px 0px 0px ${leftInset.toFixed(1)}px round 20px)`;
+    return `inset(0px 0px 0px ${leftInset.toFixed(1)}px round ${PILL_RADIUS}px)`;
   });
   const transitScaleY = useTransform(smooth, (p) => {
     const clamped = clamp01(p);
-    return 1 - Math.sin(clamped * Math.PI) * 0.11;
+    return 1 - Math.sin(clamped * Math.PI) * 0.09;
   });
 
   // Smooth GPU opacity crossfades for active capsule fill & icon states (zero mid-swipe state commits)
@@ -210,19 +213,20 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
     <header
       data-ui-header
       data-glass-skip=""
-      className="notion-top-fade notion-top-fade-home pointer-events-none absolute inset-x-0 top-0 z-20 px-4 sm:px-5 pb-3.5 flex items-center gap-2"
-      style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
+      className="notion-top-fade notion-top-fade-home pointer-events-none absolute inset-x-0 top-0 z-20 pl-[18px] pr-4 sm:px-5 pb-3.5 flex items-center gap-1"
+      style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 6px))' }}
     >
       <div aria-hidden="true" className="notion-safe-top-shield notion-safe-top-shield-home" />
 
+      {/* Native workspace avatar: frosted ring with a hairline outline around a soft gray disc. */}
       <NotionGlassButton
         variant="ring"
         onClick={onOpenSettings}
-        aria-label="打开工作区设置"
+        aria-label="打开设置"
         title="设置"
-        className="pointer-events-auto shrink-0 w-10 h-10 rounded-full flex items-center justify-center"
+        className="pointer-events-auto shrink-0 w-11 h-11 mr-[3px] rounded-full flex items-center justify-center bg-white/75 dark:bg-white/[0.06] shadow-[inset_0_0_0_0.75px_rgba(0,0,0,0.17),0_1px_2px_rgba(0,0,0,0.04)] dark:shadow-[inset_0_0_0_0.75px_rgba(255,255,255,0.16)]"
       >
-        <span className="relative z-10 w-[22px] h-[22px] rounded-[6px] bg-[#37352F]/[0.1] dark:bg-white/[0.13] flex items-center justify-center text-[12.5px] font-semibold tracking-tight text-[#37352F] dark:text-[#EBEBEB]">
+        <span className="relative z-10 w-[30px] h-[30px] rounded-full bg-[#ECECEA] dark:bg-white/[0.1] flex items-center justify-center text-[18px] font-normal leading-none text-[#76756F] dark:text-[#BDBCB8]">
           {userInitial}
         </span>
       </NotionGlassButton>
@@ -236,7 +240,7 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         onTouchMove={handleNavTouchMove}
         onTouchEnd={finishScrub}
         onTouchCancel={finishScrub}
-        className="pointer-events-auto relative flex-1 min-w-0 h-10 select-none rounded-full touch-none"
+        className="pointer-events-auto relative flex-1 min-w-0 h-11 select-none rounded-full touch-none"
       >
         {/* Home capsule: idle base + GPU-faded active highlight */}
         <motion.div
@@ -268,25 +272,25 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         <motion.span
           aria-hidden="true"
           style={{ x: homeIconX }}
-          className="pointer-events-none absolute top-0 bottom-0 left-0 -ml-[9px] w-[18px] flex items-center justify-center will-change-transform"
+          className="pointer-events-none absolute top-0 bottom-0 left-0 -ml-[11px] w-[22px] flex items-center justify-center will-change-transform"
         >
           <motion.span
             style={{ opacity: homeIdleOpacity }}
             className="absolute inset-0 flex items-center justify-center text-[#8A8985] dark:text-[#9B9A97]"
           >
-            <NotionHomeIcon filled={false} className="w-[18px] h-[18px] shrink-0" />
+            <NotionHomeIcon filled={false} className="w-[22px] h-[22px] shrink-0" />
           </motion.span>
           <motion.span
             style={{ opacity: homeActiveOpacity }}
             className="absolute inset-0 flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
           >
-            <NotionHomeIcon filled className="w-[18px] h-[18px] shrink-0" />
+            <NotionHomeIcon filled className="w-[22px] h-[22px] shrink-0" />
           </motion.span>
         </motion.span>
         <motion.span
           aria-hidden="true"
           style={{ x: homeLabelX, opacity: homeLabelOpacity, scale: homeLabelScale }}
-          className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[15px] font-[550] leading-none tracking-[-0.01em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
+          className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[16px] font-[560] leading-none tracking-[-0.005em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
         >
           主页
         </motion.span>
@@ -295,25 +299,25 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         <motion.span
           aria-hidden="true"
           style={{ x: chatsIconX }}
-          className="pointer-events-none absolute top-0 bottom-0 left-0 -ml-[9px] w-[18px] flex items-center justify-center will-change-transform"
+          className="pointer-events-none absolute top-0 bottom-0 left-0 -ml-[11px] w-[22px] flex items-center justify-center will-change-transform"
         >
           <motion.span
             style={{ opacity: chatsIdleOpacity }}
             className="absolute inset-0 flex items-center justify-center text-[#8A8985] dark:text-[#9B9A97]"
           >
-            <NotionChatBubbleIcon filled={false} className="w-[18px] h-[18px] shrink-0" />
+            <NotionChatBubbleIcon filled={false} className="w-[22px] h-[22px] shrink-0" />
           </motion.span>
           <motion.span
             style={{ opacity: chatsActiveOpacity }}
             className="absolute inset-0 flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
           >
-            <NotionChatBubbleIcon filled className="w-[18px] h-[18px] shrink-0" />
+            <NotionChatBubbleIcon filled className="w-[22px] h-[22px] shrink-0" />
           </motion.span>
         </motion.span>
         <motion.span
           aria-hidden="true"
           style={{ x: chatsLabelX, opacity: chatsLabelOpacity, scale: chatsLabelScale }}
-          className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[15px] font-[550] leading-none tracking-[-0.01em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
+          className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[16px] font-[560] leading-none tracking-[-0.005em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
         >
           对话
         </motion.span>

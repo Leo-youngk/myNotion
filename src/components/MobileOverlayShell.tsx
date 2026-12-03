@@ -139,7 +139,8 @@ function useVelocityTracker() {
 }
 
 function defaultModalOrigin(vw: number, vh: number, safeBottom: number): RectLike {
-  const side = 16 + 48 + 10;
+  // Matches FloatingDock: 28px side margins, 48px search orb, 12px gap.
+  const side = 28 + 48 + 12;
   const dockBottom = computeDockBottomPx(safeBottom, false);
   return { x: side, y: vh - dockBottom - 48, width: Math.max(120, vw - side * 2), height: 48 };
 }

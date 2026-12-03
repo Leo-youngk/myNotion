@@ -39,7 +39,7 @@ test('private routes require an authenticated same-origin request and model secr
   const login = await app.request('/api/auth/login', { method: 'POST', body: JSON.stringify({ code: 'fixture-access' }) });
   assert.equal(login.status, 200);
   const cookie = login.headers.get('Set-Cookie')!.split(';')[0];
-  const response = await app.request('/api/providers/gemini', { method: 'PUT', headers: { Cookie: cookie }, body: JSON.stringify({ apiKey: 'fixture-key-not-for-browser', models: ['fixture'] }) });
+  const response = await app.request('/api/providers/gemini', { method: 'PUT', headers: { Cookie: cookie }, body: JSON.stringify({ apiKey: 'fixture-key-not-for-browser', models: ['fixture'], test: false }) });
   assert.equal(response.status, 200);
   assert.equal((await response.text()).includes('fixture-key-not-for-browser'), false);
   assert.equal(providers.read().gemini.apiKey, 'fixture-key-not-for-browser');
@@ -47,7 +47,11 @@ test('private routes require an authenticated same-origin request and model secr
   assert.equal(JSON.stringify(store.exportWorkspace()).includes('providerVault'), false);
   const data = await app.request('/api/bootstrap', { headers: { Cookie: cookie } });
   assert.equal(data.headers.get('Cache-Control'), 'no-store');
-  assert.equal((await data.json()).defaultModelRef, '');
+  // No stored default: bootstrap falls back to the first model of the first connected provider.
+  const payload = await data.json() as { defaultModelRef: string; providers: { id: string; configured: boolean; models: { id: string }[] }[] };
+  const connected = payload.providers.find((provider) => provider.configured && provider.models.length);
+  assert.equal(payload.defaultModelRef, connected?.models[0].id);
+  assert.ok(payload.defaultModelRef);
 });
 
 test('failed persistence restores the last committed document and emits no change event', () => {
@@ -110,8 +114,12 @@ test('hierarchy, references, and idempotent full-access AI operations use the sa
   const revision = store.getPage(child.id)!.revision;
   const denied = await executeWorkspaceTool(store, 'permanently_delete_page', { page_id: child.id, base_revision: revision }, { ...context, toolCallId: 'denied', userInstruction: '删除这篇笔记' });
   assert.equal(denied.receipt.status, 'error');
+  // Pronoun-only target ("这篇") on an attached page asks for a confirmation card instead of trashing directly.
+  const implicit = await executeWorkspaceTool(store, 'trash_page', { page_id: child.id, base_revision: revision }, { ...context, toolCallId: 'implicit', userInstruction: '删除这篇笔记' });
+  assert.equal(implicit.receipt.status, 'pending_confirmation');
+  assert.equal(store.getPage(child.id)!.deletedAt, null);
   const args = { page_id: child.id, base_revision: revision };
-  const access = { ...context, toolCallId: 'trash', userInstruction: '删除这篇笔记' };
+  const access = { ...context, toolCallId: 'trash', userInstruction: '删除《有内容的笔记》' };
   const trash = await executeWorkspaceTool(store, 'trash_page', args, access);
   assert.equal(trash.receipt.status, 'success');
   const duplicate = await executeWorkspaceTool(store, 'trash_page', args, access);
@@ -120,7 +128,12 @@ test('hierarchy, references, and idempotent full-access AI operations use the sa
   const event = store.eventsSince(0).events.find((event) => event.type === 'page.trashed');
   assert.equal(event?.source, 'ai');
   store.restorePage(child.id);
-  const permanently = await executeWorkspaceTool(store, 'permanently_delete_page', { page_id: child.id, base_revision: store.getPage(child.id)!.revision }, { ...context, toolCallId: 'permanent', userInstruction: '永久删除这篇笔记' });
+  const permanentArgs = { page_id: child.id, base_revision: store.getPage(child.id)!.revision };
+  // Permanent deletion is irreversible: it always becomes a confirmation card first.
+  const proposed = await executeWorkspaceTool(store, 'permanently_delete_page', permanentArgs, { ...context, toolCallId: 'permanent', userInstruction: '永久删除这篇笔记' });
+  assert.equal(proposed.receipt.status, 'pending_confirmation');
+  assert.ok(store.getPage(child.id));
+  const permanently = await executeWorkspaceTool(store, 'permanently_delete_page', permanentArgs, { runId: 'confirm-permanent', toolCallId: 'confirmed', userInstruction: '用户确认执行', confirmed: true, source: 'user' });
   assert.equal(permanently.receipt.status, 'success');
   assert.equal(store.getPage(child.id), null);
   assert.equal(store.getToolOperation(permanently.receipt.opId)?.reversible, false);
@@ -412,3 +425,17 @@ test('destructive tool emits pending_confirmation on short follow-up and POST /a
   assert.equal(store.getPage(page.id)?.deletedAt, null, 'undoing confirmed trash must restore the page');
 });
 
+test('restoring a revision keeps document order even when storage returned blocks in id order', () => {
+  const store = new WorkspaceStore();
+  const page = store.createPage({ title: 'Order', blocks: ['一', '二', '三', '四'].map(paragraph), actor: 'user' });
+  // Durable Object storage decodes order-independent rows by entity id, not by orderKey.
+  const db = (store as unknown as { db: WorkspaceDatabase }).db;
+  db.blocks.sort((a, b) => (a.id < b.id ? 1 : -1));
+  for (const revision of db.revisions) revision.blocksSnapshot.reverse();
+  const before = store.getPage(page.id)!;
+  store.applyPageOps(page.id, { baseRevision: before.revision, operations: [{ type: 'delete', blockId: before.blocks[0].id }], actor: 'ai' });
+  const restored = store.restorePageRevision(page.id, before.revision);
+  assert.deepEqual(restored.blocks.map((b) => b.content), ['一', '二', '三', '四']);
+  const markdown = store.exportWorkspace().markdownFiles.find((f) => f.pageId === page.id)!.markdown;
+  assert.ok(markdown.indexOf('一') < markdown.indexOf('四'));
+});

@@ -132,6 +132,10 @@ export interface ToolReceipt {
   workspaceChanged?: boolean;
   reversible?: boolean;
   choices?: ToolChoicePrompt;
+  /** ISO time a pending_confirmation card was proposed; cards expire after ~30 min or once a newer run exists. */
+  proposedAt?: string;
+  /** Block IDs created by this write (create_page / patch_blocks insert), so follow-ups can reference them. */
+  createdBlockIds?: string[];
 }
 
 export interface MessageAttachment {
@@ -157,6 +161,8 @@ export interface ChatMessage {
   usage?: AiUsage;
   attachments?: MessageAttachment[];
   compactedMessages?: ChatMessage[];
+  /** Set on an assistant reply that was replaced by "重新生成"; hidden in the UI and excluded from model history. */
+  supersededBy?: string;
   createdAt: string;
 }
 
@@ -275,7 +281,11 @@ export interface BootstrapPayload {
 
 export interface AgentRunEvent {
   seq: number;
-  type: 'start' | 'delta' | 'tool_start' | 'tool_result' | 'confirmation_required' | 'usage' | 'finish' | 'error' | 'snapshot' | 'status';
+  /**
+   * 'thinking' is a transient heartbeat (≈1.5 s while the model streams reasoning) carrying `elapsedMs`.
+   * It is not replayed on reconnect; clients that don't know it simply ignore it.
+   */
+  type: 'start' | 'delta' | 'tool_start' | 'tool_result' | 'confirmation_required' | 'usage' | 'finish' | 'error' | 'snapshot' | 'status' | 'thinking';
   runId: string;
   threadId: string;
   timestamp: string;
@@ -288,7 +298,12 @@ export interface AgentRunEvent {
   usage?: AiUsage;
   run?: AiRunSnapshot;
   state?: AiRunSnapshot['state'];
+  /** For 'thinking' heartbeats: ms since the current model round started. */
+  elapsedMs?: number;
 }
+
+/** Where a run's prompt came from. A choice-card reply never authorizes destructive tools by itself. */
+export type AiRunOrigin = 'composer' | 'choice' | 'continue' | 'regenerate';
 
 export interface ImportPreviewItem {
   tempId: string;
@@ -343,6 +358,13 @@ export interface AiRunSnapshot {
   timeZone?: string;
   scope?: ContextScope;
   agentId?: string;
+  /** The user's original instruction, carried through every "继续" so its authorization survives continuations. */
+  rootInstruction?: string;
+  /** Assistant message this run replaces ("重新生成"). */
+  regenerateOf?: string;
+  origin?: AiRunOrigin;
+  /** Destructive tools always need a confirmation card in this run (e.g. it was started by a choice-card reply). */
+  confirmDestructive?: boolean;
 }
 
 export interface ToolOperationRecord {

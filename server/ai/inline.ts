@@ -4,6 +4,8 @@
  * about emitting only the content itself.
  */
 
+import { buildDateLine, DEFAULT_TIME_ZONE } from './clock';
+
 export type InlineAiMode = 'edit' | 'write';
 
 export interface InlineAiRequest {
@@ -19,6 +21,9 @@ export interface InlineAiRequest {
   after?: string;
   /** Prior turns of this AI session for follow-up refinement ("make it shorter"). */
   history?: { role: 'user' | 'assistant'; content: string }[];
+  /** Validated IANA zone of the device; defaults to Asia/Shanghai. */
+  timeZone?: string;
+  now?: Date;
 }
 
 const MAX_CONTEXT = 6000;
@@ -47,6 +52,8 @@ export function buildInlineSystemPrompt(req: InlineAiRequest): string {
   } else {
     rules.push('用户的光标位于文档中的某个位置，请根据要求在此处生成新内容，与上下文自然衔接，不要重复上下文已有的内容。');
   }
+  // Day-level date last, so the rules above stay a stable cache prefix.
+  rules.push(buildDateLine(req.now ?? new Date(), req.timeZone ?? DEFAULT_TIME_ZONE));
   return rules.join('\n');
 }
 

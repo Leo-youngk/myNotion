@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDown,
@@ -51,6 +51,20 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   onDismissKeyboard,
 }) => {
   const [tray, setTray] = useState<TrayMode>('none');
+  const [hasSelection, setHasSelection] = useState(false);
+
+  useEffect(() => {
+    const read = () => {
+      try {
+        const sel = editor.prosemirrorView?.state.selection;
+        setHasSelection(Boolean(sel && !sel.empty && editor.prosemirrorView.state.doc.textBetween(sel.from, sel.to, ' ').trim()));
+      } catch {
+        setHasSelection(false);
+      }
+    };
+    read();
+    return editor.onSelectionChange(read);
+  }, [editor]);
 
   const keepFocus = (e: React.SyntheticEvent) => {
     e.preventDefault();
@@ -356,8 +370,19 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         </button>
       </div>
 
-      {/* Row 2: Native Notion AI Quick Actions Strip (Video 01:19-01:25, 01:39) */}
+      {/* Row 2: AI quick actions. With text selected, "AI 改写" leads so iPhone users can find selection AI. */}
       <div className="flex items-center gap-2 px-3 h-[38px] border-t border-black/[0.055] dark:border-white/[0.06] bg-white/80 dark:bg-[#1E1E1C]/80">
+        {hasSelection && (
+          <button
+            type="button"
+            onMouseDown={keepFocus}
+            onClick={() => onOpenAi()}
+            className="notion-press h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[13.5px] font-medium bg-[#2383E2]/10 dark:bg-[#4C9EEB]/16 text-[#2383E2] dark:text-[#6AAEF0]"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>AI 改写</span>
+          </button>
+        )}
         <button
           type="button"
           onMouseDown={keepFocus}
@@ -365,17 +390,19 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           className="notion-press h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[13.5px] text-[#37352F] dark:text-[#E3E3E0] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
         >
           <Wand2 className="w-3.5 h-3.5 text-[#787774] dark:text-[#9B9A97]" />
-          <span>文字整理</span>
+          <span>润色</span>
         </button>
-        <button
-          type="button"
-          onMouseDown={keepFocus}
-          onClick={() => onOpenAi()}
-          className="notion-press h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[13.5px] text-[#37352F] dark:text-[#E3E3E0] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-[#787774] dark:text-[#9B9A97]" />
-          <span>AI 提问</span>
-        </button>
+        {!hasSelection && (
+          <button
+            type="button"
+            onMouseDown={keepFocus}
+            onClick={() => onOpenAi()}
+            className="notion-press h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[13.5px] text-[#37352F] dark:text-[#E3E3E0] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#787774] dark:text-[#9B9A97]" />
+            <span>AI 写作</span>
+          </button>
+        )}
       </div>
     </div>
   );

@@ -29,6 +29,8 @@ import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreat
 import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
+import { displayTitle, editableTitle } from '../lib/pageTitle';
+import { clockTime, friendlyTime } from '../lib/friendlyTime';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 import { rectOf } from './FloatingDock';
@@ -104,6 +106,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pageDeletedRemotely, setPageDeletedRemotely] = useState(false);
   const [title, setTitle] = useState(() => initialCachedPage?.title ?? '');
+  // '' and the legacy literal '无标题' both show the placeholder instead of real text (B1).
+  const titleText = editableTitle(title);
+  const titleLabel = displayTitle(title);
   const [titleFocused, setTitleFocused] = useState(false);
   const [editorFocused, setEditorFocused] = useState(false);
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
@@ -339,28 +344,28 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     }
   };
 
-  const restoreRevision = async (revNum: number) => {
+  const restoreRevision = async (rev: PageRevision) => {
     try {
       editorRef.current?.flush();
       await sync.flush();
       if (sync.record.draft) throw new Error('请先同步或保留当前草稿，再恢复历史版本');
-      const restored = await api.restorePageRevision(pageId, revNum, sync.record.snapshot?.revision);
+      const restored = await api.restorePageRevision(pageId, rev.newRevision, sync.record.snapshot?.revision);
       sync.absorb(restored);
       onPageMutated(restored);
       setShowRevisions(false);
-      onNotify(`已恢复至版本 r${revNum}`);
+      onNotify(`已恢复到 ${clockTime(rev.createdAt) || '所选'} 的版本`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '恢复版本失败');
     }
   };
 
   const exportPageMarkdown = () => {
-    const md = blocksToMarkdown(title || '无标题', toPageBlocks(pageId, blocksRef.current));
+    const md = blocksToMarkdown(titleLabel, toPageBlocks(pageId, blocksRef.current));
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(title || 'page').replace(/[\\/:*?"<>|]/g, '_')}.md`;
+    a.download = `${(titleText || 'page').replace(/[\\/:*?"<>|]/g, '_')}.md`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setShowPageActions(false);
@@ -380,7 +385,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     const draft = sync.record.draft;
     if (!conflictPage || !draft) return;
     try {
-      const copyTitle = (draft.title || '无标题') + '（冲突副本）';
+      const copyTitle = displayTitle(draft.title) + '（冲突副本）';
       const blocks = cloneBlocksWithFreshIds(draft.blocks, () => 'blk-' + generateUuid());
       const copy = await api.createPage({
         parentId: conflictPage.parentId, title: copyTitle, icon: conflictPage.icon, blocks,
@@ -413,7 +418,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   };
 
   const activeCover = COVER_PRESETS.find((c) => c.key === page?.coverKey);
-  const isFreshBlankPage = !isReadOnly && !title.trim() && blocksRef.current.length <= 1;
+  const isFreshBlankPage = !isReadOnly && !titleText.trim() && blocksRef.current.length <= 1;
 
   if (loading && !page) {
     return (
@@ -496,7 +501,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             className="sm:hidden min-w-0 flex-1 pointer-events-none origin-left will-change-transform"
           >
             <div className="text-[14.5px] font-semibold leading-[1.2] text-[#191919] dark:text-[#EBEBEB] truncate">
-              {title.trim() || '无标题'}
+              {titleLabel}
             </div>
             <div className="text-[11.5px] leading-[1.2] text-[#8F8E8A] dark:text-[#8E8C87] truncate mt-0.5">
               {parentLabel}
@@ -508,7 +513,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             {!hideBack && <span className="text-[#8F8E8A]">{parentLabel} /</span>}
             <span className="truncate max-w-[280px] px-1 py-0.5 font-medium">
               {page?.icon ? `${page.icon} ` : ''}
-              {title.trim() || '无标题'}
+              {titleLabel}
             </span>
           </nav>
         </div>
@@ -608,7 +613,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       {saveState === 'conflict' && conflictPage && (
         <div className="absolute z-30 inset-x-2 top-[calc(var(--safe-top)+54px)] rounded-xl px-4 py-2.5 bg-amber-100 dark:bg-amber-900 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[13.5px]">
           <span className="text-amber-700 dark:text-amber-300">
-            页面已在别处更新（r{conflictPage.revision}），你的修改暂存在本地。
+            页面已在别处更新，你的修改暂存在本地。
           </span>
           <div className="flex items-center gap-2">
             <button type="button" onClick={resolveConflictKeepBoth} className="h-8 px-3 rounded-lg bg-amber-600 text-white text-[12.5px] font-medium">
@@ -757,7 +762,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               readOnly={isReadOnly}
               onCompositionStart={() => { titleComposing.current = true; }}
               onCompositionEnd={(event) => { titleComposing.current = false; handleTitleChange(event.currentTarget.value); processDeferred(); }}
-              value={title}
+              value={titleText}
               onChange={(e) => {
                 handleTitleChange(e.target.value);
                 autoResizeTextarea(e.target);
@@ -835,25 +840,25 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 18, opacity: 0 }}
             transition={NOTION_SPRINGS.dock}
-            className="sm:hidden notion-bottom-fade pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-5 px-4 flex items-center gap-2.5"
+            className="sm:hidden notion-bottom-fade-home pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-5 px-7 flex items-center gap-3"
             style={{ paddingBottom: 'var(--dock-bottom)' }}
           >
             <NotionGlassButton
               variant="dock"
               onClick={openOutlineSheet}
               aria-label="页面目录大纲"
-              className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
             >
-              <Menu className="relative z-10 w-[19px] h-[19px]" strokeWidth={1.85} />
+              <Menu className="relative z-10 w-[22px] h-[22px]" strokeWidth={2} />
             </NotionGlassButton>
             <NotionGlassButton
               variant="dock"
               onClick={(e) => askPageAi(rectOf(e.currentTarget))}
               aria-label="万事问 AI"
-              className="pointer-events-auto flex-1 h-[48px] rounded-full px-3.5 flex items-center gap-2.5 text-left min-w-0"
+              className="notion-glass-clear pointer-events-auto flex-1 h-12 rounded-full pl-2 pr-4 flex items-center gap-2.5 text-left min-w-0"
             >
-              <NotionAiAvatar size={26} className="relative z-10 shrink-0" />
-              <span className="relative z-10 text-[16px] text-[#787774] dark:text-[#9B9A97] truncate select-none">
+              <NotionAiAvatar size={32} disc="white" className="relative z-10 shrink-0" />
+              <span className="relative z-10 text-[17px] text-[#73726E] dark:text-[#9B9A97] truncate select-none">
                 万事问 AI
               </span>
             </NotionGlassButton>
@@ -862,9 +867,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 variant="dock"
                 onClick={createSubpage}
                 aria-label="新建子页面"
-                className="pointer-events-auto shrink-0 w-[48px] h-[48px] rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+                className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
               >
-                <NotionComposeIcon className="relative z-10 w-[19px] h-[19px]" />
+                <NotionComposeIcon className="relative z-10 w-[24px] h-[24px]" />
               </NotionGlassButton>
             )}
           </motion.div>
@@ -875,7 +880,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       <ActionSheet
         open={showOutlineSheet}
         title="页面目录"
-        subtitle={title.trim() || '无标题'}
+        subtitle={titleLabel}
         onClose={() => setShowOutlineSheet(false)}
       >
         <div className="space-y-0.5 px-1 pb-2">
@@ -903,7 +908,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       </ActionSheet>
 
       {/* Page Actions (···) */}
-      <ActionSheet open={showPageActions} title={title.trim() || '页面操作'} onClose={() => setShowPageActions(false)}>
+      <ActionSheet open={showPageActions} title={titleText.trim() || '页面操作'} onClose={() => setShowPageActions(false)}>
         <div className="space-y-0.5 px-1 pb-1">
           {[
             ...(!isReadOnly
@@ -948,7 +953,6 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                     key: 'history',
                     icon: <History className="w-[18px] h-[18px] text-[#787774]" />,
                     label: '版本历史与恢复',
-                    extra: page ? <span className="ml-auto text-[12.5px] text-[#9B9A97] tabular-nums">r{page.revision}</span> : null,
                     run: () => void openRevisionsSheet(),
                   },
                   {
@@ -1005,7 +1009,6 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             >
               {item.icon}
               <span>{item.label}</span>
-              {'extra' in item ? item.extra : null}
             </button>
           ))}
 
@@ -1030,24 +1033,24 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       </ActionSheet>
 
       {/* Version History */}
-      <ActionSheet open={showRevisions} title="版本历史" subtitle="选择任意历史快照一键回滚" onClose={() => setShowRevisions(false)}>
+      <ActionSheet open={showRevisions} title="版本历史" subtitle="轻点“恢复”，回到那个时间的内容" onClose={() => setShowRevisions(false)}>
         <div className="space-y-1.5 p-1">
           {revisions.length === 0 ? (
-            <p className="p-4 text-[14px] text-[#787774]">暂无历史版本记录。</p>
+            <p className="p-4 text-[14px] text-[#787774]">还没有历史版本。</p>
           ) : (
             revisions.map((rev) => (
               <div key={rev.id} className="p-3 rounded-xl bg-[#F7F7F5] dark:bg-[#202020] flex items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="text-[14.5px] font-medium truncate">
-                    r{rev.newRevision} · {rev.summary}
+                  <div className="text-[14.5px] font-medium truncate tabular-nums">
+                    {friendlyTime(rev.createdAt)} · {rev.actor === 'ai' ? 'AI 编辑' : rev.actor === 'system' ? '系统' : '你编辑'}
                   </div>
-                  <div className="text-[12px] text-[#787774] dark:text-[#9B9A97] mt-0.5 tabular-nums">
-                    {rev.actor === 'ai' ? 'AI' : '手动编辑'} · {new Date(rev.createdAt).toLocaleString('zh-CN')} · {rev.blocksSnapshot.length} 个块
-                  </div>
+                  {rev.summary && (
+                    <div className="text-[12.5px] text-[#787774] dark:text-[#9B9A97] mt-0.5 truncate">{rev.summary}</div>
+                  )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => restoreRevision(rev.newRevision)}
+                  onClick={() => void restoreRevision(rev)}
                   className="shrink-0 h-9 px-3 rounded-lg flex items-center gap-1 text-[13px] bg-black/[0.07] dark:bg-white/[0.10] hover:bg-black/[0.12] dark:hover:bg-white/[0.16]"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />

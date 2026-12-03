@@ -2,9 +2,9 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="mynotion-release" content="2.4.0" />
+    <meta name="mynotion-release" content="2.5.0" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <title>Notion 个人 AI 工作台</title>
+    <title>myNotion</title>
     <meta name="description" content="个人 AI 知识工作台 — 高度复刻 Notion iOS 界面与交互体验，支持无限层级块编辑、全栈持久化与可执行页面读写工具的个人 AI Agent。" />
     <meta property="og:title" content="Notion 个人 AI 工作台" />
     <meta property="og:description" content="个人 AI 知识工作台 — 高度复刻 Notion iOS 界面与交互体验，支持无限层级块编辑、全栈持久化与可执行页面读写工具的个人 AI Agent。" />
@@ -13,8 +13,14 @@
     <meta id="mynotion-theme-color" name="theme-color" content="#F9F9F8" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="Notion" />
+    <!--
+      No apple-mobile-web-app-status-bar-style on purpose. WebKit deprecated "black-translucent"
+      (bugs.webkit.org/317153): since iOS 26.1 it draws a system blur over the status bar that can't
+      be disabled, and standalone apps using it lay out ~1 status bar short of the screen bottom.
+      Without the key iOS paints the status bar in the page colour, like a native app.
+      Existing installs keep their install-time style; viewport.ts handles both.
+    -->
+    <meta name="apple-mobile-web-app-title" content="myNotion" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <script>
@@ -43,14 +49,32 @@
             document.documentElement.dataset.fontSize = savedSize;
             document.documentElement.style.setProperty('--font-scale', sizeMap[savedSize]);
           }
-          var standalone = Boolean(navigator.standalone) || Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-          var sw = window.screen ? Math.min(window.screen.width || 0, window.screen.height || 0) : 0;
-          var sh = window.screen ? Math.max(window.screen.width || 0, window.screen.height || 0) : 0;
-          var isIPhone = /iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) > 2 && sw > 0 && sw < 500);
-          var portrait = !(window.matchMedia && window.matchMedia('(orientation: landscape)').matches);
-          if (standalone && isIPhone && portrait && sh >= 812) {
+          var ua = navigator.userAgent || '';
+          var isIOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 2);
+          var standalone = navigator.standalone === true || Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+          var envTop = 0;
+          if (isIOS) {
+            // Dynamic Type: native Notion follows the iPhone text size, so the lists do too.
+            var probe = document.createElement('div');
+            probe.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden;pointer-events:none;font:-apple-system-body;padding-top:env(safe-area-inset-top,0px)';
+            document.documentElement.appendChild(probe);
+            var probeStyle = window.getComputedStyle(probe);
+            var bodySize = parseFloat(probeStyle.fontSize) || 17;
+            envTop = parseFloat(probeStyle.paddingTop) || 0;
+            document.documentElement.removeChild(probe);
+            document.documentElement.style.setProperty('--dt-scale', Math.min(1.35, Math.max(0.82, bodySize / 17)).toFixed(3));
+          }
+          if (isIOS && standalone) {
+            // Installs made while the page still asked for black-translucent draw under the status bar.
+            var remembered = localStorage.getItem('mynotion_statusbar') === 'translucent';
+            if (envTop > 20) localStorage.setItem('mynotion_statusbar', 'translucent');
+            var translucent = envTop > 20 || remembered;
+            document.documentElement.setAttribute('data-standalone', '');
+            document.documentElement.setAttribute('data-statusbar', translucent ? 'translucent' : 'opaque');
+            var portrait = !(window.matchMedia && window.matchMedia('(orientation: landscape)').matches);
+            var sh = window.screen ? Math.max(window.screen.width || 0, window.screen.height || 0) : 0;
             var deficit = sh - window.innerHeight;
-            if (deficit > 10 && deficit <= 110) {
+            if (translucent && portrait && deficit > 10 && deficit <= 110) {
               document.documentElement.style.setProperty('--app-height', sh + 'px');
             }
           }
