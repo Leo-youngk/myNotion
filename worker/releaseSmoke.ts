@@ -52,7 +52,7 @@ export async function runReleaseSmoke(api: Api, assets: Fetcher, accessCode: str
     }
     const snapshot = await (await call('/api/ai/runs/' + runId)).json<{ run?: { state?: string; text?: string; receipts?: unknown[]; modelRef?: string } }>();
     log('app', { runId, modelRef: snapshot.run?.modelRef, state: snapshot.run?.state, outputChars: snapshot.run?.text?.length || 0, toolReceipts: snapshot.run?.receipts?.length || 0, firstEventMs, firstDeltaMs, totalMs: Date.now() - started });
-    log('complete', { passed: direct.ok === true && snapshot.run?.state === 'complete' && loaded.icon === 'symbol:ghost' && groups.length === 3 });
+    log('complete', { passed: direct.ok === true && snapshot.run?.state === 'completed' && loaded.icon === 'symbol:ghost' && groups.length === 3 });
   } finally {
     if (runId) { const response = await call('/api/ai/runs/' + runId + '/cancel', 'POST', {}); await response.body?.cancel(); }
     if (threadId) { const response = await call('/api/threads/' + threadId, 'DELETE'); await response.body?.cancel(); }
