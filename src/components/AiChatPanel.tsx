@@ -10,6 +10,8 @@ import {
   FileInput,
   FileText,
   Layers,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Paperclip,
   Plus,
@@ -50,6 +52,8 @@ import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
+import { useKeyboardOpen } from '../lib/viewport';
+import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
 import type { ModalPullHandlers } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
@@ -85,7 +89,7 @@ const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMess
 const UserMessage = memo(function UserMessage({ msg }: { msg: ChatMessage }) {
   return (
     <div className="flex justify-end">
-      <div className="notion-chat-text max-w-[82%] rounded-[18px] px-3.5 py-2 bg-[#F2F1EE] dark:bg-[#2B2B29] text-[#191919] dark:text-[#EBEBEB] whitespace-pre-wrap break-words">
+      <div className="notion-chat-text max-w-[82%] rounded-[18px] px-3.5 py-2 bg-[#EEEDE9] dark:bg-[#2B2B29] text-[#191919] dark:text-[#EBEBEB] whitespace-pre-wrap break-words">
         {msg.attachments && msg.attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mb-1.5">
             {msg.attachments.map((att) => (
@@ -415,6 +419,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const headerTouchStartY = useRef<number | null>(null);
+  const isKeyboardOpen = useKeyboardOpen();
+  const [composerTall, setComposerTall] = useState(false);
+  const [canExpandComposer, setCanExpandComposer] = useState(false);
+  const [isDraftTall, setIsDraftTall] = useState(false);
   // Streaming tokens are buffered and committed at most ~30×/s instead of one render per token.
   const deltaBufferRef = useRef<{ id: string; text: string } | null>(null);
   const deltaRafRef = useRef<number | null>(null);
@@ -735,12 +743,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       void offlineStore.remove(draftKey).catch(() => {});
       return;
     }
-    void offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current }).catch(() => {
-      if (mounted.current) setErrorBanner('对话草稿未能保存到本机');
-    });
+    const timer = window.setTimeout(() => {
+      void offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current }).catch(() => {
+        if (mounted.current) setErrorBanner('对话草稿未能保存到本机');
+      });
+    }, 240);
+    return () => window.clearTimeout(timer);
   }, [draftHydrated, draftKey, input, attachments, scope]);
 
-  // Auto-resize composer textarea up to 5 rows (PDF p.7: 自动增长到 5 行后内部滚动)
+  // Keep model/scope synced when updated from settings or another panel
   useEffect(() => {
     const updated = (event: Event) => {
       const thread = (event as CustomEvent<ChatThread>).detail;
@@ -769,14 +780,84 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [pendingKey]);
 
-  const adjustTextarea = (el: HTMLTextAreaElement | null) => {
+  const syncTextareaMask = useCallback((el: HTMLTextAreaElement | null) => {
     if (!el) return;
-    el.style.height = 'auto';
-    const maxHeight = 128; // ~5 lines
-    el.style.height = `${Math.min(maxHeight, Math.max(32, el.scrollHeight))}px`;
-  };
+    const mask = computeScrollMask({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+    if (mask === 'none') {
+      el.removeAttribute('data-scroll-mask');
+    } else if (el.getAttribute('data-scroll-mask') !== mask) {
+      el.setAttribute('data-scroll-mask', mask);
+    }
+  }, []);
 
-  useLayoutEffect(() => { adjustTextarea(textareaRef.current); }, [input]);
+  const adjustTextarea = useCallback(
+    (el: HTMLTextAreaElement | null) => {
+      if (!el) return;
+      const prevScrollTop = el.scrollTop;
+      const wasAtBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 8;
+      const viewportHeight = Math.round(window.visualViewport?.height ?? window.innerHeight);
+
+      // Measure natural scrollHeight cleanly, then restore scrollTop so editing mid-draft never jumps.
+      el.style.height = '0px';
+      const naturalHeight = el.scrollHeight;
+      const metrics = computeComposerHeight({
+        scrollHeight: naturalHeight,
+        viewportHeight,
+        isBlank: isBlankLayout,
+        isExpandedSheet: composerTall,
+        isKeyboardOpen,
+        compact,
+      });
+
+      el.style.height = `${metrics.height}px`;
+      el.style.maxHeight = `${metrics.maxHeight}px`;
+      el.style.overflowY = metrics.isOverflowing ? 'auto' : 'hidden';
+
+      if (metrics.isOverflowing) {
+        if (wasAtBottom && el.selectionStart === el.value.length) {
+          el.scrollTop = el.scrollHeight;
+        } else {
+          el.scrollTop = prevScrollTop;
+        }
+      } else {
+        el.scrollTop = 0;
+      }
+
+      syncTextareaMask(el);
+      setCanExpandComposer((prev) => (prev === metrics.canOfferExpand ? prev : metrics.canOfferExpand));
+      const tallDraft = metrics.height >= 164 || composerTall;
+      setIsDraftTall((prev) => (prev === tallDraft ? prev : tallDraft));
+    },
+    [compact, composerTall, isBlankLayout, isKeyboardOpen, syncTextareaMask]
+  );
+
+  useLayoutEffect(() => {
+    adjustTextarea(textareaRef.current);
+  }, [input, adjustTextarea]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (Math.abs(el.clientWidth - lastWidth) > 1) {
+        lastWidth = el.clientWidth;
+        adjustTextarea(el);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [adjustTextarea]);
+
+  useEffect(() => {
+    if (!input.trim() && composerTall) {
+      setComposerTall(false);
+    }
+  }, [input, composerTall]);
 
   const focusComposer = useCallback(() => {
     const el = textareaRef.current;
@@ -1020,6 +1101,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         draftTouched.current = false;
         setInput('');
         setAttachments([]);
+        setComposerTall(false);
         setComposerFocused(false);
         if (document.activeElement === textareaRef.current) textareaRef.current?.blur();
         void offlineStore.remove(draftKey).catch(() => {});
@@ -1217,7 +1299,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     <div
       ref={chatPanelRef}
       data-glass-backdrop=""
-      className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919] text-[#191919] dark:text-[#EBEBEB]"
+      style={{ ['--surface-canvas' as string]: 'var(--surface-home)' }}
+      className="relative flex-1 flex flex-col h-full min-h-0 bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
     >
       {/* Hidden file input for attachments */}
       <input
@@ -1236,8 +1319,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       <header
         data-ui-header
         data-glass-skip=""
-        className="notion-top-fade pointer-events-none absolute inset-x-0 top-0 z-20 px-4 pb-3.5 flex items-center justify-between gap-2 touch-pan-y"
-        style={{ paddingTop: compact ? '10px' : 'calc(var(--safe-top) + 10px)' }}
+        className="notion-top-fade notion-top-fade-home pointer-events-none absolute inset-x-0 top-0 z-20 px-4 pb-3.5 flex items-center justify-between gap-2 touch-pan-y"
+        style={{ paddingTop: compact ? '10px' : 'calc(var(--safe-top) + var(--top-clearance, 10px))' }}
         onTouchStart={(e) => {
           if (modalPullHandlers) {
             modalPullHandlers.onTouchStart(e);
@@ -1265,7 +1348,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
       >
-        <div aria-hidden="true" className="notion-safe-top-shield" />
+        <div aria-hidden="true" className="notion-safe-top-shield notion-safe-top-shield-home" />
 
         <div className="pointer-events-auto flex items-center gap-2 min-w-0">
           {isModal ? (
@@ -1381,7 +1464,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
         style={{
-          paddingTop: compact ? '62px' : 'calc(var(--safe-top) + 66px)',
+          paddingTop: compact ? '62px' : 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
           paddingBottom: isBlank ? '0px' : 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 8px)',
         }}
       >
@@ -1520,8 +1603,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         style={
           isBlank
             ? {
-                paddingTop: compact ? '60px' : 'calc(var(--safe-top) + 64px)',
-                paddingBottom: 'calc(var(--dock-bottom) + 6vh)',
+                paddingTop: compact ? '60px' : 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
+                paddingBottom: isKeyboardOpen
+                  ? 'calc(var(--dock-bottom) + 8px)'
+                  : 'calc(var(--dock-bottom) + 6vh)',
               }
             : { paddingBottom: 'var(--dock-bottom)' }
         }
@@ -1534,7 +1619,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         >
           {isBlank && (
-            <div className="notion-muse-avatar pointer-events-auto mb-6 sm:mb-7 flex justify-center">
+            <div
+              className={`notion-muse-avatar pointer-events-auto flex justify-center transition-[margin,transform] duration-200 ease-out ${
+                isDraftTall || isKeyboardOpen ? 'mb-3.5 scale-[0.86]' : 'mb-6 sm:mb-7'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setShowAvatarSheet(true)}
@@ -1556,8 +1645,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         <div
           data-expanded={composerExpanded ? '' : undefined}
           data-muse-blank={isBlank ? '' : undefined}
+          data-composer-tall={composerTall ? '' : undefined}
           data-glass-static=""
           data-ui-composer
+          onTouchStart={(e) => {
+            // Isolate touch scrolling inside long drafts from parent pull-to-dismiss gestures
+            e.stopPropagation();
+          }}
           onClick={(e) => {
             const target = e.target as Element | null;
             if (!target?.closest('button, a, input, textarea')) {
@@ -1659,6 +1753,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             ref={textareaRef}
             value={input}
             rows={1}
+            enterKeyHint={
+              typeof window !== 'undefined' &&
+              window.matchMedia?.('(pointer: coarse)').matches &&
+              window.innerWidth < 768
+                ? 'enter'
+                : 'send'
+            }
             placeholder={
               isBlank
                 ? ''
@@ -1675,6 +1776,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 setComposerFocused(false);
               }
             }}
+            onScroll={(e) => syncTextareaMask(e.currentTarget)}
             onChange={(e) => {
               const val = e.target.value;
               draftTouched.current = true;
@@ -1687,23 +1789,29 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               isComposingRef.current = false;
             }}
             onKeyDown={(e) => {
-              if (
-                e.key === 'Enter' &&
-                !e.shiftKey &&
-                !isComposingRef.current &&
-                !e.nativeEvent.isComposing &&
-                e.keyCode !== 229
-              ) {
-                e.preventDefault();
-                void handleSend();
+              const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+              if (e.key === 'Enter' && !composing) {
+                if (e.metaKey || e.ctrlKey) {
+                  e.preventDefault();
+                  void handleSend();
+                  return;
+                }
+                const isTouchPhone =
+                  typeof window !== 'undefined' &&
+                  window.matchMedia?.('(pointer: coarse)').matches &&
+                  window.innerWidth < 768;
+                if (!e.shiftKey && !isTouchPhone) {
+                  e.preventDefault();
+                  void handleSend();
+                }
               }
             }}
-            className={`notion-composer-input w-full bg-transparent resize-none text-[16.5px] leading-[1.42] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none max-h-[128px] ${
+            className={`notion-composer-input w-full bg-transparent resize-none text-[16px] leading-[1.55] py-0.5 px-0.5 text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#9B9A97] dark:placeholder:text-[#8A8883] focus:outline-none ${
               composerExpanded ? '' : 'whitespace-nowrap overflow-hidden text-ellipsis'
             }`}
           />
 
-          {/* Row 2: Left (+, @) & Right (Model Selector, Notion Blue Send/Stop) */}
+          {/* Row 2: Left (+, @, Expand/Collapse when long) & Right (Model Selector, Notion Blue Send/Stop) */}
           <div className="notion-composer-add flex items-center gap-0.5">
             <button
               type="button"
@@ -1723,6 +1831,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             >
               <AtSign className="w-[17px] h-[17px]" />
             </button>
+            {canExpandComposer && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setComposerTall((v) => !v);
+                  focusComposer();
+                }}
+                aria-label={composerTall ? '收起输入框' : '展开输入框'}
+                title={composerTall ? '收起输入框' : '展开输入框'}
+                className={`notion-composer-reference w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                  composerTall
+                    ? 'text-[#2383E2] bg-[#2383E2]/10'
+                    : 'text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]'
+                }`}
+              >
+                {composerTall ? <Minimize2 className="w-[15px] h-[15px]" /> : <Maximize2 className="w-[15px] h-[15px]" />}
+              </button>
+            )}
           </div>
 
           <div className="notion-composer-send flex items-center gap-1 min-w-0">

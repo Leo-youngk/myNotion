@@ -63,7 +63,7 @@ const AiChatPanel = lazyWithReload(loadAiChatPanel);
 const SearchView = lazyWithReload(() => loadSearchView().then((m) => ({ default: m.SearchView })));
 const SettingsView = lazyWithReload(() => loadSettingsView().then((m) => ({ default: m.SettingsView })));
 
-const screenFallback = <div className="flex-1 bg-[#FFFFFF] dark:bg-[#191919]" />;
+const screenFallback = <div className="flex-1 bg-[var(--surface-home)]" />;
 
 type OverlayRoute =
   | { kind: 'page'; pageId: string }
@@ -1190,7 +1190,6 @@ export default function App() {
   const baseX = useTransform(baseLayer.coveredByPush, (value) => (value ? -COVER_PARALLAX_PERCENT * value + '%' : 0));
   const baseScale = useTransform(baseLayer.coveredByModal, (value) => 1 - value * 0.05);
   const baseScrimOpacity = useTransform([baseLayer.coveredByPush, baseLayer.coveredByModal], coveredScrimOpacity);
-  const hasModalAboveBase = !isDesktop && renderEntries.some((entry) => entry.presentation === 'modal');
 
   // ---------------------------------------------------------------------------------------------
   // Rendering
@@ -1454,7 +1453,7 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
         <div
-          className="relative w-full flex overflow-hidden bg-black md:bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
+          className="relative w-full flex overflow-hidden bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
           style={{ height: '100%' }}
         >
           {/* Home shell: full screen on iPhone (parallaxes under push / recedes under modal), 390px rail on desktop */}
@@ -1463,7 +1462,7 @@ export default function App() {
             style={!isDesktop ? { x: baseX, scale: baseScale } : undefined}
             className={`notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col overflow-hidden origin-top md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] ${
               !isDesktop && (stack.length > 0 || exiting.length > 0) ? 'will-change-transform' : ''
-            } ${hasModalAboveBase ? 'rounded-t-[16px]' : ''}`}
+            }`}
           >
             <TopCapsuleNav
               activeTab={activeTab}

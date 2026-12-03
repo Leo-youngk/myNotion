@@ -253,6 +253,8 @@ export function installViewportController(): void {
     const probe = ensureProbe();
     const env = readCurrentEnv(probe);
     const computed = computeSafeAreaInsets(env);
+    const isIOS = /iPhone|iPad|iPod/.test(env.ua) || (/Macintosh/.test(env.ua) && env.maxTouchPoints > 2);
+    root.toggleAttribute('data-ios', isIOS);
 
     if (env.standalone && computed.isStandaloneFaceIdIPhone) {
       if (env.envTop > 20) {

@@ -135,7 +135,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       <header
         data-ui-header
         className="shrink-0 px-3.5 sm:px-5 pb-2.5 border-b border-black/[0.06] dark:border-white/[0.07]"
-        style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
+        style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 8px))' }}
       >
         {/* iOS search bar: field + 取消 on one row (no duplicate back button) */}
         <div className="flex items-center gap-2">

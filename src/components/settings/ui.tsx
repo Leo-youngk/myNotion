@@ -38,7 +38,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ title, backLabel, on
       <header
         data-ui-header
         className={`relative z-10 shrink-0 ${scrollTop > 2 ? 'bg-[#F2F2F7]/90 dark:bg-[#0E0E0E]/90 backdrop-blur-xl' : settingsBg}`}
-        style={{ paddingTop: 'calc(var(--safe-top) + 6px)' }}
+        style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 6px))' }}
       >
         <div className="relative h-11 flex items-center px-1.5">
           <button

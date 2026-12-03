@@ -106,7 +106,6 @@ interface MobileOverlayShellProps {
 
 const EDGE_ZONE_PX = 38;
 const SHEET_RADIUS = 32;
-const SHEET_CONTENT_INSET = 10;
 
 function clamp(v: number, min: number, max: number) {
   return Math.min(max, Math.max(min, v));
@@ -181,7 +180,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     const vp = getViewportRect();
     const vw = vp.width;
     const vh = vp.height;
-    const top = presentation === 'modal' ? Math.max(12, vp.safeTop + 4) : 0;
+    const top = 0;
     const o = origin
       ? { ...origin, x: origin.x - vp.x, y: origin.y - vp.y }
       : defaultModalOrigin(vw, vh, vp.safeBottom);
@@ -190,7 +189,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       vh,
       top,
       ox: o.x + o.width / 2 - vw / 2,
-      oy: o.y + o.height / 2 - (top + (vh - top) / 2),
+      oy: o.y + o.height / 2 - vh / 2,
       s0: clamp(o.width / vw, 0.24, 0.92),
     };
   };
@@ -255,6 +254,12 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     return (g.s0 + (1 - g.s0) * p) * (1 - k * p);
   });
   const modalOpacity = useTransform(progress, (p) => clamp(p / 0.22, 0, 1));
+  // Edge-to-edge (0px radius) when settled full-screen; smoothly rounds while zooming or pulling down
+  const modalRadius = useTransform([progress, dragShrink], ([p, k]: number[]) => {
+    const active = Math.max(1 - p, k * 2.5);
+    if (active <= 0.01) return '0px';
+    return `${Math.round(clamp(active, 0, 1) * SHEET_RADIUS)}px`;
+  });
 
   // ---- push: left-edge swipe-back ----
   const edgeRef = useRef<{ startX: number; startY: number; active: boolean; lockedOut: boolean } | null>(null);
@@ -420,26 +425,16 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         data-glass-backdrop=""
         style={{
           zIndex,
-          top: 'var(--modal-sheet-top)',
+          top: 0,
           bottom: 0,
           x: modalX,
           y: modalY,
           scale: modalScale,
           opacity: modalOpacity,
-          borderTopLeftRadius: `${SHEET_RADIUS}px`,
-          borderTopRightRadius: `${SHEET_RADIUS}px`,
-          ['--safe-top' as string]: `${SHEET_CONTENT_INSET}px`,
+          borderRadius: modalRadius,
         }}
-        className="absolute inset-x-0 flex flex-col overflow-hidden will-change-transform bg-[#FFFFFF] dark:bg-[#191919] ring-1 ring-black/[0.06] dark:ring-white/[0.09] shadow-[0_-2px_20px_rgba(0,0,0,0.12)]"
+        className="absolute inset-x-0 flex flex-col overflow-hidden will-change-transform bg-[var(--surface-home)]"
       >
-        {/* Subtle iOS sheet drag indicator */}
-        <div
-          aria-hidden="true"
-          data-glass-skip=""
-          className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center"
-        >
-          <div className="w-9 h-1 rounded-full bg-black/[0.12] dark:bg-white/[0.18]" />
-        </div>
         {content}
         {scrim}
       </motion.div>

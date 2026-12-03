@@ -425,7 +425,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       <div className="flex-1 flex flex-col bg-[#FFFFFF] dark:bg-[#191919]">
         <div
           className="px-2.5 pb-1.5 flex items-center gap-2 min-h-[44px]"
-          style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
+          style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 8px))' }}
         >
           {!hideBack && (
             <button
@@ -475,7 +475,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         data-ui-header
         data-glass-skip=""
         className="relative shrink-0 z-20 px-2.5 sm:px-3.5 pb-1.5 min-h-[44px] flex items-center justify-between gap-2 bg-[#FFFFFF]/[0.97] dark:bg-[#191919]/[0.97]"
-        style={{ paddingTop: 'calc(var(--safe-top) + 8px)' }}
+        style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 8px))' }}
       >
         <motion.div
           aria-hidden="true"

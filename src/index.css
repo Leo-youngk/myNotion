@@ -19,7 +19,7 @@
     --font-scale: 1;
     --surface-canvas: #FFFFFF;
     --surface-home: #F9F9F8;
-    --surface-ai: #FFFFFF;
+    --surface-ai: var(--surface-home);
     /* Measured on native Notion iOS: active capsule #EAEAE8, idle capsules #EFEFEF over the #F8F8F8 home.
        The active tint is layered on top of the idle tint in TopCapsuleNav. */
     --surface-capsule-active: rgba(40, 38, 30, 0.023);
@@ -59,11 +59,12 @@
     --safe-top: max(var(--safe-top-raw), var(--safe-top-fallback));
     --safe-bottom: max(var(--safe-bottom-raw), var(--safe-bottom-fallback));
     /*
-     * Gap between the status bar and the first row of floating chrome. Native Notion puts its top
-     * capsules flush under the status bar; installs that still draw under a translucent status bar
-     * keep 16px so iOS's status-bar blur (iOS 26.1+) doesn't smear the capsules' top edge.
+     * Gap between the status bar / top safe area and the first row of floating chrome.
+     * iOS 26+ (especially Pro Max Liquid Glass top edge / status-bar blur) extends ~16-22px below
+     * the safe-area edge in both Safari and standalone PWAs, so iOS keeps generous clearance while
+     * desktop stays compact.
      */
-    --top-clearance: 6px;
+    --top-clearance: 8px;
     /* Native Notion iOS dock: 48pt capsules whose bottom edge sits 29pt above the glass (Home Indicator inset - 5). */
     --dock-bottom: max(12px, calc(var(--safe-bottom) - 5px));
     --sheet-bottom: max(12px, calc(var(--safe-bottom) - 18px));
@@ -83,6 +84,11 @@
     }
   }
 
+  /* iOS 26+ Safari / WebView: clear Liquid Glass top scroll-edge blur cleanly */
+  :root[data-ios] {
+    --top-clearance: 22px;
+  }
+
   /*
    * iOS Home Screen app installed while the page asked for black-translucent: WebKit reports
    * 100dvh/100svh/100% one status bar short of the glass, while 100vh spans the whole screen
@@ -93,12 +99,21 @@
    */
   :root[data-statusbar="translucent"] {
     --app-height: 100vh;
-    --top-clearance: 16px;
+    --top-clearance: 24px;
   }
 
-  /* Opaque status bar (fresh installs): the page starts right under it, capsules sit flush like native. */
+  /* Opaque status bar (fresh installs): still keep clear of iOS 26 top edge blur on Pro Max */
   :root[data-statusbar="opaque"] {
-    --top-clearance: 2px;
+    --top-clearance: 18px;
+  }
+
+  @media (min-width: 768px) {
+    :root,
+    :root[data-ios],
+    :root[data-statusbar="translucent"],
+    :root[data-statusbar="opaque"] {
+      --top-clearance: 10px;
+    }
   }
 
   .dark {
@@ -499,12 +514,12 @@
   position: absolute;
   inset-inline: 0;
   top: 0;
-  height: calc(var(--safe-top) + 20px);
+  height: calc(var(--safe-top) + var(--top-clearance, 8px) + 10px);
   pointer-events: none;
   z-index: -1;
   background: linear-gradient(
     to bottom,
-    var(--shield-surface, var(--surface-canvas)) 0 var(--safe-top),
+    var(--shield-surface, var(--surface-canvas)) 0 calc(var(--safe-top) + var(--top-clearance, 8px) * 0.45),
     transparent 100%
   );
 }
@@ -1790,8 +1805,37 @@ html .bn-default-styles {
 
 .notion-composer-input {
   grid-area: input;
-  max-height: clamp(32px, calc(var(--viewport-height) * 0.32), 128px);
+  min-height: 28px;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   scrollbar-width: thin;
+  scrollbar-color: rgba(120, 119, 116, 0.28) transparent;
+}
+
+.notion-composer-input::-webkit-scrollbar {
+  width: 3.5px;
+}
+.notion-composer-input::-webkit-scrollbar-thumb {
+  background: rgba(120, 119, 116, 0.28);
+  border-radius: 999px;
+}
+.notion-composer-input::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Soft edge fades when long text scrolls inside the composer (no harsh text clipping) */
+.notion-composer-input[data-scroll-mask="top"] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 18px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0px, #000 18px, #000 100%);
+}
+.notion-composer-input[data-scroll-mask="bottom"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0px, #000 calc(100% - 18px), transparent 100%);
+}
+.notion-composer-input[data-scroll-mask="both"] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 18px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0px, #000 18px, #000 calc(100% - 18px), transparent 100%);
 }
 
 .notion-composer-add { grid-area: add; }
