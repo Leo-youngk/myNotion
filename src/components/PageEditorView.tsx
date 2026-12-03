@@ -35,6 +35,7 @@ import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 import { rectOf } from './FloatingDock';
 import type { RectLike } from './MobileOverlayShell';
+import { useOverlayPresented } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
 import type { EditorBlocks, NotionEditorHandle, OutlineHeading } from '../editor/NotionEditor';
 
@@ -112,10 +113,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [titleFocused, setTitleFocused] = useState(false);
   const [editorFocused, setEditorFocused] = useState(false);
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
-  // Defer heavy BlockNote mount slightly on mobile so iOS push slide-in stays locked at 60/120fps.
-  const [editorMounted, setEditorMounted] = useState(
-    () => typeof window === 'undefined' || window.innerWidth >= 768
-  );
+  // Defer the heavy BlockNote mount on mobile until the push slide-in has fully settled, so the
+  // JS-driven transition keeps its frames (a fixed delay used to land mid-animation).
+  const overlayPresented = useOverlayPresented();
+  const editorMounted = overlayPresented || typeof window === 'undefined' || window.innerWidth >= 768;
   const sync = useMemo(() => getPageSync(pageId), [pageId]);
   const [saveState, setSaveState] = useState(sync.status);
   const [conflictPage, setConflictPage] = useState<PageWithBlocks | null>(null);
@@ -141,6 +142,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const editorRef = useRef<NotionEditorHandle | null>(null);
   const titleRef = useRef<HTMLTextAreaElement | null>(null);
   const pageRef = useRef<PageWithBlocks | null>(initialCachedPage);
+  const renderedBaseRef = useRef<PageWithBlocks | null>(null);
   const titleValueRef = useRef(initialCachedPage?.title ?? '');
   const blocksRef = useRef<EditorBlocks>(initialCachedPage ? editablePage(initialCachedPage).blocks : []);
   const scrollRef = useRef<HTMLElement | null>(null);
@@ -174,16 +176,6 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
   const ancestors = useMemo(() => getPageAncestors(allPages, pageId), [allPages, pageId]);
   const parentLabel = ancestors.length > 0 ? ancestors[ancestors.length - 1].title || '无标题' : '私人';
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || window.innerWidth >= 768) {
-      setEditorMounted(true);
-      return;
-    }
-    setEditorMounted(false);
-    const timer = window.setTimeout(() => setEditorMounted(true), 190);
-    return () => window.clearTimeout(timer);
-  }, [pageId]);
 
   useEffect(() => {
     onEditModeChange?.(isEditing);
@@ -230,9 +222,13 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       setTitle(content.title);
     }
     if (pageRef.current !== display) {
-      setPage(display);
+      // The view renders only page metadata (icon, cover, favorite, backlinks, deletedAt), all of
+      // which live on `base`. A draft-only change (typing) makes a fresh `display` object every
+      // stage, so skip the React state update unless the base itself changed.
+      if (!pageRef.current || base !== renderedBaseRef.current) setPage(display);
       pageCache.set(display);
     }
+    renderedBaseRef.current = base;
     pageRef.current = display;
   }, [pageId, sync]);
 

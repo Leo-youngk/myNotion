@@ -281,7 +281,9 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
 
     const handleChange = useCallback(() => {
       if (!editableRef.current || applyingRemote.current || editor.prosemirrorView.composing || changeTimerRef.current) return;
-      changeTimerRef.current = window.setTimeout(() => emitChange(), 85);
+      // Serializing + fingerprinting the whole document is O(page size); batch keystrokes so long pages
+      // don't pay it several times per second. flush() emits immediately on navigation/hide/AI.
+      changeTimerRef.current = window.setTimeout(() => emitChange(), 200);
     }, [editor, emitChange]);
 
     useEffect(

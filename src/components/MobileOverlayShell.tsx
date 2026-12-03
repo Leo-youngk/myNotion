@@ -1,7 +1,42 @@
-import React, { useEffect, useRef } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { animate, motion, motionValue, useMotionValue, useTransform, type MotionValue } from 'motion/react';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { computeDockBottomPx, getViewportRect } from '../lib/viewport';
+
+/** Progress of the overlay layer a screen is rendered in (null outside the mobile stack). */
+const OverlayProgressContext = createContext<MotionValue<number> | null>(null);
+
+/**
+ * True once the enclosing overlay has finished presenting (always true outside an overlay).
+ * Lets screens defer heavy mounts until the JS-driven slide/zoom is done, so the main thread
+ * isn't busy during the animation's last frames. `fallbackMs` bounds the wait.
+ */
+export function useOverlayPresented(fallbackMs = 700): boolean {
+  const progress = useContext(OverlayProgressContext);
+  const [presented, setPresented] = useState(() => !progress || progress.get() >= 0.999);
+  useEffect(() => {
+    if (presented || !progress) return;
+    let frame = 0;
+    const finish = () => {
+      // One extra frame so the final transform paints before the heavy work starts.
+      if (!frame) frame = requestAnimationFrame(() => setPresented(true));
+    };
+    if (progress.get() >= 0.999) {
+      finish();
+      return () => cancelAnimationFrame(frame);
+    }
+    const unsubscribe = progress.on('change', (v) => {
+      if (v >= 0.999) finish();
+    });
+    const timer = window.setTimeout(finish, fallbackMs);
+    return () => {
+      unsubscribe();
+      window.clearTimeout(timer);
+      cancelAnimationFrame(frame);
+    };
+  }, [presented, progress, fallbackMs]);
+  return presented;
+}
 
 export interface ModalPullHandlers {
   onTouchStart: (e: React.TouchEvent) => void;
@@ -411,7 +446,9 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     />
   );
 
-  const content = children(modalPullHandlers);
+  const content = (
+    <OverlayProgressContext.Provider value={progress}>{children(modalPullHandlers)}</OverlayProgressContext.Provider>
+  );
 
   if (presentation === 'modal') {
     return (

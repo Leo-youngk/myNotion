@@ -29,6 +29,7 @@ interface CacheRecord {
 type SaveStatus = 'synced' | 'local' | 'saving' | 'offline' | 'conflict' | 'missing' | 'error';
 const prefix = 'page-sync:';
 const MAX_SESSIONS = 40;
+const LOCAL_SAVE_THROTTLE_MS = 600;
 const sessions = new Map<string, PageSync>();
 
 export class PageSync {
@@ -43,6 +44,7 @@ export class PageSync {
   private listeners = new Set<() => void>();
   private active: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private localSaveTimer: ReturnType<typeof setTimeout> | undefined;
   private retryDelay = 1_500;
   private sequence = 0;
   private disposed = false;
@@ -185,9 +187,24 @@ export class PageSync {
     if (!this.hydrated) {
       this.preHydrateMutated = true;
     } else {
-      void this.saveLocal().catch(() => {});
+      this.scheduleLocalSave();
     }
     if (!this.record.blocked) this.schedule(450);
+  }
+
+  /**
+   * Typing stages a new draft every few keystrokes; cloning the whole record (snapshot + draft) into
+   * IndexedDB each time is main-thread work that grows with the page. Throttle local persistence to
+   * once per LOCAL_SAVE_THROTTLE_MS: flush()/pushOne() still persist immediately before any network
+   * push (including pagehide/visibilitychange flushes), so at most that window of keystrokes is
+   * memory-only if the process is killed mid-burst.
+   */
+  private scheduleLocalSave() {
+    if (this.localSaveTimer !== undefined) return;
+    this.localSaveTimer = setTimeout(() => {
+      this.localSaveTimer = undefined;
+      void this.saveLocal().catch(() => {});
+    }, LOCAL_SAVE_THROTTLE_MS);
   }
 
   private schedule(delay: number) {
@@ -196,6 +213,11 @@ export class PageSync {
   }
 
   flush(): Promise<void> {
+    if (this.localSaveTimer !== undefined) {
+      clearTimeout(this.localSaveTimer);
+      this.localSaveTimer = undefined;
+      void this.saveLocal().catch(() => {});
+    }
     if (this.active) return this.active;
     clearTimeout(this.timer);
     const run = async () => {
@@ -315,7 +337,7 @@ export class PageSync {
     this.publish();
   }
 
-  dispose() { this.disposed = true; clearTimeout(this.timer); this.listeners.clear(); }
+  dispose() { this.disposed = true; clearTimeout(this.timer); clearTimeout(this.localSaveTimer); this.listeners.clear(); }
 }
 
 function evictIdleSessions() {
