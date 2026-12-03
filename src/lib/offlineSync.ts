@@ -103,6 +103,9 @@ export class PageSync {
 
   private publish() { this.listeners.forEach((listener) => listener()); }
 
+  /** Persist before an app update without waiting for a network sync. */
+  persistLocal(): Promise<void> { return this.saveLocal(); }
+
   /** Coalesces rapid local writes so at most 1 IDB write is in flight + 1 pending with the latest record. */
   private async saveLocal(): Promise<void> {
     if (!this.hydrated) await this.ready;
@@ -345,6 +348,10 @@ export function getPageSync(pageId: string): PageSync {
 export function clearPageSyncSessions() {
   sessions.forEach((session) => session.dispose());
   sessions.clear();
+}
+
+export async function persistLocalPageDrafts(): Promise<void> {
+  await Promise.all([...sessions.values()].map((session) => session.persistLocal()));
 }
 
 export async function recoverableDrafts(): Promise<{ draft: LocalDraft; reason: string }[]> {

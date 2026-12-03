@@ -29,6 +29,7 @@ import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreat
 import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
+import { registerUpdatePreparation } from '../lib/pwaUpdates';
 import { displayTitle, editableTitle } from '../lib/pageTitle';
 import { clockTime, friendlyTime } from '../lib/friendlyTime';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
@@ -240,6 +241,14 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     const node = titleRef.current;
     if (node) autoResizeTextarea(node);
   }, [title]);
+
+  useEffect(() => registerUpdatePreparation(() => {
+    if (titleComposing.current || editorRef.current?.isComposing()) throw new Error('请先完成当前输入，再更新');
+    editorRef.current?.flush();
+    if (restoredScroll.current) {
+      try { sessionStorage.setItem(scrollKey, String(scrollRef.current?.scrollTop ?? lastScrollTop.current)); } catch { /* optional */ }
+    }
+  }), [sync, scrollKey]);
 
   useEffect(() => {
     let mounted = true;
