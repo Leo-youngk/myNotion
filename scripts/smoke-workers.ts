@@ -5,6 +5,14 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 const bundleRoot = resolve(process.argv[2] || '..');
 const fixtureModel = `export default {async fetch(request) {
  const body=await request.json();
+ const iconPrompt=body.messages?.findLast(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('vector-icon-runtime'));
+ if(iconPrompt&&body.messages.at(-1)?.role!=='tool'){
+  if(!JSON.stringify(body.tools).includes('小幽灵=ghost'))return new Response('icon catalog missing',{status:500});
+  const match=/vector-icon-runtime page_id=(\\S+) revision=(\\d+)/.exec(iconPrompt.content);
+  if(!match)return new Response('icon fixture target missing',{status:500});
+  const tool={index:0,id:'fixture-icon-call',function:{name:'update_page',arguments:JSON.stringify({page_id:match[1],base_revision:Number(match[2]),icon:'symbol:planet'})}};
+  return new Response('data: '+JSON.stringify({choices:[{delta:{tool_calls:[tool]}}]})+'\\n\\ndata: '+JSON.stringify({choices:[{delta:{},finish_reason:'tool_calls'}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+ }
  const text=JSON.stringify(body).includes('内部解析测试正文')?'已读取内部解析测试正文':'模拟模型回复';
  const encoder=new TextEncoder();
  const stream=new ReadableStream({start(c){
@@ -63,5 +71,21 @@ try {
   const thread = await call('/api/threads/' + run.threadId).then((r) => r.json() as Promise<any>);
   assert.equal(thread.latestRun.state, 'completed');
   assert.equal(thread.messages.at(-1).content, '已读取内部解析测试正文');
-  console.log('Workers runtime smoke passed: auth, SQLite writes/search, internal parser binding, background scheduling, mock AI streaming, final persistence.');
+  const beforeIcon = await call('/api/pages/' + created.id).then((r) => r.json() as Promise<any>);
+  const iconStarted = await call('/api/ai/runs', {
+    requestId: 'local-runtime-icon-request',
+    prompt: `修改页面图标为行星。vector-icon-runtime page_id=${created.id} revision=${beforeIcon.revision}`,
+    modelRef: 'opencode_go:deepseek-v4.1-flash', scope: { mode: 'page', pageIds: [created.id] },
+  });
+  assert.equal(iconStarted.status, 201);
+  const iconRun = await iconStarted.json() as any;
+  const iconEvents = await call('/api/ai/runs/' + iconRun.runId + '/events').then((r) => r.text());
+  assert.ok(iconEvents.includes('symbol:planet'), iconEvents);
+  const afterIcon = await call('/api/pages/' + created.id).then((r) => r.json() as Promise<any>);
+  assert.equal(afterIcon.icon, 'symbol:planet');
+  assert.equal(afterIcon.blocks[0].content, 'runtime-after');
+  const iconThread = await call('/api/threads/' + iconRun.threadId).then((r) => r.json() as Promise<any>);
+  assert.equal(iconThread.latestRun.state, 'completed');
+  assert.equal(iconThread.latestRun.receipts[0].status, 'success');
+  console.log('Workers runtime smoke passed: auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
 } finally { await mf.dispose(); }
