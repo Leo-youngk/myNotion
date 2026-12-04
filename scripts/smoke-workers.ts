@@ -13,7 +13,9 @@ const fixtureModel = `export default {async fetch(request) {
   const tool={index:0,id:'fixture-icon-call',function:{name:'update_page',arguments:JSON.stringify({page_id:match[1],base_revision:Number(match[2]),icon:'symbol:planet'})}};
   return new Response('data: '+JSON.stringify({choices:[{delta:{tool_calls:[tool]}}]})+'\\n\\ndata: '+JSON.stringify({choices:[{delta:{},finish_reason:'tool_calls'}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
  }
- const text=JSON.stringify(body).includes('内部解析测试正文')?'已读取内部解析测试正文':'模拟模型回复';
+ const effortTest=body.messages?.some(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('effort-runtime'));
+ if(effortTest&&(!['low','high'].includes(body.reasoning_effort)||body.thinking?.type!=='enabled'))return new Response('effort mapping missing',{status:400});
+ const text=effortTest?'强度：'+body.reasoning_effort:JSON.stringify(body).includes('内部解析测试正文')?'已读取内部解析测试正文':'模拟模型回复';
  const encoder=new TextEncoder();
  const stream=new ReadableStream({start(c){
   c.enqueue(encoder.encode('data: '+JSON.stringify({choices:[{delta:{content:text}}]})+'\\n\\n'));
@@ -87,5 +89,19 @@ try {
   const iconThread = await call('/api/threads/' + iconRun.threadId).then((r) => r.json() as Promise<any>);
   assert.equal(iconThread.latestRun.state, 'completed');
   assert.equal(iconThread.latestRun.receipts[0].status, 'success');
-  console.log('Workers runtime smoke passed: auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
+  const effortStarted = await call('/api/ai/runs', { requestId: 'local-runtime-effort-high', prompt: 'effort-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash', reasoningEffort: 'high' });
+  assert.equal(effortStarted.status, 201, await effortStarted.clone().text());
+  const effortRun = await effortStarted.json() as any;
+  assert.ok((await call('/api/ai/runs/' + effortRun.runId + '/events').then((r) => r.text())).includes('强度：high'));
+  const effortThread = await call('/api/threads/' + effortRun.threadId).then((r) => r.json() as Promise<any>);
+  assert.equal(effortThread.reasoningEffort, 'high');
+  assert.equal(effortThread.latestRun.reasoningEffort, 'high');
+  assert.equal((await call('/api/threads/' + effortRun.threadId, { reasoningEffort: 'low' }, 'PATCH')).status, 200);
+  const inherited = await call('/api/ai/runs', { requestId: 'local-runtime-effort-low', threadId: effortRun.threadId, prompt: 'effort-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash' });
+  assert.equal(inherited.status, 201);
+  const inheritedRun = await inherited.json() as any;
+  assert.ok((await call('/api/ai/runs/' + inheritedRun.runId + '/events').then((r) => r.text())).includes('强度：low'));
+  assert.equal((await call('/api/ai/runs', { requestId: 'local-invalid-effort', prompt: 'effort-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash', reasoningEffort: 'medium' })).status, 400);
+  assert.equal((await call('/api/ai/runs', { requestId: 'local-null-effort', prompt: 'effort-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash', reasoningEffort: null })).status, 400);
+  console.log('Workers runtime smoke passed: per-thread reasoning payload/persistence/validation, auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
 } finally { await mf.dispose(); }

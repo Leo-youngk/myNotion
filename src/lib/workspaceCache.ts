@@ -181,7 +181,8 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
       a.pinned !== b.pinned ||
       a.state !== b.state ||
       a.agentId !== b.agentId ||
-      a.modelRef !== b.modelRef
+      a.modelRef !== b.modelRef ||
+      a.reasoningEffort !== b.reasoningEffort
     ) {
       return true;
     }
@@ -215,7 +216,7 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
       return true;
     }
     for (let j = 0; j < b.models.length; j++) {
-      if (a.models[j].id !== b.models[j].id || a.models[j].label !== b.models[j].label) {
+      if (a.models[j].id !== b.models[j].id || a.models[j].label !== b.models[j].label || JSON.stringify(a.models[j].reasoning) !== JSON.stringify(b.models[j].reasoning)) {
         return true;
       }
     }
@@ -291,6 +292,7 @@ class ThreadCache {
       id: threadId,
       title: fallbackTitle,
       modelRef: meta.modelRef || existing?.modelRef || '',
+      reasoningEffort: meta.reasoningEffort ?? existing?.reasoningEffort ?? 'auto',
       agentId: meta.agentId || existing?.agentId || 'agent-personal',
       scope: meta.scope || existing?.scope || { mode: 'workspace', pageIds: [] },
       pinned: meta.pinned ?? existing?.pinned ?? false,

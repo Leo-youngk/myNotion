@@ -28,6 +28,7 @@ import type {
   ContextScope,
   MessageAttachment,
   ModelOption,
+  ReasoningEffort,
   Page,
   PersonalAgent,
   ProviderMetadata,
@@ -58,7 +59,9 @@ import { useKeyboardOpen } from '../lib/viewport';
 import { useComposerPlacement } from '../hooks/useComposerPlacement';
 import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
-import { ModelPickerList } from './ModelPickerList';
+import { ModelMenu } from './ModelMenu';
+import { ModelIcon } from './ModelIcon';
+import { EFFORT_LABELS, supportsReasoningEffort } from '../lib/modelReasoning';
 import type { ModalPullHandlers } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
 
@@ -175,12 +178,11 @@ const AssistantMessage = memo(function AssistantMessage({
         onConfirmTool={confirm}
       />
 
-      {msg.content && (
+      {(msg.content || isMsgStreaming) && (
         <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
           <StreamingMarkdown
             streaming={isMsgStreaming}
             text={msg.content}
-            className={isMsgStreaming && !activeToolName ? 'notion-md-streaming' : undefined}
             onOpenPage={onOpenPage}
             onInsert={canInsert ? onInsert : undefined}
           />
@@ -357,6 +359,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [input, setInput] = useState(() => initialCachedThread?.draft || '');
   const [agentId, setAgentId] = useState(() => initialCachedThread?.agentId || initialAgentId);
   const [modelRef, setModelRef] = useState(() => initialCachedThread?.modelRef || defaultModelRef);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => initialCachedThread?.reasoningEffort ?? 'auto');
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
   const [scope, setScope] = useState<ContextScope>(() => initialCachedThread?.scope || initialScope);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -401,8 +405,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const threadEpochRef = useRef<number>(0);
   const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef });
   initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef };
-  const liveMetaRef = useRef({ agentId, modelRef, scope });
-  liveMetaRef.current = { agentId, modelRef, scope };
+  const liveMetaRef = useRef({ agentId, modelRef, reasoningEffort, scope });
+  liveMetaRef.current = { agentId, modelRef, reasoningEffort, scope };
   const [latestRun, setLatestRun] = useState<AiRunSnapshot | null>(null);
   const mounted = useRef(true);
   const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
@@ -425,47 +429,42 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [composerTall, setComposerTall] = useState(false);
   const [canExpandComposer, setCanExpandComposer] = useState(false);
   const [isDraftTall, setIsDraftTall] = useState(false);
-  // Streaming tokens are buffered and committed at most ~30×/s instead of one render per token.
+  // Coalesce received tokens once per frame; visual interpolation is local to the reply renderer.
   const deltaBufferRef = useRef<{ id: string; text: string } | null>(null);
   const deltaRafRef = useRef<number | null>(null);
-  const deltaTimerRef = useRef<number | null>(null);
-  const lastDeltaFlushRef = useRef(0);
   const messagesRef = useRef<ChatMessage[]>([]);
+  const presentedLiveIds = useRef(new Set<string>());
 
   const flushDeltas = () => {
     if (deltaRafRef.current !== null) {
       window.cancelAnimationFrame(deltaRafRef.current);
       deltaRafRef.current = null;
     }
-    if (deltaTimerRef.current !== null) {
-      window.clearTimeout(deltaTimerRef.current);
-      deltaTimerRef.current = null;
-    }
     const buf = deltaBufferRef.current;
     deltaBufferRef.current = null;
     if (!buf || !buf.text) return;
-    lastDeltaFlushRef.current = performance.now();
     setMessages((prev) =>
       prev.map((m) => (m.id === buf.id ? { ...m, content: m.content + buf.text, status: 'streaming' } : m))
     );
   };
 
+  const flushOnHide = useStableCallback(() => { if (document.hidden) flushDeltas(); });
+  useEffect(() => { document.addEventListener('visibilitychange', flushOnHide); return () => document.removeEventListener('visibilitychange', flushOnHide); }, [flushOnHide]);
+
   const queueDelta = (messageId: string, delta: string) => {
+    presentedLiveIds.current.add(messageId);
     const buf = deltaBufferRef.current;
     if (buf && buf.id === messageId) buf.text += delta;
     else {
       flushDeltas();
       deltaBufferRef.current = { id: messageId, text: delta };
     }
-    if (deltaRafRef.current !== null || deltaTimerRef.current !== null) return;
-    const wait = Math.max(0, 32 - (performance.now() - lastDeltaFlushRef.current));
-    deltaTimerRef.current = window.setTimeout(() => {
-      deltaTimerRef.current = null;
-      deltaRafRef.current = window.requestAnimationFrame(() => {
-        deltaRafRef.current = null;
-        flushDeltas();
-      });
-    }, wait);
+    if (document.hidden) { flushDeltas(); return; }
+    if (deltaRafRef.current !== null) return;
+    deltaRafRef.current = window.requestAnimationFrame(() => {
+      deltaRafRef.current = null;
+      flushDeltas();
+    });
   };
 
   const allModels = useMemo<ModelOption[]>(
@@ -482,6 +481,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (!activeThreadId) setAgentId(initialAgentId);
   }, [initialAgentId, activeThreadId]);
   const selectedModel = allModels.find((m) => m.id === modelRef) || null;
+  const effectiveEffort = selectedModel && supportsReasoningEffort(selectedModel.modelName, selectedModel.protocol, reasoningEffort) ? reasoningEffort : 'auto';
   const activeAgent = agents.find((a) => a.id === agentId) || agents[0];
   const isDialogueAgent =
     activeAgent?.capabilityProfile === 'dialogue_notes' || activeAgent?.id === 'agent-deep-chat';
@@ -500,6 +500,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {
         agentId: liveMetaRef.current.agentId,
         modelRef: liveMetaRef.current.modelRef,
+        reasoningEffort: liveMetaRef.current.reasoningEffort,
         scope: liveMetaRef.current.scope,
         state: stateOverride,
       },
@@ -520,6 +521,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       return;
     }
     threadEpochRef.current += 1;
+    presentedLiveIds.current.clear();
     // Persist any buffered deltas from the previous active thread before switching away.
     const prevThreadId = activeThreadIdRef.current;
     if (prevThreadId !== threadId) {
@@ -541,8 +543,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     unsubscribeRef.current = null;
     if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
     deltaRafRef.current = null;
-    if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
-    deltaTimerRef.current = null;
     deltaBufferRef.current = null;
     pendingRequest.current = null;
     pendingPrependScrollRef.current = null;
@@ -573,6 +573,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       setAgentId(defaults.initialAgentId);
       setScope(defaults.initialScope);
       setModelRef(defaults.defaultModelRef);
+      setReasoningEffort('auto');
       return;
     }
 
@@ -635,6 +636,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setMessages((prev) => (reconcile && prev.length > 0 && prev[0]?.threadId === t.id ? mergeThreadMessages(prev, t.messages) : t.messages));
     setAgentId(t.agentId || initialDefaultsRef.current.initialAgentId);
     setModelRef(t.modelRef || initialDefaultsRef.current.defaultModelRef);
+    setReasoningEffort(t.reasoningEffort ?? 'auto');
     setScope(t.scope || { mode: 'workspace', pageIds: [] });
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
@@ -700,7 +702,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       }
       unsubscribeRef.current?.();
       if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
-      if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
     };
   }, []);
 
@@ -751,7 +752,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(() => {
     const updated = (event: Event) => {
       const thread = (event as CustomEvent<ChatThread>).detail;
-      if (thread.id === activeThreadIdRef.current) { setModelRef(thread.modelRef); setScope(thread.scope); }
+      if (thread.id === activeThreadIdRef.current) { setModelRef(thread.modelRef); setReasoningEffort(thread.reasoningEffort ?? 'auto'); setScope(thread.scope); }
     };
     window.addEventListener('mynotion:thread-updated', updated);
     return () => window.removeEventListener('mynotion:thread-updated', updated);
@@ -943,6 +944,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const applyRun = (run: AiRunSnapshot, allowNavigation: boolean) => {
     setLatestRun(run);
     const inProgress = run.state === 'queued' || run.state === 'running';
+    if (inProgress) presentedLiveIds.current.add(run.assistantMessageId);
     setActiveRunId(inProgress ? run.runId : null);
     setIsStreaming(inProgress);
     setErrorBanner(null);
@@ -1053,6 +1055,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         threadId: activeThreadId,
         prompt,
         modelRef,
+        reasoningEffort: effectiveEffort,
         agentId,
         scope,
         attachments: sendAttachments,
@@ -1069,6 +1072,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       }
       userId = regenerateOf ? '' : 'msg-user-' + requestId;
       assistantId = 'msg-assistant-' + requestId;
+      presentedLiveIds.current.add(assistantId);
       const now = new Date().toISOString();
       captureComposerPlacement();
       setIsStreaming(true);
@@ -1524,7 +1528,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 );
               }
               return (
-                <div key={msg.id} data-message-id={msg.id} className={isMsgStreaming ? undefined : 'notion-msg-item'}>
+                <div key={msg.id} data-message-id={msg.id} className={presentedLiveIds.current.has(msg.id) ? undefined : 'notion-msg-item'}>
                   <AssistantMessage
                     msg={msg}
                     activeToolName={isMsgStreaming ? activeToolName : null}
@@ -1866,13 +1870,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setShowModelSheet(true)}
+              onClick={() => setShowModelSheet((open) => !open)}
+              ref={modelButtonRef}
+              aria-haspopup="dialog"
+              aria-expanded={showModelSheet}
               aria-label="选择 AI 模型"
               className="h-8 px-2 rounded-full flex items-center gap-1 text-[13.5px] text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] whitespace-nowrap"
             >
+              {selectedModel && <ModelIcon model={selectedModel} size={17} />}
               <span className="max-w-[115px] truncate">
                 {selectedModel ? selectedModel.label : modelRef || '选择模型'}
               </span>
+              {effectiveEffort !== 'auto' && <span className="text-[11px] text-[#8E8D89]">{EFFORT_LABELS[effectiveEffort]}</span>}
               <ChevronDown className="w-3.5 h-3.5 shrink-0" />
             </button>
 
@@ -2048,45 +2057,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onClose={() => setShowAvatarSheet(false)}
       />
 
-      {/* Model sheet: only services that are connected (have a key) are listed. */}
-      <ActionSheet
-        open={showModelSheet}
-        title="选择模型"
-        autoFocusInput={false}
-        heightClass="h-[min(560px,85%)]"
-        subtitle="只对这次对话生效"
+      {showModelSheet && <ModelMenu anchor={modelButtonRef.current} providers={providers} value={modelRef} effort={effectiveEffort}
         onClose={() => setShowModelSheet(false)}
-      >
-        <div className="space-y-4 p-1.5">
-          {!hasConnectedProvider && (
-            <div className="px-2 py-3 text-center space-y-2.5">
-              <div className="text-[15px] font-medium">先连接一个 AI 服务</div>
-              <p className="text-[13px] text-[#777773] dark:text-[#8E8C87]">在设置里填入 API Key 后，这里会列出可用的模型。</p>
-              {onOpenSettings && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowModelSheet(false);
-                    onOpenSettings();
-                  }}
-                  className="notion-press h-9 px-4 rounded-full bg-[#2383E2] text-white text-[14px] font-medium"
-                >
-                  去设置
-                </button>
-              )}
-            </div>
-          )}
-          {hasConnectedProvider && <ModelPickerList
-            providers={providers}
-            value={modelRef}
-            onChange={(id) => {
-              setModelRef(id);
-              setShowModelSheet(false);
-              if (activeThreadId) api.updateThread(activeThreadId, { modelRef: id }).catch(() => {});
-            }}
-          />}
-        </div>
-      </ActionSheet>
+        onOpenSettings={onOpenSettings ? () => { setShowModelSheet(false); onOpenSettings(); } : undefined}
+        onModel={(id) => {
+          setModelRef(id); setReasoningEffort('auto'); setShowModelSheet(false);
+          if (activeThreadId) void api.updateThread(activeThreadId, { modelRef: id, reasoningEffort: 'auto' }).catch((error) => onNotify(error instanceof Error ? error.message : '模型设置未保存'));
+        }}
+        onEffort={(effort) => {
+          setReasoningEffort(effort);
+          if (activeThreadId) void api.updateThread(activeThreadId, { reasoningEffort: effort }).catch((error) => onNotify(error instanceof Error ? error.message : '思考强度未保存'));
+        }}
+      />}
 
       {/* @ Context Page Picker Sheet */}
       <ActionSheet

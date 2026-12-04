@@ -51,7 +51,7 @@ test('provider timing separates waiting for headers, first event, and streaming;
   assert.deepEqual(safeUpstreamError({ error: { status: 'INVALID_ARGUMENT', code: 400, message: 'Secret prompt' } }), { code: 'INVALID_ARGUMENT', category: undefined, upstreamStatus: 400 });
 });
 
-test('Gemini honors saved thinking levels and quick checks use LOW without changing normal defaults or older models', async () => {
+test('Gemini honors saved thinking levels and quick checks use LOW or the Gemini 2.5 budget without changing normal defaults', async () => {
   const previous = globalThis.fetch;
   const bodies: { generationConfig: { thinkingConfig?: { thinkingLevel: string } } }[] = [];
   globalThis.fetch = async (_input, init) => {
@@ -67,7 +67,7 @@ test('Gemini honors saved thinking levels and quick checks use LOW without chang
     assert.equal(bodies[0].generationConfig.thinkingConfig, undefined);
     assert.deepEqual(bodies[1].generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
     assert.deepEqual(bodies[2].generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
-    assert.equal(bodies[3].generationConfig.thinkingConfig, undefined);
+    assert.deepEqual(bodies[3].generationConfig.thinkingConfig, { thinkingBudget: 1024 });
   } finally { globalThis.fetch = previous; }
 });
 

@@ -173,6 +173,7 @@ export interface ChatThread {
   id: string;
   title: string;
   modelRef: string;
+  reasoningEffort?: ReasoningEffort;
   agentId: string;
   scope: ContextScope;
   pinned: boolean;
@@ -204,6 +205,7 @@ export interface PersonalAgent {
 }
 
 export type ProviderProtocol = 'gemini' | 'openai' | 'openai_compatible' | 'anthropic';
+export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface ModelCapabilities {
   streaming: boolean;
@@ -220,6 +222,7 @@ export interface ModelOption {
   modelName: string;
   label: string;
   capabilities: ModelCapabilities;
+  reasoning?: { levels: Exclude<ReasoningEffort, 'auto'>[]; defaultEffort?: Exclude<ReasoningEffort, 'auto'> };
 }
 
 export interface ProviderMetadata {
@@ -350,6 +353,7 @@ export interface AiRunSnapshot {
   userMessageId: string;
   assistantMessageId: string;
   modelRef: string;
+  reasoningEffort?: ReasoningEffort;
   state: 'queued' | 'running' | 'completed' | 'cancelled' | 'interrupted' | 'error';
   seq: number;
   text: string;

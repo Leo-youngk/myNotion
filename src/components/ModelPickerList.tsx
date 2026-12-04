@@ -2,6 +2,7 @@ import React, { useId, useMemo, useState } from 'react';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
 import type { ProviderMetadata } from '../types/workspace';
 import { buildModelIndex, filterModelGroups, visibleModels } from '../lib/modelGroups';
+import { ModelIcon } from './ModelIcon';
 import { modelDisplayLabel } from '../lib/providerDisplay';
 
 const PAGE_SIZE = 40;
@@ -76,6 +77,7 @@ export function ModelPickerList({ providers, value, onChange, includeUnconfigure
                     disabled={!group.provider.configured}
                     onClick={() => onChange(model.id)} title={modelDisplayLabel(model)}
                     className={`notion-press w-full min-h-11 px-3 py-2.5 flex items-center gap-2 text-left border-t border-black/[0.045] dark:border-white/[0.06] transition-colors duration-120 disabled:opacity-40 ${checked ? 'bg-black/[0.045] dark:bg-white/[0.08]' : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.035]'}`}>
+                    <ModelIcon model={model} size={20} />
                     <div className="min-w-0 flex-1">
                       <div className="text-[14px] font-medium break-all">{modelDisplayLabel(model)}</div>
                       {modelDisplayLabel(model) !== model.modelName && <div className="text-[12px] text-[#8A8A8E] break-all">{model.modelName}</div>}

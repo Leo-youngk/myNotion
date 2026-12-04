@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
-import type { AgentRunEvent, AiRunOrigin, AiRunSnapshot, ChatMessage, ContextScope, MessageAttachment, ToolReceipt } from '../../src/types/workspace';
+import type { AgentRunEvent, ReasoningEffort, AiRunOrigin, AiRunSnapshot, ChatMessage, ContextScope, MessageAttachment, ToolReceipt } from '../../src/types/workspace';
 import type { WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { BlobStorage } from '../app';
-import { assertModelReady, getProvidersMetadata, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
+import { assertModelReady, getProvidersMetadata, resolveModelRef, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
 import { buildAgentSystemPrompt, getAllowedToolNames, resolveAgentCapabilityProfile } from './agentProfiles';
 import { ProviderStreamError } from './sse';
 import { buildTimeLine, resolveTimeZone } from './clock';
 import { buildReceiptNote, buildWorkspaceOutline, deriveThreadTitle, renderPageForContext } from './context';
+import { isReasoningEffort, supportsReasoningEffort } from '../../src/lib/modelReasoning';
 import { VersionCache } from '../cache';
 
 interface LiveRun {
@@ -24,6 +25,7 @@ interface RunInput {
   threadId?: string | null;
   prompt: string;
   modelRef: string;
+  reasoningEffort?: ReasoningEffort;
   agentId: string;
   scope: ContextScope;
   attachments?: MessageAttachment[];
@@ -86,6 +88,9 @@ export class AgentOrchestrator {
     return this.store.atomic(() => {
       const existing = input.threadId ? this.store.getThread(input.threadId) : null;
       if (input.threadId && !existing) throw new Error('对话不存在');
+      const reasoningEffort = input.reasoningEffort ?? (existing?.modelRef === input.modelRef ? existing.reasoningEffort : undefined) ?? 'auto';
+      const resolved = resolveModelRef(input.modelRef)!;
+      if (!isReasoningEffort(reasoningEffort) || !supportsReasoningEffort(resolved.modelName, resolved.protocol, reasoningEffort)) throw new Error('当前模型不支持所选思考强度');
       const scope: ContextScope = {
         mode: input.scope?.mode === 'page' ? 'page' : 'workspace',
         pageIds: Array.isArray(input.scope?.pageIds) ? [...new Set(input.scope.pageIds)].filter((id) => typeof id === 'string' && !this.store.getPage(id)?.deletedAt && this.store.getPage(id)).slice(0, 100) : [],
@@ -111,7 +116,7 @@ export class AgentOrchestrator {
       const thread = existing || this.store.createThread({
         title: deriveThreadTitle(prompt), modelRef: input.modelRef, agentId: input.agentId, scope,
       });
-      this.store.updateThread(thread.id, { modelRef: input.modelRef, agentId: input.agentId, scope, draft: '', state: 'streaming' });
+      this.store.updateThread(thread.id, { modelRef: input.modelRef, reasoningEffort, agentId: input.agentId, scope, draft: '', state: 'streaming' });
       if (!replaced) {
         const attachments = Array.isArray(input.attachments) ? input.attachments.slice(0, 12).flatMap((entry) => {
           const item = this.store.getAttachment(entry.id);
@@ -131,7 +136,7 @@ export class AgentOrchestrator {
       const run: AiRunSnapshot = {
         runId: 'run-' + crypto.randomUUID(), requestId: input.requestId, threadId: thread.id,
         userMessageId: userMessage!.id, assistantMessageId: assistantMessage.id,
-        modelRef: input.modelRef, state: 'queued', seq: 0, text: '', receipts: carried, startedAt: now, updatedAt: now,
+        modelRef: input.modelRef, reasoningEffort, state: 'queued', seq: 0, text: '', receipts: carried, startedAt: now, updatedAt: now,
         continuationOf: prior?.runId, scope, agentId: input.agentId, timeZone: resolveTimeZone(input.timeZone),
         rootInstruction: priorRoot || userMessage!.content,
         regenerateOf: replaced?.message.id,
@@ -339,7 +344,7 @@ export class AgentOrchestrator {
       const toolRoundBudget = Number(process.env.MYNOTION_TOOL_ROUND_BUDGET || 36);
       preparedAt = Date.now();
       const result = await runAgentTurn({
-        store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, overrides, systemInstruction: effectiveSystem, history,
+        store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, reasoningEffort: snapshot.reasoningEffort, overrides, systemInstruction: effectiveSystem, history,
         userInstruction: composeInstruction(snapshot.rootInstruction, latest.content), scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
         resumeFrom: previous?.runId ?? replacedRun?.runId, attachments: this.attachments, timeZone, allowedTools,

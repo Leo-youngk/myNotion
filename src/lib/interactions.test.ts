@@ -5,6 +5,7 @@ import { Window } from 'happy-dom';
 import type { Block } from '../types/workspace';
 
 const dom = new Window({ url: 'https://mynotion.test' });
+dom.document.write('<!DOCTYPE html><html><head></head><body></body></html>');
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'SVGElement', 'MutationObserver', 'ResizeObserver', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame']) {
   const value = key === 'window' ? dom : (dom as unknown as Record<string, unknown>)[key];
   Object.defineProperty(globalThis, key, { value: typeof value === 'function' && /^[a-z]/.test(key) ? value.bind(dom) : value, configurable: true });
@@ -182,4 +183,97 @@ test('one huge paragraph or table still yields editor initialization despite hav
   assert.equal(canMountEditorImmediately([block]), true);
   assert.equal(canMountEditorImmediately([{ ...block, content: 'x'.repeat(12_001) }]), false);
   assert.equal(canMountEditorImmediately([{ ...block, props: { rows: Array.from({ length: 100 }, () => ['a', 'b', 'c']) } }]), false);
+});
+
+const { AiThinkingActivity } = await import('../components/AiThinkingActivity');
+const traceProps = {
+  isStreaming: true, hasContent: false, activeToolName: null, receipts: [] as import('../types/workspace').ToolReceipt[], hasBoundPages: false,
+  onOpenPage: () => {}, onUndoReceipt: () => {}, onConfirmTool: () => {}, section: 'trace' as const,
+};
+const receipt = (opId: string): import('../types/workspace').ToolReceipt => ({ opId, toolName: 'search_workspace', status: 'success', summary: '搜索完成' });
+test('task steps stay collapsed as receipts arrive, and a manual expansion survives first text and completion', async () => {
+  const fixture = await renderSheets(React.createElement(AiThinkingActivity, traceProps));
+  try {
+    const trace = fixture.host.querySelector('[data-ai-trace]');
+    const props = { ...traceProps, receipts: [receipt('a'), receipt('b')] };
+    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, props)); });
+    const toggle = fixture.host.querySelector<HTMLButtonElement>('[data-ai-trace] button')!;
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(fixture.host.querySelector('[data-ai-trace-details]'), null);
+    await act(async () => toggle.click());
+    const details = fixture.host.querySelector('[data-ai-trace-details]');
+    assert.ok(details);
+    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...props, hasContent: true })); });
+    assert.equal(fixture.host.querySelector('[data-ai-trace]'), trace);
+    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...props, hasContent: true, isStreaming: false, elapsedMs: 4200 })); });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(fixture.host.querySelector('[data-ai-trace-details]'), details);
+  } finally { await fixture.close(); }
+});
+
+test('plain replies keep the same status row through the first token and a fast finish', async () => {
+  const fixture = await renderSheets(React.createElement(AiThinkingActivity, traceProps));
+  try {
+    const row = fixture.host.querySelector('[data-ai-trace]');
+    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, hasContent: true })); });
+    assert.equal(fixture.host.querySelector('[data-ai-trace]'), row);
+    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, hasContent: true, isStreaming: false, elapsedMs: 600 })); });
+    assert.equal(fixture.host.querySelector('[data-ai-trace]'), row);
+    assert.match(row!.textContent!, /已完成/);
+  } finally { await fixture.close(); }
+});
+
+const { ModelMenu } = await import('../components/ModelMenu');
+test('model menu preserves composer focus, shows actual model logos through a gateway and offers only valid effort levels', async () => {
+  const input = document.createElement('textarea'); document.body.append(input); input.focus();
+  const anchor = document.createElement('button'); document.body.append(anchor);
+  Object.defineProperty(anchor, 'getBoundingClientRect', { value: () => ({ top: 600, right: 360 }) });
+  const provider: import('../types/workspace').ProviderMetadata = { id: 'openai_compatible', name: '个人平台', protocol: 'openai_compatible', configured: true, baseUrlDisplay: '', envVarHint: '', models: [{ id: 'openai_compatible:kimi-k3', providerId: 'openai_compatible', protocol: 'openai_compatible', modelName: 'kimi-k3', label: 'Kimi K3', capabilities: { streaming: true, tools: true, structuredOutput: true, vision: true, contextWindow: 100000 } }] };
+  let picked = '';
+  const fixture = await renderSheets(React.createElement(ModelMenu, { anchor, providers: [provider], value: provider.models[0].id, effort: 'high', onClose: () => {}, onModel: () => {}, onEffort: (value) => { picked = value; } }));
+  try {
+    assert.equal(document.activeElement, input);
+    const menu = document.querySelector('[data-model-menu]')!;
+    assert.equal(menu.querySelector('img')?.getAttribute('src'), '/model-icons/kimi.svg');
+    const strength = Array.from(menu.querySelectorAll('button')).find((button) => button.textContent?.includes('思考强度'))!;
+    await act(async () => strength.click());
+    const options = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role=radio]'));
+    assert.deepEqual(options.map((button) => button.getAttribute('aria-label')), ['自动', '低', '高', '最高']);
+    await act(async () => options[3].click());
+    assert.equal(picked, 'max');
+    await act(async () => { Array.from(menu.querySelectorAll('button')).find((button) => button.textContent?.includes('所有模型'))!.click(); });
+    assert.ok(menu.querySelector('input[type=search]'));
+    assert.notEqual(document.activeElement?.tagName, 'INPUT', 'all-models search is focused only on user input');
+  } finally { await fixture.close(); input.remove(); anchor.remove(); }
+});
+
+test('stream completion preserves code DOM, expansion and user wrap choice', async () => {
+  // Bundle CSS as empty for a DOM lifecycle test; the production Vite build verifies its real styles.
+  const { build } = await import('esbuild');
+  const { mkdir, writeFile, unlink } = await import('node:fs/promises');
+  const { pathToFileURL } = await import('node:url');
+  const directory = new URL('../../node_modules/.cache/mynotion-tests/', import.meta.url);
+  await mkdir(directory, { recursive: true });
+  const target = new URL(`markdown-${process.pid}.mjs`, directory);
+  const result = await build({ entryPoints: [new URL('../components/Markdown.tsx', import.meta.url).pathname], bundle: true, write: false, format: 'esm', platform: 'node', target: 'node22', loader: { '.css': 'empty' }, external: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'lucide-react', 'motion/react'], mainFields: ['module', 'main'], logLevel: 'silent' });
+  await writeFile(target, result.outputFiles[0].contents);
+  const { StreamingMarkdown } = await import(pathToFileURL(target.pathname).href);
+  const text = '```ts\n' + Array.from({ length: 30 }, (_, i) => `const value${i} = ${i};`).join('\n') + '\n```';
+  const fixture = await renderSheets(React.createElement(StreamingMarkdown, { text, streaming: true }));
+  try {
+    const pre = fixture.host.querySelector('pre')!;
+    assert.ok(pre);
+    assert.ok(!pre.className.includes('max-h-'));
+    const wrap = fixture.host.querySelector<HTMLButtonElement>('[aria-label="自动换行"]')!;
+    await act(async () => wrap.click());
+    await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text, streaming: false })));
+    assert.equal(fixture.host.querySelector('pre'), pre, 'finishing/highlighting does not remount a code card');
+    assert.ok(!pre.className.includes('max-h-'), 'long code never auto-collapses on finish');
+    assert.ok(pre.className.includes('whitespace-pre-wrap'), 'a manual wrap choice survives final rendering');
+    const collapse = Array.from(fixture.host.querySelectorAll('button')).find((button) => button.textContent?.includes('收起代码'))!;
+    await act(async () => collapse.click());
+    await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: text + '\n\n完成', streaming: false })));
+    assert.equal(fixture.host.querySelector('pre'), pre);
+    assert.ok(pre.className.includes('max-h-'), 'manual collapse is retained on later updates');
+  } finally { await fixture.close(); await unlink(target); }
 });

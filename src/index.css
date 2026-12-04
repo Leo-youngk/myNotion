@@ -1104,12 +1104,12 @@
 .notion-md-streaming > .notion-md-stream-chunk:last-child > h3:last-child::after {
   content: '';
   display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-left: 5px;
+  width: 0;
+  height: 0;
+  margin-left: 0;
   border-radius: 999px;
-  vertical-align: 1px;
-  background-color: currentColor;
+  vertical-align: 0.28em;
+  box-shadow: 5px 0 0 3px currentColor;
   opacity: 0.72;
 }
 
@@ -1908,3 +1908,7 @@ html .bn-suggestion-menu {
 .dark .page-symbol-option[aria-pressed="true"] { border-color: rgb(255 255 255 / 0.22); background: linear-gradient(180deg, #303132, #28292b); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.05); }
 .page-symbol-option:focus-visible { outline: 2px solid #2383e2; outline-offset: 1px; }
 
+
+@keyframes notion-model-menu-enter { from { opacity: 0; transform: translateY(4px) scale(.98); } to { opacity: 1; transform: none; } }
+.notion-model-menu { transform-origin: bottom right; animation: notion-model-menu-enter 140ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .notion-model-menu { animation: none; } }

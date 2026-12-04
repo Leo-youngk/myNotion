@@ -2,6 +2,7 @@ import type {
   AgentCapabilityProfile,
   AgentRunEvent,
   AiAvatarId,
+  ReasoningEffort,
   AiRunOrigin,
   AiRunSnapshot,
   AttachmentRecord,
@@ -244,7 +245,7 @@ export const api = {
 
   updateThread: (
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'agentId' | 'scope' | 'pinned' | 'draft'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft'>>
   ) =>
     requestJson<ChatThread>(`/api/threads/${encodeURIComponent(threadId)}`, {
       method: 'PATCH',
@@ -289,6 +290,7 @@ export const api = {
     threadId?: string | null;
     prompt: string;
     modelRef: string;
+    reasoningEffort?: ReasoningEffort;
     agentId: string;
     scope: ContextScope;
     attachments?: MessageAttachment[];

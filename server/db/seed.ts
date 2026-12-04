@@ -1,5 +1,6 @@
 import type {
   AiAvatarId,
+  ReasoningEffort,
   AttachmentRecord,
   AiRunSnapshot,
   WorkspaceEvent,
@@ -20,7 +21,7 @@ import { BUILT_IN_AGENTS } from '../ai/agentProfiles';
 export interface ModelSetup {
   contextWindow?: number;
   maxOutput?: number;
-  reasoning?: 'low' | 'medium' | 'high';
+  reasoning?: Exclude<ReasoningEffort, 'auto'>;
   tools?: boolean;
   vision?: boolean;
 }

@@ -1,6 +1,7 @@
 
 import type {
   AiUsage,
+  ReasoningEffort,
   AgentCapabilityProfile,
   ContextScope,
   ModelOption,
@@ -8,6 +9,8 @@ import type {
   ProviderProtocol,
   ToolReceipt,
 } from '../../src/types/workspace';
+import { reasoningProfile, supportsReasoningEffort } from '../../src/lib/modelReasoning';
+import { reasoningParameters } from './reasoning';
 import { createHash } from 'node:crypto';
 import { validateSafeExternalUrl } from '../../src/lib/workspaceLogic';
 import type { AttachmentService } from '../files/attachments';
@@ -211,6 +214,7 @@ export function getProvidersMetadata(overrides: ProviderOverrides = {}): Provide
         const options = { ...setup, ...setup?.modelSettings?.[modelName] };
         return ({
         id: provider.id + ':' + modelName, providerId: provider.id, protocol: provider.protocol, modelName, label: modelName,
+        reasoning: { levels: reasoningProfile(modelName, provider.protocol).levels, defaultEffort: options.reasoning && supportsReasoningEffort(modelName, provider.protocol, options.reasoning) ? options.reasoning : undefined },
         capabilities: { streaming: true, tools: options.tools !== false, structuredOutput: true,
           vision: options.vision ?? provider.vision, contextWindow: options.contextWindow || provider.contextWindow },
       }); }),
@@ -260,11 +264,15 @@ interface Endpoint {
   setup?: ProviderSetup;
 }
 
-function endpoint(modelRef: string, overrides: ProviderOverrides = {}): Endpoint {
+function endpoint(modelRef: string, overrides: ProviderOverrides = {}, effort?: ReasoningEffort): Endpoint {
   const resolved = resolveModelRef(modelRef);
   if (!resolved) throw new Error('请先选择一个有效的 AI 模型');
   const def = getProviderDef(resolved.providerId)!;
   const setup = { ...overrides[def.id], ...overrides[def.id]?.modelSettings?.[resolved.modelName] };
+  if (effort && effort !== 'auto') {
+    if (!supportsReasoningEffort(resolved.modelName, def.protocol, effort)) throw new Error('当前模型不支持所选思考强度');
+    setup.reasoning = effort;
+  }
   const key = setup?.apiKey || def.apiKey();
   if (!key) throw new Error('「' + def.name + '」还没填 API Key');
   const config = validateSafeExternalUrl(setup?.endpoint || def.baseUrl());
@@ -290,10 +298,9 @@ const anthropicPath = (base: string, path: string) => (base.endsWith('/v1') ? ba
 const geminiPath = (base: string, path: string) => (/\/v1(?:beta)?$/.test(base) ? base : base + '/v1beta') + path;
 
 // Gemini 3+ uses levels; sending these to older models is an INVALID_ARGUMENT error.
-function geminiThinking(ep: Endpoint, fast = false) {
+function geminiThinking(ep: Endpoint, fast = false): { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } } {
   const level = fast ? 'low' : ep.setup?.reasoning;
-  return level && /^gemini-(?:[3-9]|[1-9]\d)/i.test(ep.model)
-    ? { thinkingConfig: { thinkingLevel: level.toUpperCase() } } : {};
+  return reasoningParameters(ep.model, ep.def.protocol, level);
 }
 
 async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace): Promise<Response> {
@@ -495,6 +502,7 @@ export interface ModelImage { mimeType: string; base64: string }
 interface ModelMessage { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }
 export interface StreamCompletionParams {
   modelRef: string;
+  reasoningEffort?: ReasoningEffort;
   overrides?: ProviderOverrides;
   system: string;
   messages: ModelMessage[];
@@ -516,6 +524,7 @@ interface AgentRunCallbacks {
 }
 
 export interface RunAgentTurnParams {
+  reasoningEffort?: ReasoningEffort;
   store: WorkspaceStore;
   runId: string;
   modelRef: string;
@@ -580,7 +589,7 @@ function thinkingBeat(opts: Pick<ProtocolOptions, 'onThinking'>, startedAt: numb
 }
 
 export async function streamCompletion(params: StreamCompletionParams): Promise<string> {
-  const ep = endpoint(params.modelRef, params.overrides);
+  const ep = endpoint(params.modelRef, params.overrides, params.reasoningEffort);
   const send = protocol(ep, { ...params, history: params.messages, tools: false });
   const round = await send(0);
   if (!round.text.trim()) throw new ProviderStreamError('模型返回了空白回复');
@@ -596,7 +605,7 @@ function addUsage(total: AiUsage | undefined, usage: AiUsage): AiUsage {
 }
 
 export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[]; usage?: AiUsage }> {
-  const ep = endpoint(params.modelRef, params.overrides);
+  const ep = endpoint(params.modelRef, params.overrides, params.reasoningEffort);
   // Tools announced early (name seen in the stream) aren't announced again right before they execute.
   let announced = 0;
   const send = protocol(ep, {
@@ -710,11 +719,11 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     const body: Json = {
       model: ep.model, messages, stream: true,
       ...(max ? { [ep.def.protocol === 'openai' ? 'max_completion_tokens' : 'max_tokens']: max } : {}),
-      ...(opts.temperature !== undefined && !/^(gpt-5|o[134])/.test(ep.model) ? { temperature: opts.temperature } : {}),
+      ...(opts.temperature !== undefined && !reasoningProfile(ep.model, ep.def.protocol).mode ? { temperature: opts.temperature } : {}),
       ...(schemas?.openai.length ? { tools: schemas.openai } : {}),
       ...(ep.def.id === 'openai' || ep.def.id === 'openrouter' ? { stream_options: { include_usage: true } } : {}),
-      ...(ep.setup?.reasoning && ep.def.id === 'openai' ? { reasoning_effort: ep.setup.reasoning } : {}),
-      ...(opts.fast && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
+      ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
+      ...(opts.fast && !ep.setup?.reasoning && !/kimi.*k3/i.test(ep.model) && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
     };
     const roundStartedAt = Date.now();
     const response = await retryConnect(() => connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId), opts.signal, 2);
@@ -873,7 +882,8 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
     const response = await retryConnect(() => connect(ep, anthropicPath(ep.base, '/messages'), {
       model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192, system: opts.system,
       messages, stream: true, ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
-      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+      ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
+      ...(opts.temperature !== undefined && !ep.setup?.reasoning ? { temperature: opts.temperature } : {}),
     }, opts.signal, opts.sessionId), opts.signal, 2);
     const blocks: AnthropicPart[] = [];
     const partial = new Map<number, string>();
