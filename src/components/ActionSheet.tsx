@@ -11,6 +11,7 @@ interface ActionSheetProps {
   onClose: () => void;
   children: React.ReactNode;
   maxWidthClass?: string;
+  autoFocusInput?: boolean;
 }
 
 export const ActionSheet: React.FC<ActionSheetProps> = ({
@@ -20,6 +21,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
   onClose,
   children,
   maxWidthClass = 'sm:max-w-[460px]',
+  autoFocusInput = true,
 }) => {
   const controls = useDragControls();
   const dialog = useRef<HTMLDivElement>(null);
@@ -30,7 +32,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
     if (!open) return;
     const focusWas = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const frame = requestAnimationFrame(() => {
-      const autoInput = dialog.current?.querySelector<HTMLElement>('[autofocus], input, textarea');
+      const autoInput = autoFocusInput ? dialog.current?.querySelector<HTMLElement>('[autofocus], input, textarea') : null;
       if (autoInput) autoInput.focus({ preventScroll: true });
       else dialog.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
     });
@@ -44,7 +46,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
       cancelAnimationFrame(frame);
       if (focusWas?.isConnected && !focusWas.closest('[inert]')) focusWas.focus({ preventScroll: true });
     };
-  }, [open]);
+  }, [open, autoFocusInput]);
 
   const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
     if (info.offset.y > 84 || info.velocity.y > 400) {
