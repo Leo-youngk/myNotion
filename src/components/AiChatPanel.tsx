@@ -15,6 +15,7 @@ import {
   Paperclip,
   Plus,
   RefreshCw,
+  Smile,
   Sparkles,
   Square,
   Wand2,
@@ -38,7 +39,9 @@ import { api, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
 import { offlineStore } from '../lib/offlineStore';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
+import { safeAgentIcon } from '../lib/agentIcon';
 import { AgentAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
+import { DesktopAgentIconPicker } from './DesktopAgentIconPicker';
 import { AiThinkingActivity } from './AiThinkingActivity';
 import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
@@ -284,6 +287,8 @@ interface AiChatPanelProps {
   modalPullHandlers?: ModalPullHandlers;
   /** Opens Settings (AI 服务). Optional: when absent the "去设置" buttons are hidden. */
   onOpenSettings?: () => void;
+  /** Desktop chrome: avatar in the header can be changed. Leave false on PWA. */
+  desktop?: boolean;
 }
 
 /** Pending confirmation cards older than this can't be confirmed anymore (server enforces the same). */
@@ -323,6 +328,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   isModal = false,
   modalPullHandlers,
   onOpenSettings,
+  desktop = false,
 }) => {
   const initialCachedThread = threadId ? threadCache.getSync(threadId) : undefined;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId);
@@ -352,6 +358,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [showModelSheet, setShowModelSheet] = useState(false);
   const [showPagePicker, setShowPagePicker] = useState(false);
   const [showChatMenu, setShowChatMenu] = useState(false);
+  const [showIconPicker, setShowIconPicker] = useState(false);
+  const [savingIcon, setSavingIcon] = useState(false);
   const [composerFocused, setComposerFocused] = useState(() => !threadId);
 
   const isComposingRef = useRef(false);
@@ -446,6 +454,33 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const activeAgent = agents.find((a) => a.id === agentId) || agents[0];
   const isDialogueAgent =
     activeAgent?.capabilityProfile === 'dialogue_notes' || activeAgent?.id === 'agent-deep-chat';
+  const saveAgentIcon = useStableCallback(async (icon: string) => {
+    if (!desktop || !activeAgent || savingIcon) return;
+    const next = safeAgentIcon(icon);
+    if (next === activeAgent.icon) {
+      setShowIconPicker(false);
+      return;
+    }
+    setSavingIcon(true);
+    try {
+      await api.saveAgent({
+        id: activeAgent.id,
+        name: activeAgent.name,
+        icon: next,
+        description: activeAgent.description,
+        instructions: activeAgent.instructions,
+        defaultScope: activeAgent.defaultScope,
+        capabilityProfile: activeAgent.capabilityProfile,
+      });
+      setShowIconPicker(false);
+      onWorkspaceMutated();
+      onNotify('已更换头像');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '更换头像失败');
+    } finally {
+      setSavingIcon(false);
+    }
+  });
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
   messagesRef.current = messages;
 
@@ -1285,19 +1320,42 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </NotionGlassButton>
           )}
 
-          {/* AI assistant switcher pill */}
-          <NotionGlassButton
-            variant="header"
-            onClick={() => setShowAgentSheet(true)}
-            aria-label="切换 AI 助手"
-            className="h-10 px-3.5 rounded-full inline-flex items-center gap-2 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0"
-          >
-            <span className="relative z-10 flex items-center gap-2 min-w-0">
-              <AgentAvatar icon={activeAgent?.icon} size={21} mood={headerMood} className="shrink-0" />
-              <span className="truncate max-w-[140px]">{activeAgent?.name || 'AI 助手'}</span>
-              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A]" />
-            </span>
-          </NotionGlassButton>
+          {/* AI assistant switcher pill. Desktop: the face itself changes the avatar. */}
+          {desktop ? (
+            <div className="notion-glass-subtle h-10 rounded-full inline-flex items-center min-w-0 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowIconPicker(true)}
+                aria-label="更换头像"
+                title="更换头像"
+                className="relative z-10 shrink-0 h-10 pl-2.5 pr-1.5 flex items-center hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+              >
+                <AgentAvatar icon={activeAgent?.icon} size={21} mood={headerMood} className="shrink-0" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAgentSheet(true)}
+                aria-label="切换 AI 助手"
+                className="relative z-10 h-10 pr-3.5 pl-0.5 inline-flex items-center gap-1.5 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+              >
+                <span className="truncate max-w-[140px]">{activeAgent?.name || 'AI 助手'}</span>
+                <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A]" />
+              </button>
+            </div>
+          ) : (
+            <NotionGlassButton
+              variant="header"
+              onClick={() => setShowAgentSheet(true)}
+              aria-label="切换 AI 助手"
+              className="h-10 px-3.5 rounded-full inline-flex items-center gap-2 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0"
+            >
+              <span className="relative z-10 flex items-center gap-2 min-w-0">
+                <AgentAvatar icon={activeAgent?.icon} size={21} mood={headerMood} className="shrink-0" />
+                <span className="truncate max-w-[140px]">{activeAgent?.name || 'AI 助手'}</span>
+                <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A]" />
+              </span>
+            </NotionGlassButton>
+          )}
         </div>
 
         <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
@@ -1404,7 +1462,23 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ) : isBlank ? (
           <div className="max-w-[540px] w-full mx-auto my-auto py-4 flex flex-col items-start">
             <div className="mb-3">
-              {activeAgent?.icon && activeAgent.icon !== 'notion-ai' ? (
+              {desktop ? (
+                <button
+                  type="button"
+                  onClick={() => setShowIconPicker(true)}
+                  aria-label="更换头像"
+                  title="更换头像"
+                  className="rounded-full hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                >
+                  {activeAgent?.icon && activeAgent.icon !== 'notion-ai' ? (
+                    <div className="w-11 h-11 rounded-full bg-[#F4F4F3] dark:bg-[#2A2A28] flex items-center justify-center text-[22px]">
+                      {activeAgent.icon}
+                    </div>
+                  ) : (
+                    <AgentAvatar icon={activeAgent?.icon} size={44} mood="idle" />
+                  )}
+                </button>
+              ) : activeAgent?.icon && activeAgent.icon !== 'notion-ai' ? (
                 <div className="w-11 h-11 rounded-full bg-[#F4F4F3] dark:bg-[#2A2A28] flex items-center justify-center text-[22px]">
                   {activeAgent.icon}
                 </div>
@@ -1760,6 +1834,19 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {/* Chat Overflow Menu (···) */}
       <ActionSheet open={showChatMenu} title="对话选项" onClose={() => setShowChatMenu(false)}>
         <div className="space-y-0.5 px-1 pb-1">
+          {desktop && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowChatMenu(false);
+                setShowIconPicker(true);
+              }}
+              className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+            >
+              <Smile className="w-[18px] h-[18px] text-[#787774]" />
+              <span>更换头像</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -1809,6 +1896,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           </button>
         </div>
       </ActionSheet>
+
+      {desktop && (
+        <DesktopAgentIconPicker
+          open={showIconPicker}
+          currentIcon={activeAgent?.icon}
+          onClose={() => setShowIconPicker(false)}
+          onSelect={(icon) => void saveAgentIcon(icon)}
+        />
+      )}
 
       {/* AI assistant switcher sheet */}
       <ActionSheet

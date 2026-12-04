@@ -1159,6 +1159,7 @@ export default function App() {
           <Suspense fallback={screenFallback}>
             <AiChatPanel
               key={`side-${sideAi.key}`}
+              desktop
               threadId={sideAi.threadId}
               initialScope={sideAi.scope}
               initialAgentId={sideAi.agentId}
@@ -1208,6 +1209,7 @@ export default function App() {
       return (
         <AiChatPanel
           key={isDesktop ? 'ai-chat-panel' : `ai-chat-${entry.key}`}
+          desktop={isDesktop}
           threadId={route.threadId}
           initialScope={route.scope}
           initialAgentId={route.agentId}

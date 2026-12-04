@@ -12,9 +12,7 @@ import type { AgentCapabilityProfile, ChatThread, PersonalAgent } from '../types
 import { groupThreadsByDate } from '../lib/workspaceLogic';
 import { threadCache } from '../lib/workspaceCache';
 import { usePersistedScroll } from '../lib/hooks';
-import { AGENT_EMOJI_CHOICES } from '../lib/emojiChoices';
-import { NOTION_AI_ICON, safeAgentIcon } from '../lib/agentIcon';
-import { AgentAvatar, NotionAiAvatar } from './NotionIcons';
+import { NotionAiAvatar } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
 
 interface ChatsViewProps {
@@ -57,7 +55,6 @@ export const ChatsView = memo(function ChatsView({
   const [renameText, setRenameText] = useState('');
   const [showAllAgents, setShowAllAgents] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Partial<PersonalAgent> | null>(null);
-  const [showIconPicker, setShowIconPicker] = useState(false);
   const [savingAgent, setSavingAgent] = useState(false);
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null);
   const longPressTimer = useRef<number | null>(null);
@@ -121,7 +118,7 @@ export const ChatsView = memo(function ChatsView({
       await onSaveAgent({
         id: editingAgent.id,
         name: editingAgent.name.trim(),
-        icon: safeAgentIcon(editingAgent.icon),
+        icon: editingAgent.icon?.trim() || '✦',
         description: editingAgent.description?.trim() || '',
         instructions: editingAgent.instructions?.trim() || '',
         defaultScope: editingAgent.defaultScope || 'workspace',
@@ -129,7 +126,6 @@ export const ChatsView = memo(function ChatsView({
           editingAgent.capabilityProfile || (editingAgent.id === 'agent-deep-chat' ? 'dialogue_notes' : 'workspace_admin'),
       });
       setEditingAgent(null);
-      setShowIconPicker(false);
     } catch {
       // Error toast is already displayed by parent handler; keep editor open so user can retry.
     } finally {
@@ -350,23 +346,28 @@ export const ChatsView = memo(function ChatsView({
         onClose={() => {
           setShowAllAgents(false);
           setEditingAgent(null);
-          setShowIconPicker(false);
         }}
       >
         {editingAgent ? (
           <form onSubmit={handleAgentSubmit} className="p-2 space-y-3">
-            <div className="space-y-2">
-              <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setShowIconPicker((open) => !open)}
-                title="更换头像"
-                aria-label="更换 AI 助手头像"
-                aria-expanded={showIconPicker}
-                className="shrink-0 w-12 h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] flex items-center justify-center cursor-pointer hover:bg-[#EBEBEA] dark:hover:bg-[#262624]"
-              >
-                <AgentAvatar icon={editingAgent.icon} size={24} />
-              </button>
+            <div className="flex gap-2">
+              {editingAgent.icon === 'notion-ai' ? (
+                <div
+                  title="默认系统图标"
+                  className="shrink-0 w-12 h-11 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] flex items-center justify-center"
+                >
+                  <NotionAiAvatar size={24} />
+                </div>
+              ) : (
+                <input
+                  type="text"
+                  value={editingAgent.icon || ''}
+                  onChange={(e) => setEditingAgent({ ...editingAgent, icon: e.target.value })}
+                  placeholder="图标"
+                  aria-label="AI 助手图标"
+                  className="w-14 h-11 px-2 text-center rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10]"
+                />
+              )}
               <input
                 type="text"
                 required
@@ -376,51 +377,6 @@ export const ChatsView = memo(function ChatsView({
                 aria-label="AI 助手名称"
                 className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10]"
               />
-            </div>
-            {showIconPicker && (
-              <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.10] bg-[#FAFAF9] dark:bg-[#1A1A18] p-2">
-                <div className="grid grid-cols-6 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingAgent({ ...editingAgent, icon: NOTION_AI_ICON });
-                      setShowIconPicker(false);
-                    }}
-                    title="默认 AI 头像"
-                    aria-label="使用默认 AI 头像"
-                    className={`h-10 rounded-lg flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ${
-                      editingAgent.icon === NOTION_AI_ICON ? 'ring-2 ring-[#2383E2] bg-black/[0.04] dark:bg-white/[0.06]' : ''
-                    }`}
-                  >
-                    <NotionAiAvatar size={22} />
-                  </button>
-                  {AGENT_EMOJI_CHOICES.map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      onClick={() => {
-                        setEditingAgent({ ...editingAgent, icon: em });
-                        setShowIconPicker(false);
-                      }}
-                      aria-label={`使用 ${em} 作为头像`}
-                      className={`h-10 rounded-lg text-[20px] flex items-center justify-center hover:bg-black/[0.06] dark:hover:bg-white/[0.08] ${
-                        editingAgent.icon === em ? 'ring-2 ring-[#2383E2] bg-black/[0.04] dark:bg-white/[0.06]' : ''
-                      }`}
-                    >
-                      {em}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  type="text"
-                  value={editingAgent.icon === NOTION_AI_ICON ? '' : editingAgent.icon || ''}
-                  onChange={(e) => setEditingAgent({ ...editingAgent, icon: e.target.value })}
-                  placeholder="或输入 / 粘贴一个 emoji"
-                  aria-label="自定义 AI 助手头像"
-                  className="mt-2 w-full h-9 px-3 rounded-lg bg-[#F4F4F3] dark:bg-[#1E1E1C] border border-black/[0.08] dark:border-white/[0.10] text-[13.5px]"
-                />
-              </div>
-            )}
             </div>
 
             <input
@@ -482,10 +438,7 @@ export const ChatsView = memo(function ChatsView({
               <button
                 type="button"
                 disabled={savingAgent}
-                onClick={() => {
-                  setShowIconPicker(false);
-                  setEditingAgent(null);
-                }}
+                onClick={() => setEditingAgent(null)}
                 className="h-10 px-4 rounded-xl text-[14px] text-[#777773] dark:text-[#ABA9A4] disabled:opacity-40"
               >
                 返回
@@ -517,7 +470,7 @@ export const ChatsView = memo(function ChatsView({
                     className="flex-1 min-w-0 flex items-center gap-3 text-left"
                   >
                     <span className="shrink-0 w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center text-[17px]">
-                      <AgentAvatar icon={agent.icon} size={26} />
+                      {agent.icon === 'notion-ai' ? <NotionAiAvatar size={26} /> : agent.icon}
                     </span>
                     <div className="min-w-0">
                       <div className="text-[15.5px] font-medium text-[#272725] dark:text-[#EBEBEB] truncate">
@@ -530,10 +483,7 @@ export const ChatsView = memo(function ChatsView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setShowIconPicker(false);
-                      setEditingAgent(agent);
-                    }}
+                    onClick={() => setEditingAgent(agent)}
                     aria-label={`编辑 AI 助手 ${agent.name}`}
                     className="shrink-0 h-9 px-2.5 rounded-lg text-[13px] text-[#777773] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
                   >
@@ -566,8 +516,7 @@ export const ChatsView = memo(function ChatsView({
 
             <button
               type="button"
-              onClick={() => {
-                setShowIconPicker(true);
+              onClick={() =>
                 setEditingAgent({
                   name: '',
                   icon: '✦',
@@ -575,8 +524,8 @@ export const ChatsView = memo(function ChatsView({
                   instructions: '',
                   defaultScope: 'workspace',
                   capabilityProfile: 'dialogue_notes',
-                });
-              }}
+                })
+              }
               className="mt-2 w-full min-h-[46px] px-3 rounded-xl flex items-center justify-center gap-2 text-[15px] font-medium bg-[#F4F4F3] dark:bg-[#333331] text-[#272725] dark:text-[#EBEBEB] hover:bg-[#E8E8E6] dark:hover:bg-[#3D3D3A]"
             >
               <Plus className="w-4 h-4" />
