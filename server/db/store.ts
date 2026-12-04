@@ -21,6 +21,7 @@ import type {
   ThemePreference,
   ToolReceipt,
 } from '../../src/types/workspace';
+import { safeAgentIcon } from '../../src/lib/agentIcon';
 import {
   applyBlockOperations,
   cloneBlocksWithFreshIds,
@@ -1054,7 +1055,7 @@ export class WorkspaceStore {
       const existing = this.db.agents.find((a) => a.id === input.id);
       if (existing) {
         existing.name = input.name.trim() || existing.name;
-        existing.icon = input.icon || existing.icon;
+        existing.icon = input.icon ? safeAgentIcon(input.icon, existing.icon) : existing.icon;
         existing.description = input.description;
         existing.instructions = input.instructions;
         existing.defaultScope = input.defaultScope;
@@ -1068,7 +1069,7 @@ export class WorkspaceStore {
     const agent: PersonalAgent = {
       id: this.nextId('agent'),
       name: input.name.trim() || '自定义代理',
-      icon: input.icon || '✦',
+      icon: safeAgentIcon(input.icon),
       description: input.description,
       instructions: input.instructions,
       defaultScope: input.defaultScope,

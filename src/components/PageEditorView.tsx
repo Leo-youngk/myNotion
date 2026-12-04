@@ -32,6 +32,7 @@ import { lazyWithReload } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
 import { displayTitle, editableTitle } from '../lib/pageTitle';
 import { safeIcon } from '../lib/pageIcon';
+import { PAGE_EMOJI_CHOICES } from '../lib/emojiChoices';
 import { clockTime, friendlyTime } from '../lib/friendlyTime';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
@@ -51,11 +52,6 @@ const COVER_PRESETS: { key: string; label: string; style: string }[] = [
   { key: 'cover-slate', label: '海雾石板', style: 'from-[#222B36] via-[#313F50] to-[#1E252E]' },
   { key: 'cover-sand', label: '暖砂纸纹', style: 'from-[#3B332A] via-[#4F4438] to-[#2B251F]' },
   { key: 'cover-dusk', label: '暮色陶土', style: 'from-[#36272B] via-[#4A343B] to-[#271E21]' },
-];
-
-const EMOJI_CHOICES = [
-  '📄', '📝', '📖', '📚', '🌿', '🧘', '📐', '🌱', '🎙️', '📓',
-  '🗂️', '🪶', '💡', '✦', '🧭', '📌', '⚡', '🎯', '🔖', '🛠️',
 ];
 
 function formatEditedDate(iso: string | undefined): string {
@@ -1135,7 +1131,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       <ActionSheet open={showIconPicker} title="选择页面图标" onClose={() => setShowIconPicker(false)}>
         <div className="p-2">
           <div className="grid grid-cols-5 gap-2">
-            {EMOJI_CHOICES.map((em) => (
+            {PAGE_EMOJI_CHOICES.map((em) => (
               <button
                 key={em}
                 type="button"

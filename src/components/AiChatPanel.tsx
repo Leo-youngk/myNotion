@@ -38,7 +38,7 @@ import { api, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
 import { offlineStore } from '../lib/offlineStore';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
-import { NotionAiAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
+import { AgentAvatar, NotionComposeIcon, type NotionAiMood } from './NotionIcons';
 import { AiThinkingActivity } from './AiThinkingActivity';
 import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
@@ -1293,11 +1293,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             className="h-10 px-3.5 rounded-full inline-flex items-center gap-2 text-[15px] font-medium text-[#191919] dark:text-[#EBEBEB] min-w-0"
           >
             <span className="relative z-10 flex items-center gap-2 min-w-0">
-              {activeAgent?.icon === 'notion-ai' ? (
-                <NotionAiAvatar size={21} mood={headerMood} className="shrink-0" />
-              ) : (
-                <span className="text-[16px] leading-none shrink-0">{activeAgent?.icon || '✦'}</span>
-              )}
+              <AgentAvatar icon={activeAgent?.icon} size={21} mood={headerMood} className="shrink-0" />
               <span className="truncate max-w-[140px]">{activeAgent?.name || 'AI 助手'}</span>
               <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#8F8E8A]" />
             </span>
@@ -1413,7 +1409,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   {activeAgent.icon}
                 </div>
               ) : (
-                <NotionAiAvatar size={44} mood="idle" />
+                <AgentAvatar icon={activeAgent?.icon} size={44} mood="idle" />
               )}
             </div>
             <h2 className="text-[21px] sm:text-[22px] font-semibold tracking-[-0.015em] text-[#191919] dark:text-[#EBEBEB] mb-1">
@@ -1838,7 +1834,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >
                 <span className="w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-                  {ag.icon === 'notion-ai' ? <NotionAiAvatar size={26} /> : ag.icon}
+                  <AgentAvatar icon={ag.icon} size={26} />
                 </span>
                 <div className="flex-1 min-w-0">
                   <div className="text-[15px] font-medium truncate">{ag.name}</div>

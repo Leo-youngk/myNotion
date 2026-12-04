@@ -85,6 +85,26 @@ export const NotionAiAvatar: React.FC<{
   );
 };
 
+export const AgentAvatar: React.FC<{
+  icon?: string;
+  size?: number;
+  className?: string;
+  mood?: NotionAiMood;
+}> = ({ icon, size = 24, className = '', mood }) => {
+  if (icon === 'notion-ai') {
+    return <NotionAiAvatar size={size} className={className} mood={mood} />;
+  }
+  return (
+    <span
+      className={`inline-flex items-center justify-center leading-none ${className}`.trim()}
+      style={{ fontSize: Math.round(size * 0.72) }}
+      aria-hidden="true"
+    >
+      {icon || '✦'}
+    </span>
+  );
+};
+
 export const NotionHomeIcon: React.FC<{ filled?: boolean; className?: string }> = ({
   filled = false,
   className = 'w-[19px] h-[19px]',
