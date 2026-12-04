@@ -11,6 +11,8 @@ interface ActionSheetProps {
   onClose: () => void;
   children: React.ReactNode;
   maxWidthClass?: string;
+  autoFocusInput?: boolean;
+  heightClass?: string;
 }
 
 export const ActionSheet: React.FC<ActionSheetProps> = ({
@@ -20,6 +22,8 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
   onClose,
   children,
   maxWidthClass = 'sm:max-w-[460px]',
+  autoFocusInput = true,
+  heightClass = '',
 }) => {
   const controls = useDragControls();
   const dialog = useRef<HTMLDivElement>(null);
@@ -30,7 +34,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
     if (!open) return;
     const focusWas = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const frame = requestAnimationFrame(() => {
-      const autoInput = dialog.current?.querySelector<HTMLElement>('[autofocus], input, textarea');
+      const autoInput = autoFocusInput ? dialog.current?.querySelector<HTMLElement>('[autofocus], input, textarea') : null;
       if (autoInput) autoInput.focus({ preventScroll: true });
       else dialog.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
     });
@@ -44,7 +48,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
       cancelAnimationFrame(frame);
       if (focusWas?.isConnected && !focusWas.closest('[inert]')) focusWas.focus({ preventScroll: true });
     };
-  }, [open]);
+  }, [open, autoFocusInput]);
 
   const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
     if (info.offset.y > 84 || info.velocity.y > 400) {
@@ -85,7 +89,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
             dragConstraints={{ top: 0, bottom: 0 }}
             dragElastic={{ top: 0.04, bottom: 0.38 }}
             onDragEnd={handleDragEnd}
-            className={`relative z-10 w-full ${maxWidthClass} max-h-[85%] flex flex-col will-change-transform rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF] dark:bg-[#252523] border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
+            className={`relative z-10 w-full ${maxWidthClass} ${heightClass} max-h-[85%] flex flex-col will-change-transform rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF] dark:bg-[#252523] border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
             style={{ paddingBottom: 'var(--sheet-bottom)' }}
           >
             {/* Mobile iOS drag grabber */}

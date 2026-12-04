@@ -57,6 +57,7 @@ import { generateUuid } from '../lib/uuid';
 import { useKeyboardOpen } from '../lib/viewport';
 import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
+import { ModelPickerList } from './ModelPickerList';
 import type { ModalPullHandlers } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
 
@@ -2012,6 +2013,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       <ActionSheet
         open={showModelSheet}
         title="选择模型"
+        autoFocusInput={false}
+        heightClass="h-[min(560px,85%)]"
         subtitle="只对这次对话生效"
         onClose={() => setShowModelSheet(false)}
       >
@@ -2034,42 +2037,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               )}
             </div>
           )}
-          {connectedProviders.map((prov) => (
-            <div key={prov.id}>
-              <div className="px-2 pb-1 text-[12.5px] font-medium text-[#777773] dark:text-[#8E8C87]">{prov.name}</div>
-              <div className="space-y-1">
-                {prov.models.map((m) => {
-                  const isCurrent = m.id === modelRef;
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => {
-                        setModelRef(m.id);
-                        setShowModelSheet(false);
-                        if (activeThreadId) {
-                          api.updateThread(activeThreadId, { modelRef: m.id }).catch(() => {});
-                        }
-                      }}
-                      className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 text-left transition-colors ${
-                        isCurrent
-                          ? 'bg-black/[0.07] dark:bg-white/[0.10]'
-                          : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[14.5px] font-medium truncate">{m.label}</div>
-                        {!m.capabilities.tools && (
-                          <div className="text-[12px] text-[#777773] dark:text-[#8E8C87]">仅聊天</div>
-                        )}
-                      </div>
-                      {isCurrent && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+          {hasConnectedProvider && <ModelPickerList
+            providers={providers}
+            value={modelRef}
+            onChange={(id) => {
+              setModelRef(id);
+              setShowModelSheet(false);
+              if (activeThreadId) api.updateThread(activeThreadId, { modelRef: id }).catch(() => {});
+            }}
+          />}
         </div>
       </ActionSheet>
 

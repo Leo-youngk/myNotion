@@ -5,7 +5,6 @@ import { api } from '../../lib/api';
 import {
   describeTestOutcome,
   friendlyProviderError,
-  modelDisplayLabel,
   providerBlurb,
   providerDisplayName,
   providerKeySource,
@@ -14,6 +13,7 @@ import {
   type ProviderTestOutcome,
 } from '../../lib/providerDisplay';
 import { ActionSheet } from '../ActionSheet';
+import { ModelPickerList } from '../ModelPickerList';
 import {
   SettingsField,
   SettingsGroup,
@@ -261,22 +261,13 @@ export const AiServiceDetailPage: React.FC<{
         </SettingsGroup>
       </form>
 
-      <SettingsGroup
-        header="可用模型"
-        footer={provider.configured ? '轻点一个模型，把它设为对话默认模型。' : '连接后就能使用这些模型。'}
-      >
-        {provider.models.map((model) => (
-          <SettingsRow
-            key={model.id}
-            label={modelDisplayLabel(model)}
-            checked={provider.configured && model.id === defaultModelRef}
-            disabled={!provider.configured}
-            onClick={provider.configured ? () => onChangeDefaultModel(model.id) : undefined}
-            role="radio"
-            ariaChecked={model.id === defaultModelRef}
-          />
-        ))}
-      </SettingsGroup>
+      <section className="mt-[26px]">
+        <h3 className="px-4 pb-[7px] text-[13px] text-[#6D6D72] dark:text-[#8D8D93]">可用模型</h3>
+        <ModelPickerList providers={[provider]} value={defaultModelRef} onChange={onChangeDefaultModel} includeUnconfigured />
+        <p className="px-4 pt-[7px] text-[13px] text-[#6D6D72] dark:text-[#8D8D93]">
+          {provider.configured ? '轻点一个模型，把它设为对话默认模型。' : '连接后就能使用这些模型。'}
+        </p>
+      </section>
 
       <SettingsGroup>
         <SettingsRow label="高级" chevron onClick={onOpenAdvanced} />
@@ -449,24 +440,10 @@ export const ModelPickerPage: React.FC<{
           <SettingsRow label="连接 AI 服务" tone="tint" chevron onClick={onOpenServices} />
         </SettingsGroup>
       ) : (
-        connected.map((provider, index) => (
-          <SettingsGroup
-            key={provider.id}
-            header={providerDisplayName(provider)}
-            footer={index === connected.length - 1 ? footer : undefined}
-          >
-            {provider.models.map((model) => (
-              <SettingsRow
-                key={model.id}
-                label={modelDisplayLabel(model)}
-                checked={model.id === value}
-                role="radio"
-                ariaChecked={model.id === value}
-                onClick={() => onChange(model.id)}
-              />
-            ))}
-          </SettingsGroup>
-        ))
+        <div className="mt-[26px]">
+          <ModelPickerList providers={providers} value={value} onChange={onChange} />
+          {footer && <p className="px-4 pt-[7px] text-[13px] text-[#6D6D72] dark:text-[#8D8D93]">{footer}</p>}
+        </div>
       )}
     </SettingsPage>
   );
