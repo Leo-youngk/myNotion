@@ -24,6 +24,7 @@ import type { AgentOrchestrator } from './ai/orchestrator';
 import type { ProviderSettings } from './ai/providerSettings';
 import type { AttachmentService } from './files/attachments';
 import { executeWorkspaceTool, CONFIRMATION_TTL_MS } from './ai/tools';
+import { PAGE_ICON_RULE_TEXT, isValidPageIcon } from '../src/lib/pageIcon';
 
 export interface BlobStorage {
   put(name: string, data: Uint8Array): Promise<void>;
@@ -282,6 +283,7 @@ export function createApiApp(deps: AppDeps): Hono {
   app.post('/api/pages', async (c) => {
     try {
       const body = (await c.req.json()) as Parameters<typeof store.createPage>[0];
+      if (body.icon != null && body.icon !== '' && !isValidPageIcon(body.icon)) return c.json({ error: 'icon 参数无效：' + PAGE_ICON_RULE_TEXT }, 400);
       const page = store.createPage({
         parentId: body.parentId ?? null,
         title: body.title,
@@ -321,7 +323,7 @@ export function createApiApp(deps: AppDeps): Hono {
         patch.title = raw.title;
       }
       if (raw.icon !== undefined) {
-        if (raw.icon !== null && typeof raw.icon !== 'string') return c.json({ error: 'icon 参数无效' }, 400);
+        if (raw.icon !== null && (typeof raw.icon !== 'string' || (raw.icon !== '' && !isValidPageIcon(raw.icon)))) return c.json({ error: 'icon 参数无效：' + PAGE_ICON_RULE_TEXT }, 400);
         patch.icon = raw.icon;
       }
       if (raw.coverKey !== undefined) {

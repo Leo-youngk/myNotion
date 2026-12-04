@@ -31,6 +31,7 @@ import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
 import { displayTitle, editableTitle } from '../lib/pageTitle';
+import { safeIcon } from '../lib/pageIcon';
 import { clockTime, friendlyTime } from '../lib/friendlyTime';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
@@ -525,7 +526,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                       onClick={() => handleOpenPage(a.id)}
                       className="shrink min-w-0 max-w-[200px] truncate px-1.5 h-6 rounded-md text-[#6F6E6B] dark:text-[#9B9A97] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
                     >
-                      {a.icon ? `${a.icon} ` : ''}
+                      {safeIcon(a.icon) ? `${safeIcon(a.icon)} ` : ''}
                       {a.title || '无标题'}
                     </button>
                     <span className="text-[#B4B3AF]" aria-hidden="true">/</span>
@@ -539,7 +540,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               );
             })()}
             <span className="truncate max-w-[320px] px-1.5 text-[#191919] dark:text-[#EBEBEB]">
-              {page?.icon ? `${page.icon} ` : ''}
+              {safeIcon(page?.icon) ? `${safeIcon(page?.icon)} ` : ''}
               {titleLabel}
             </span>
           </nav>
@@ -779,8 +780,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             isEditing ? 'pb-[calc(var(--dock-bottom)+156px)]' : 'pb-[calc(var(--dock-bottom)+92px)]'
           }`}
         >
-          <div className={`group/title ${activeCover ? (page?.icon ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[76px]'}`}>
-            {page?.icon && (
+          <div className={`group/title ${activeCover ? (safeIcon(page?.icon) ? '-mt-[40px]' : 'pt-5') : 'pt-3 sm:pt-[76px]'}`}>
+            {safeIcon(page?.icon) && (
               <button
                 type="button"
                 disabled={isReadOnly}
@@ -788,7 +789,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 aria-label="更换页面图标"
                 className="relative mb-2 -ml-1 w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] rounded-lg text-[54px] sm:text-[62px] leading-none flex items-center justify-center hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors disabled:pointer-events-none"
               >
-                {page.icon}
+                {safeIcon(page?.icon)}
               </button>
             )}
 
@@ -800,7 +801,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                     : 'hidden sm:flex sm:opacity-0 sm:group-hover/title:opacity-100'
                 }`}
               >
-                {!page?.icon && (
+                {!safeIcon(page?.icon) && (
                   <button type="button" onClick={() => setShowIconPicker(true)} className="h-7 px-2 rounded-md flex items-center gap-1 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]">
                     <Smile className="w-4 h-4" />
                     <span>添加图标</span>
@@ -888,7 +889,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                     onClick={() => handleOpenPage(bl.pageId)}
                     className="w-full h-8 px-2 rounded-md flex items-center gap-2 text-left text-[14px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
                   >
-                    <span>{bl.icon || '📄'}</span>
+                    <span>{safeIcon(bl.icon) || '📄'}</span>
                     <span className="truncate underline decoration-black/20 dark:decoration-white/20 underline-offset-[3px]">{bl.title}</span>
                   </button>
                 ))}
@@ -1226,7 +1227,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 }}
                 className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-2.5 text-[15px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >
-                <span>{p.icon || '📄'}</span>
+                <span>{safeIcon(p.icon) || '📄'}</span>
                 <span className="truncate">{p.title}</span>
               </button>
             ))}

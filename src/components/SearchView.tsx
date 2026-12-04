@@ -4,6 +4,7 @@ import type { RecentItem, SearchResultItem } from '../types/workspace';
 import { api } from '../lib/api';
 import { splitHighlightSegments } from '../lib/workspaceLogic';
 import { usePersistedScroll } from '../lib/hooks';
+import { safeIcon } from '../lib/pageIcon';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
 
 interface SearchViewProps {
@@ -225,8 +226,8 @@ export const SearchView: React.FC<SearchViewProps> = ({
                     <span className="shrink-0 w-5 h-5 flex items-center justify-center text-[#777773] dark:text-[#8E8C87]">
                       {item.kind === 'thread' ? (
                         <NotionChatBubbleIcon className="w-[18px] h-[18px]" />
-                      ) : item.icon ? (
-                        item.icon
+                      ) : safeIcon(item.icon) ? (
+                        safeIcon(item.icon)
                       ) : (
                         <NotionPageIcon className="w-[18px] h-[18px]" />
                       )}
@@ -257,8 +258,8 @@ export const SearchView: React.FC<SearchViewProps> = ({
                       <span className="shrink-0 w-5 h-5 flex items-center justify-center text-[#777773] dark:text-[#8E8C87]">
                         {item.kind === 'thread' ? (
                           <NotionChatBubbleIcon className="w-[18px] h-[18px]" />
-                        ) : item.icon ? (
-                          item.icon
+                        ) : safeIcon(item.icon) ? (
+                          safeIcon(item.icon)
                         ) : (
                           <NotionPageIcon className="w-[18px] h-[18px]" />
                         )}
@@ -289,8 +290,8 @@ export const SearchView: React.FC<SearchViewProps> = ({
                         <span className="shrink-0 w-4 h-4 flex items-center justify-center text-[#777773] dark:text-[#8E8C87]">
                           {item.kind === 'thread' ? (
                             <NotionChatBubbleIcon className="w-4 h-4" />
-                          ) : item.icon ? (
-                            item.icon
+                          ) : safeIcon(item.icon) ? (
+                            safeIcon(item.icon)
                           ) : (
                             <NotionPageIcon className="w-4 h-4" />
                           )}

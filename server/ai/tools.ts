@@ -6,6 +6,7 @@ import { RevisionConflictError, type WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { WorkspaceDatabase } from '../db/seed';
 import { getAllowedToolNames } from './agentProfiles';
+import { PAGE_ICON_RULE_TEXT, isValidPageIcon } from '../../src/lib/pageIcon';
 import { resolveModelRef } from './providers';
 import { authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
@@ -84,7 +85,7 @@ const blockOperation = object({
   blocks: array(blockSpec), blockIds: array(id),
 }, ['type']);
 const metadata = {
-  page_id: id, base_revision: revision, title, icon: string('表情图标，空字符串清除'),
+  page_id: id, base_revision: revision, title, icon: string('页面图标，只能是单个 emoji（如 📄），不要用 symbol:xxx 或文字；空字符串清除'),
   favorite: boolean('是否收藏'), parent_id: string('父页面 ID，空字符串表示移入根目录'),
   cover_key: string('已有封面 ID，空字符串清除'),
 };
@@ -189,6 +190,13 @@ function pagination<T>(rows: readonly T[], args: Arguments, defaultLimit = 40, m
   const start = Math.max(0, Number.isSafeInteger(args.offset) ? Number(args.offset) : 0);
   const count = Math.min(maxLimit, Math.max(1, Number.isSafeInteger(args.limit) ? Number(args.limit) : defaultLimit));
   return { items: rows.slice(start, start + count), offset: start, total: rows.length, next_offset: start + count < rows.length ? start + count : null };
+}
+
+function iconArg(args: Arguments): string | undefined {
+  const icon = args.icon;
+  if (typeof icon !== 'string' || !icon.trim()) return undefined;
+  if (!isValidPageIcon(icon)) throw new Error('icon 无效：' + PAGE_ICON_RULE_TEXT + '。收到的是「' + String(args.icon).slice(0, 40) + '」，请改用单个 emoji 或不传 icon');
+  return icon.trim();
 }
 
 function value(args: Arguments, key: string): string {
@@ -627,7 +635,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       const created = store.createPage({
         title: value(args, 'title'),
         parentId,
-        icon: typeof args.icon === 'string' ? args.icon : undefined,
+        icon: iconArg(args),
         blocks,
         actor: 'ai',
         opId,
@@ -655,7 +663,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       const updated = store.updatePageMetadata(previous.id, {
         title: typeof args.title === 'string' ? args.title : undefined,
         parentId: typeof args.parent_id === 'string' ? args.parent_id || null : undefined,
-        icon: typeof args.icon === 'string' ? args.icon || null : undefined,
+        icon: typeof args.icon === 'string' ? iconArg(args) || null : undefined,
         coverKey: typeof args.cover_key === 'string' ? args.cover_key || null : undefined,
         favorite: typeof args.favorite === 'boolean' ? args.favorite : undefined,
         baseRevision: revisionOf(args), actor: 'ai',
