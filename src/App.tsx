@@ -17,6 +17,7 @@ import { offlineStore } from './lib/offlineStore';
 import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
 import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCache';
 import { blocksToMarkdown } from './lib/workspaceLogic';
+import { clearPagePresentations } from './lib/pagePresentation';
 import { applyWorkspaceEvents } from './lib/workspaceEvents';
 import { NOTION_SPRINGS } from './lib/motion';
 import { warmWhenIdle } from './lib/idleWarmup';
@@ -401,6 +402,7 @@ export default function App() {
   }, []);
 
   const endSession = useStableCallback(async () => {
+    clearPagePresentations();
     needsLoginRef.current = true;
     setNeedsLogin(true);
     setSessionOpen(false);
@@ -1399,7 +1401,7 @@ export default function App() {
           role="status"
           aria-live="polite"
           style={{ bottom: 'calc(var(--dock-bottom) + 64px)' }}
-          className="absolute left-1/2 -translate-x-1/2 z-[1100] px-4 py-2 rounded-full bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[14px] shadow-xl border border-white/10 whitespace-nowrap flex items-center gap-3"
+          className="absolute left-1/2 -translate-x-1/2 z-[1100] max-w-[calc(100%_-_28px)] px-4 py-2 rounded-2xl bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[14px] shadow-lg border border-white/10 break-words flex items-center gap-3"
         >
           <span>{toast.msg}</span>
           {toast.action && (

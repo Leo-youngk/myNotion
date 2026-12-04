@@ -1,5 +1,5 @@
 import React, { memo, useLayoutEffect, useRef, useState } from 'react';
-import { motion, useMotionValue, useSpring, useTransform, type MotionValue } from 'motion/react';
+import { motion, useMotionValue, useTransform, type MotionValue } from 'motion/react';
 import { NotionChatBubbleIcon, NotionHomeIcon } from './NotionIcons';
 import { NotionGlassButton } from './liquid-glass';
 
@@ -54,8 +54,8 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
   const trackWidthMv = useMotionValue(280);
   const [trackWidth, setTrackWidth] = useState(280);
 
-  // Spring-damped liquid progress for organic pill expansion/contraction and zero frame-step jitter
-  const smooth = useSpring(progress, { stiffness: 520, damping: 38, mass: 0.55 });
+  // The pager already animates its settle. During a gesture this must track the finger exactly.
+  const smooth = progress;
 
   useLayoutEffect(() => {
     const el = navRef.current;
@@ -114,7 +114,6 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
   });
   const homeLabelX = useTransform(homeIconX, (x) => x + ICON_TO_LABEL_OFFSET);
   const homeLabelOpacity = useTransform(smooth, [0, 0.34], [1, 0]);
-  const homeLabelScale = useTransform(smooth, [0, 0.4], [1, 0.92]);
 
   const chatsIconX = useTransform([smooth, trackWidthMv], ([p, w]: number[]) => {
     const clamped = clamp01(p);
@@ -127,7 +126,6 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
   });
   const chatsLabelX = useTransform(chatsIconX, (x) => x + ICON_TO_LABEL_OFFSET);
   const chatsLabelOpacity = useTransform(smooth, [0.66, 1], [0, 1]);
-  const chatsLabelScale = useTransform(smooth, [0.6, 1], [0.92, 1]);
 
   // Direct horizontal scrub gesture on the top capsule track
   const scrubRef = useRef<{
@@ -235,7 +233,7 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         ref={navRef}
         aria-label="主导航"
         role="tablist"
-        data-glass-press="subtle"
+        data-glass-static=""
         onTouchStart={handleNavTouchStart}
         onTouchMove={handleNavTouchMove}
         onTouchEnd={finishScrub}
@@ -289,7 +287,7 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         </motion.span>
         <motion.span
           aria-hidden="true"
-          style={{ x: homeLabelX, opacity: homeLabelOpacity, scale: homeLabelScale }}
+          style={{ x: homeLabelX, opacity: homeLabelOpacity }}
           className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[16px] font-[560] leading-none tracking-[-0.005em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
         >
           主页
@@ -316,7 +314,7 @@ export const TopCapsuleNav = memo(function TopCapsuleNav({
         </motion.span>
         <motion.span
           aria-hidden="true"
-          style={{ x: chatsLabelX, opacity: chatsLabelOpacity, scale: chatsLabelScale }}
+          style={{ x: chatsLabelX, opacity: chatsLabelOpacity }}
           className="pointer-events-none absolute top-0 bottom-0 left-0 flex items-center text-[16px] font-[560] leading-none tracking-[-0.005em] text-[#191919] dark:text-[#EBEBEB] whitespace-nowrap origin-left will-change-transform"
         >
           对话

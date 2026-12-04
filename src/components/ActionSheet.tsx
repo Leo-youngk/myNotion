@@ -1,8 +1,24 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion, useDragControls, type PanInfo } from 'motion/react';
+import { animate, AnimatePresence, motion, useDragControls, useMotionValue, type PanInfo } from 'motion/react';
 import { X } from 'lucide-react';
 import { NOTION_SPRINGS } from '../lib/motion';
+
+const sheetStack: HTMLElement[] = [];
+const inertBefore = new Map<HTMLElement, boolean>();
+const focusSelector = 'button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]';
+function updateSheetInertness() {
+  inertBefore.forEach((value, el) => { el.inert = value; });
+  inertBefore.clear();
+  const top = sheetStack.at(-1);
+  if (!top?.parentElement) return;
+  Array.from(top.parentElement.children).forEach((el) => {
+    if (el instanceof HTMLElement && el !== top) {
+      inertBefore.set(el, el.inert);
+      el.inert = true;
+    }
+  });
+}
 
 interface ActionSheetProps {
   open: boolean;
@@ -22,36 +38,104 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
   onClose,
   children,
   maxWidthClass = 'sm:max-w-[460px]',
-  autoFocusInput = true,
+  autoFocusInput = false,
   heightClass = '',
 }) => {
   const controls = useDragControls();
   const dialog = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const sheetY = useMotionValue(0);
+  const suppressClickUntil = useRef(0);
   const close = useRef(onClose);
   close.current = onClose;
 
-  useEffect(() => {
-    if (!open) return;
+  useLayoutEffect(() => {
+    if (!open || !dialog.current) return;
+    const node = dialog.current;
     const focusWas = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    sheetStack.push(node);
+    updateSheetInertness();
     const frame = requestAnimationFrame(() => {
       const autoInput = autoFocusInput ? dialog.current?.querySelector<HTMLElement>('[autofocus], input, textarea') : null;
       if (autoInput) autoInput.focus({ preventScroll: true });
       else dialog.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
     });
     const onKeyDown = (e: KeyboardEvent) => {
-      const top = Array.from(document.querySelectorAll('[aria-modal=true]')).at(-1);
-      if (e.key === 'Escape' && top === dialog.current) close.current();
+      if (sheetStack.at(-1) !== node) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close.current(); }
+      if (e.key !== 'Tab') return;
+      const items = Array.from(node.querySelectorAll<HTMLElement>(focusSelector)).filter((el) => !el.closest('[inert]') && el.getClientRects().length > 0);
+      const first = items[0];
+      const last = items.at(-1);
+      if (!first) { e.preventDefault(); node.focus({ preventScroll: true }); }
+      else if (e.shiftKey && (document.activeElement === first || !node.contains(document.activeElement))) { e.preventDefault(); last?.focus(); }
+      else if (!e.shiftKey && (document.activeElement === last || !node.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       cancelAnimationFrame(frame);
+      const index = sheetStack.indexOf(node);
+      if (index !== -1) sheetStack.splice(index, 1);
+      updateSheetInertness();
       if (focusWas?.isConnected && !focusWas.closest('[inert]')) focusWas.focus({ preventScroll: true });
     };
   }, [open, autoFocusInput]);
 
+  useLayoutEffect(() => {
+    const el = content.current;
+    if (!open || !el) return;
+    let gesture: { x: number; y: number; lastY: number; lastT: number; velocity: number; active: boolean; blocked: boolean } | null = null;
+    const start = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || sheetStack.at(-1) !== dialog.current) return;
+      const target = e.target instanceof Element ? e.target : null;
+      const editable = target?.closest('[data-sheet-scroll], textarea, input, select, [contenteditable=true]');
+      const nestedScroll = target?.closest('.notion-scroll');
+      if (editable || nestedScroll && nestedScroll !== el || el.scrollTop > 1) return;
+      const t = e.touches[0];
+      gesture = { x: t.clientX, y: t.clientY, lastY: t.clientY, lastT: performance.now(), velocity: 0, active: false, blocked: false };
+    };
+    const move = (e: TouchEvent) => {
+      if (!gesture || gesture.blocked || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dy = t.clientY - gesture.y;
+      const dx = t.clientX - gesture.x;
+      if (!gesture.active) {
+        if (dy < -6 || Math.abs(dx) > 10 && Math.abs(dx) > dy) { gesture.blocked = true; return; }
+        if (dy < 8 || dy < Math.abs(dx) * 1.2) return;
+        gesture.active = true;
+        sheetY.stop();
+      }
+      if (e.cancelable) e.preventDefault();
+      const now = performance.now();
+      gesture.velocity = (t.clientY - gesture.lastY) / Math.max(8, now - gesture.lastT) * 1000;
+      gesture.lastY = t.clientY;
+      gesture.lastT = now;
+      sheetY.set(Math.max(0, dy));
+    };
+    const end = (e: TouchEvent) => {
+      const g = gesture;
+      gesture = null;
+      if (!g?.active) return;
+      suppressClickUntil.current = performance.now() + 300;
+      const velocity = performance.now() - g.lastT > 90 ? 0 : g.velocity;
+      if (e.type !== 'touchcancel' && (sheetY.get() > 84 && velocity > -220 || velocity > 400)) close.current();
+      else animate(sheetY, 0, NOTION_SPRINGS.actionSheet);
+    };
+    el.addEventListener('touchstart', start, { passive: true });
+    el.addEventListener('touchmove', move, { passive: false });
+    el.addEventListener('touchend', end);
+    el.addEventListener('touchcancel', end);
+    return () => {
+      el.removeEventListener('touchstart', start);
+      el.removeEventListener('touchmove', move);
+      el.removeEventListener('touchend', end);
+      el.removeEventListener('touchcancel', end);
+    };
+  }, [open, sheetY]);
+
   const handleDragEnd = (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
-    if (info.offset.y > 84 || info.velocity.y > 400) {
+    if (info.offset.y > 84 && info.velocity.y > -220 || info.velocity.y > 400) {
       onClose();
     }
   };
@@ -69,28 +153,32 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
           role="dialog"
           aria-modal="true"
           aria-label={title || '操作菜单'}
+          tabIndex={-1}
+          onClickCapture={(e) => {
+            if (performance.now() < suppressClickUntil.current) { e.preventDefault(); e.stopPropagation(); }
+          }}
         >
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
-            className="absolute inset-0 bg-black/38 dark:bg-black/58"
+            className="absolute inset-0 bg-black/24 dark:bg-black/42"
             onClick={onClose}
           />
           <motion.div
-            initial={{ y: 42, scale: 0.96, opacity: 0.92 }}
-            animate={{ y: 0, scale: 1, opacity: 1 }}
-            exit={{ y: 48, scale: 0.96, opacity: 0 }}
+            initial={{ y: 24, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: '100%', opacity: 0 }}
             transition={NOTION_SPRINGS.actionSheet}
             drag="y"
             dragListener={false}
             dragControls={controls}
             dragConstraints={{ top: 0, bottom: 0 }}
-            dragElastic={{ top: 0.04, bottom: 0.38 }}
+            dragElastic={{ top: 0, bottom: 1 }}
             onDragEnd={handleDragEnd}
             className={`relative z-10 w-full ${maxWidthClass} ${heightClass} max-h-[85%] flex flex-col will-change-transform rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF] dark:bg-[#252523] border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
-            style={{ paddingBottom: 'var(--sheet-bottom)' }}
+            style={{ y: sheetY, paddingBottom: 'var(--sheet-bottom)' }}
           >
             {/* Mobile iOS drag grabber */}
             <div
@@ -126,7 +214,7 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
               </div>
             )}
 
-            <div className="notion-scroll notion-sheet-stagger flex-1 px-2 py-2">{children}</div>
+            <div ref={content} className="notion-scroll flex-1 px-2 py-2">{children}</div>
           </motion.div>
         </div>
       )}

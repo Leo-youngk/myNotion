@@ -5,7 +5,7 @@
  * 1. Outward swell on press (water-droplet compression, not inward shrink)
  * 2. Volume-preserving squash & stretch along drag direction (sx * sy === base^2)
  * 3. Tap impulse on quick taps (< 140ms) so fast clicks still visibly pop & rebound
- * 4. Crisp underdamped spring release with controlled overshoot (~0.96 -> 1.01 -> 1.0)
+ * 4. Crisp underdamped spring release with controlled overshoot (small outward crest followed by a quick settle)
  */
 
 export interface GelSpring {
@@ -34,41 +34,41 @@ export interface GelFeel {
 export const GEL_FEELS = {
   /** Liquid Glass buttons (bottom dock, header orbs, floating controls) */
   glassPointer: {
-    grow: 6.5,
-    stretchPx: 6,
-    pullPx: 7,
-    tapImpulse: 1.55,
-    maxScale: 1.11,
-    press: [520, 26],
-    release: [360, 15.5],
+    grow: 2.5,
+    stretchPx: 2,
+    pullPx: 2.5,
+    tapImpulse: 0.48,
+    maxScale: 1.035,
+    press: [640, 38],
+    release: [520, 32],
   },
   glassTouch: {
-    grow: 10.5,
-    stretchPx: 8.5,
-    pullPx: 9,
-    tapImpulse: 1.9,
-    maxScale: 1.14,
-    press: [560, 25],
-    release: [350, 14],
+    grow: 3,
+    stretchPx: 2.5,
+    pullPx: 3,
+    tapImpulse: 0.55,
+    maxScale: 1.04,
+    press: [660, 38],
+    release: [540, 32],
   },
   /** Subtle gel controls (top capsules, AI suggestion cards, segmented pills, action buttons) */
   subtlePointer: {
-    grow: 4.5,
-    stretchPx: 3.5,
-    pullPx: 4,
-    tapImpulse: 1.15,
-    maxScale: 1.055,
-    press: [540, 28],
-    release: [400, 17.5],
+    grow: 1.2,
+    stretchPx: 1,
+    pullPx: 1.5,
+    tapImpulse: 0.24,
+    maxScale: 1.018,
+    press: [700, 42],
+    release: [580, 36],
   },
   subtleTouch: {
-    grow: 7,
-    stretchPx: 5,
-    pullPx: 5.5,
-    tapImpulse: 1.4,
-    maxScale: 1.07,
-    press: [560, 26],
-    release: [390, 16],
+    grow: 1.5,
+    stretchPx: 1.2,
+    pullPx: 1.8,
+    tapImpulse: 0.28,
+    maxScale: 1.022,
+    press: [720, 42],
+    release: [600, 36],
   },
 } as const satisfies Record<string, GelFeel>;
 
@@ -150,7 +150,7 @@ export function computeGelDeformation({
 
 /**
  * Computes the tap-release outward impulse velocity for quick taps (< 140ms)
- * so fast clicks still produce an unmistakable iOS 26 jelly swell-and-rebound.
+ * so quick clicks retain a small, promptly settling tactile response.
  */
 export function computeTapImpulseVelocity(
   currentScale: number,
@@ -158,7 +158,7 @@ export function computeTapImpulseVelocity(
   feel: GelFeel
 ): number {
   if (pressDurationMs > 160) return 0;
-  // Faster tap -> stronger outward kick so the spring crests visibly before snapping back through 1.0
+  // Faster taps retain feedback without stretching labels into a large rebound.
   const quickness = Math.max(0, Math.min(1, 1 - pressDurationMs / 160));
   const deficit = Math.max(0, 1.045 - currentScale);
   return feel.tapImpulse * (0.45 + 0.55 * quickness) * (1 + deficit * 8);

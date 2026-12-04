@@ -12,7 +12,7 @@ import {
 test('computeGelDeformation preserves volume (sx * sy === base^2) under directional drag', () => {
   const rest = computeGelDeformation({ width: 120, height: 48, dx: 0, dy: 0, feel: GEL_FEELS.glassTouch });
   assert.equal(rest[0], rest[1]);
-  assert.ok(rest[0] > 1.05, 'pressed glass should swell outward');
+  assert.ok(rest[0] > 1 && rest[0] <= 1.04, 'glass feedback should stay small enough to keep labels stable');
 
   const dragged = computeGelDeformation({ width: 120, height: 48, dx: 40, dy: 2, feel: GEL_FEELS.glassTouch });
   assert.ok(dragged[0] > dragged[1], 'horizontal drag stretches X and squashes Y');
@@ -20,35 +20,21 @@ test('computeGelDeformation preserves volume (sx * sy === base^2) under directio
   assert.ok(dragged[2] > 0, 'glass pulls slightly toward drag direction');
 });
 
-test('quick tap injects outward impulse and underdamped release overshoots 1.0 cleanly', () => {
-  const impulse = computeTapImpulseVelocity(1.01, 45, GEL_FEELS.glassPointer);
-  assert.ok(impulse > 1.2, 'fast tap must inject noticeable outward swell impulse');
-
-  const longPressImpulse = computeTapImpulseVelocity(1.08, 300, GEL_FEELS.glassPointer);
-  assert.equal(longPressImpulse, 0, 'long press already reached peak swell and needs no tap impulse');
-
-  const spring: GelSpring = {
-    value: 1.01,
-    target: 1,
-    velocity: impulse,
-    stiffness: GEL_FEELS.glassPointer.release[0],
-    damping: GEL_FEELS.glassPointer.release[1],
-  };
-
-  let maxVal = spring.value;
-  let minVal = spring.value;
-  for (let i = 0; i < 60; i++) {
-    advanceSpring(spring, 1 / 120);
-    if (spring.value > maxVal) maxVal = spring.value;
-    if (spring.value < minVal) minVal = spring.value;
+test('quick taps stay within a small envelope and settle promptly at both 60Hz and 120Hz', () => {
+  for (const feel of Object.values(GEL_FEELS)) {
+    for (const hz of [60, 120]) {
+      const impulse = computeTapImpulseVelocity(1.01, 45, feel);
+      assert.ok(impulse > 0, 'quick taps retain tactile feedback');
+      assert.equal(computeTapImpulseVelocity(1.02, 300, feel), 0);
+      const spring: GelSpring = { value: 1.01, target: 1, velocity: impulse,
+        stiffness: feel.release[0], damping: feel.release[1] };
+      for (let i = 0; i < hz / 2; i++) {
+        advanceSpring(spring, 1 / hz);
+        assert.ok(spring.value > 0.99 && spring.value < 1.045, `unstable tap scale: ${spring.value}`);
+      }
+      assert.ok(Math.abs(spring.value - 1) < 0.001, 'release settles within half a second');
+    }
   }
-
-  assert.ok(maxVal > 1.045, `quick tap should visibly crest outward (got ${maxVal.toFixed(4)})`);
-  assert.ok(minVal < 0.992, `underdamped release should subtly overshoot below 1.0 (got ${minVal.toFixed(4)})`);
-
-  // Settle completely within ~1s
-  for (let i = 0; i < 120; i++) advanceSpring(spring, 1 / 120);
-  assert.ok(Math.abs(spring.value - 1) < 1e-3, 'spring must settle cleanly at 1.0');
 });
 
 test('deriveUnscaledRect accurately recovers original layout bounds without forced reflow', () => {

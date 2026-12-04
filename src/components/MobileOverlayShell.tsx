@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { animate, motion, motionValue, useMotionValue, useTransform, type MotionValue } from 'motion/react';
-import { NOTION_SPRINGS } from '../lib/motion';
+import { NOTION_SPRINGS, spatialTransition } from '../lib/motion';
 import { computeDockBottomPx, getViewportRect } from '../lib/viewport';
 
 export interface ModalPullHandlers {
@@ -56,7 +56,7 @@ export function presentLayer(layer: LayerMotion, presentation: Presentation): Pr
       resolve();
     };
     animate(layer.progress, 1, {
-      ...(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
+      ...spatialTransition(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
       onComplete: done,
       onStop: done,
     });
@@ -76,7 +76,7 @@ export function dismissLayer(layer: LayerMotion, presentation: Presentation): Pr
       resolve();
     };
     animate(layer.progress, 0, {
-      ...(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
+      ...spatialTransition(presentation === 'modal' ? NOTION_SPRINGS.iosZoom : NOTION_SPRINGS.iosPush),
       restDelta: 0.002,
       onComplete: done,
       onStop: done,
@@ -202,6 +202,8 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
   useEffect(() => {
     const root = document.getElementById('root');
     const update = () => {
+      // A keyboard resize must not move a zoom's origin halfway through that zoom.
+      if (progress.isAnimating() || progress.get() > 0.002 && progress.get() < 0.998 || dragShrink.get() > 0.001) return;
       geometryRef.current = computeGeometry();
     };
     update();
@@ -254,6 +256,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
     return (g.s0 + (1 - g.s0) * p) * (1 - k * p);
   });
   const modalOpacity = useTransform(progress, (p) => clamp(p / 0.22, 0, 1));
+  const modalContentOpacity = useTransform(progress, [0, 0.3, 0.72, 1], [0, 0, 1, 1]);
   // Edge-to-edge (0px radius) when settled full-screen; smoothly rounds while zooming or pulling down
   const modalRadius = useTransform([progress, dragShrink], ([p, k]: number[]) => {
     const active = Math.max(1 - p, k * 2.5);
@@ -319,14 +322,14 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         onGestureDismissedRef.current();
       };
       animate(progress, 0, {
-        ...NOTION_SPRINGS.iosPush,
+        ...spatialTransition(NOTION_SPRINGS.iosPush),
         velocity: -vx / vw,
         restDelta: 0.002,
         onComplete: done,
         onStop: done,
       });
     } else {
-      animate(progress, 1, { ...NOTION_SPRINGS.iosSnapBack, velocity: -vx / vw });
+      animate(progress, 1, { ...spatialTransition(NOTION_SPRINGS.iosSnapBack), velocity: -vx / vw });
     }
   };
 
@@ -349,16 +352,16 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         onGestureDismissedRef.current();
       };
       animate(progress, 0, {
-        ...NOTION_SPRINGS.iosZoom,
+        ...spatialTransition(NOTION_SPRINGS.iosZoom),
         velocity: -Math.max(0, vy) / vh,
         restDelta: 0.002,
         onComplete: done,
         onStop: done,
       });
     } else {
-      animate(dragX, 0, NOTION_SPRINGS.iosZoomSnapBack);
-      animate(dragY, 0, NOTION_SPRINGS.iosZoomSnapBack);
-      animate(dragShrink, 0, NOTION_SPRINGS.iosZoomSnapBack);
+      animate(dragX, 0, spatialTransition(NOTION_SPRINGS.iosZoomSnapBack));
+      animate(dragY, 0, spatialTransition(NOTION_SPRINGS.iosZoomSnapBack));
+      animate(dragShrink, 0, spatialTransition(NOTION_SPRINGS.iosZoomSnapBack));
     }
   };
 
@@ -401,9 +404,9 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
       const wasActive = Boolean(pullRef.current?.active);
       pullRef.current = null;
       if (!wasActive || dismissingRef.current || !isTop) return;
-      animate(dragX, 0, NOTION_SPRINGS.iosZoomSnapBack);
-      animate(dragY, 0, NOTION_SPRINGS.iosZoomSnapBack);
-      animate(dragShrink, 0, NOTION_SPRINGS.iosZoomSnapBack);
+      animate(dragX, 0, spatialTransition(NOTION_SPRINGS.iosZoomSnapBack));
+      animate(dragY, 0, spatialTransition(NOTION_SPRINGS.iosZoomSnapBack));
+      animate(dragShrink, 0, spatialTransition(NOTION_SPRINGS.iosZoomSnapBack));
     },
   };
 
@@ -435,7 +438,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         }}
         className="absolute inset-x-0 flex flex-col overflow-hidden will-change-transform bg-[var(--surface-home)]"
       >
-        {content}
+        <motion.div style={{ opacity: modalContentOpacity }} className="flex-1 flex flex-col min-h-0">{content}</motion.div>
         {scrim}
       </motion.div>
     );
@@ -452,7 +455,7 @@ export const MobileOverlayShell: React.FC<MobileOverlayShellProps> = ({
         const wasActive = Boolean(edgeRef.current?.active);
         edgeRef.current = null;
         if (!wasActive || dismissingRef.current || !isTop) return;
-        animate(progress, 1, NOTION_SPRINGS.iosSnapBack);
+        animate(progress, 1, spatialTransition(NOTION_SPRINGS.iosSnapBack));
       }}
       style={{ zIndex, height: '100%', x: pushX, scale: pushScale }}
       className="absolute inset-x-0 top-0 flex flex-col overflow-hidden origin-top will-change-transform bg-[#FFFFFF] dark:bg-[#191919] border-l border-black/[0.05] dark:border-white/[0.06] shadow-[-6px_0_18px_rgba(0,0,0,0.09)] dark:shadow-[-8px_0_22px_rgba(0,0,0,0.38)]"

@@ -25,6 +25,7 @@ import { canonicalEqual, editableBlock, mergePageContent, sameEditingBlocks } fr
 import { notionSchema, type NotionBlock, type NotionEditor as Editor, type NotionPartialBlock } from './schema';
 
 export type EditorBlocks = ReturnType<typeof blockNoteToBlocks>;
+export type EditorSelectionBookmark = ReturnType<Editor['prosemirrorView']['state']['selection']['getBookmark']>;
 
 export interface OutlineHeading {
   id: string;
@@ -45,6 +46,8 @@ export interface NotionEditorHandle {
   scrollToBlock: (blockId: string) => void;
   getHeadings: () => OutlineHeading[];
   getBlocks: () => EditorBlocks;
+  getSelectionBookmark: () => EditorSelectionBookmark;
+  restoreSelectionBookmark: (bookmark: EditorSelectionBookmark) => void;
 }
 
 interface NotionEditorProps {
@@ -569,6 +572,12 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           return out;
         },
         getBlocks: () => readDocument(editor.document as NotionBlock[]).blocks,
+        getSelectionBookmark: () => editor.prosemirrorView.state.selection.getBookmark(),
+        restoreSelectionBookmark: (bookmark) => {
+          const view = editor.prosemirrorView;
+          try { view.dispatch(view.state.tr.setSelection(bookmark.resolve(view.state.doc))); }
+          catch { /* Content may have changed while this page was outside the navigation window. */ }
+        },
       }),
       [editor, emitChange, replaceContent, scrollToBlock, openAi, extractBlockText]
     );

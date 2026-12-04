@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useMotionValue, useTransform } from 'motion/react';
 import {
   Check,
@@ -24,6 +24,8 @@ import type { Block, Page, PageRevision, PageWithBlocks } from '../types/workspa
 import { api } from '../lib/api';
 import { getPageSync } from '../lib/offlineSync';
 import { pageCache } from '../lib/workspaceCache';
+import { canMountEditorImmediately, capturePagePresentation, getPagePresentation, pagePresentationGeneration, restorePagePosition } from '../lib/pagePresentation';
+import { PageReadPreview } from './PageReadPreview';
 import { SupersededReadError } from '../lib/sharedRead';
 import { editablePage, sameEditingBlocks } from '../lib/pageMerge';
 import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
@@ -111,9 +113,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [titleFocused, setTitleFocused] = useState(false);
   const [editorFocused, setEditorFocused] = useState(false);
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
-  // Defer heavy BlockNote mount slightly on mobile so iOS push slide-in stays locked at 60/120fps.
+  // Small cached pages can open immediately; larger/cold editors yield to the first paint.
   const [editorMounted, setEditorMounted] = useState(
-    () => typeof window === 'undefined' || window.innerWidth >= 768
+    () => typeof window === 'undefined' || window.innerWidth >= 768 || Boolean(initialCachedPage && canMountEditorImmediately(initialCachedPage.blocks))
   );
   const sync = useMemo(() => getPageSync(pageId), [pageId]);
   const [saveState, setSaveState] = useState(sync.status);
@@ -134,7 +136,6 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const scrollY = useMotionValue(0);
   const headerTitleOpacity = useTransform(scrollY, [24, 72], [0, 1]);
   const headerTitleY = useTransform(scrollY, [24, 72], [10, 0]);
-  const headerTitleScale = useTransform(scrollY, [24, 72], [0.94, 1]);
   const headerDividerOpacity = useTransform(scrollY, [30, 72], [0, 1]);
 
   const editorRef = useRef<NotionEditorHandle | null>(null);
@@ -147,6 +148,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const scrollRef = useRef<HTMLElement | null>(null);
   const lastScrollTop = useRef(0);
   const restoredScroll = useRef(false);
+  const presentationGeneration = useRef(pagePresentationGeneration());
+  const pendingEditorFocus = useRef(false);
+  const userMovedPreview = useRef(false);
   const titleComposing = useRef(false);
   const deferredUpdate = useRef<PageWithBlocks | null>(null);
   const processDeferred = useCallback(() => {
@@ -177,14 +181,19 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const parentLabel = ancestors.length > 0 ? ancestors[ancestors.length - 1].title || '无标题' : '私人';
 
   useEffect(() => {
-    if (typeof window === 'undefined' || window.innerWidth >= 768) {
-      setEditorMounted(true);
-      return;
-    }
-    setEditorMounted(false);
-    const timer = window.setTimeout(() => setEditorMounted(true), 190);
-    return () => window.clearTimeout(timer);
-  }, [pageId]);
+    if (editorMounted || !initialBlocks) return;
+    let idle: number | undefined;
+    let timer: number | undefined;
+    const frame = requestAnimationFrame(() => {
+      if (window.requestIdleCallback) idle = window.requestIdleCallback(() => setEditorMounted(true), { timeout: 120 });
+      else timer = window.setTimeout(() => setEditorMounted(true), 32);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [editorMounted, initialBlocks]);
 
   useEffect(() => {
     onEditModeChange?.(isEditing);
@@ -192,23 +201,40 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   useEffect(() => () => onEditModeChange?.(false), [onEditModeChange]);
 
   const scrollKey = 'mynotion-scroll-page:' + pageId;
+  const restoreReadingPosition = useCallback(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const snapshot = initialBlocks && getPagePresentation(pageId, initialBlocks);
+    let top = snapshot?.scrollTop ?? 0;
+    try { top = Number(sessionStorage.getItem(scrollKey) ?? top) || 0; } catch { /* optional */ }
+    restorePagePosition(element, userMovedPreview.current ? lastScrollTop.current : top,
+      userMovedPreview.current ? undefined : snapshot?.anchor);
+    lastScrollTop.current = element.scrollTop;
+    scrollY.set(element.scrollTop);
+  }, [pageId, initialBlocks, scrollKey, scrollY]);
+
+  const rememberPresentation = useCallback(() => {
+    const scroller = scrollRef.current;
+    const current = pageRef.current;
+    if (scroller && current && editorRef.current) {
+      capturePagePresentation(pageId, current.blocks, scroller, editorRef.current.getSelectionBookmark(), presentationGeneration.current);
+    }
+  }, [pageId]);
+  useLayoutEffect(() => () => rememberPresentation(), [rememberPresentation]);
+
   const attachEditor = useCallback((editor: NotionEditorHandle | null) => {
     editorRef.current = editor;
     if (!editor || restoredScroll.current) return;
-    requestAnimationFrame(() => {
-      const element = scrollRef.current;
-      if (!element || editorRef.current !== editor || restoredScroll.current) return;
-      try {
-        const stored = Number(sessionStorage.getItem(scrollKey) ?? 0);
-        if (stored > 0 && element.scrollTop === 0) element.scrollTop = stored;
-      } catch {
-        // Scroll history is optional when browser storage is unavailable.
-      }
-      lastScrollTop.current = element.scrollTop;
-      scrollY.set(element.scrollTop);
-      restoredScroll.current = true;
-    });
-  }, [scrollKey, scrollY]);
+    const snapshot = initialBlocks && getPagePresentation(pageId, initialBlocks);
+    if (snapshot?.selection) editor.restoreSelectionBookmark(snapshot.selection);
+    // Restore in the layout phase, before a top-of-document frame can paint.
+    restoreReadingPosition();
+    restoredScroll.current = true;
+    if (pendingEditorFocus.current) {
+      pendingEditorFocus.current = false;
+      editor.focus();
+    }
+  }, [pageId, initialBlocks, restoreReadingPosition]);
 
   const syncView = useCallback(() => {
     const { snapshot, draft } = sync.record;
@@ -289,6 +315,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     };
     const saveOnHide = () => {
       editorRef.current?.flush();
+      rememberPresentation();
       void sync.flush();
       if (restoredScroll.current) {
         try {
@@ -322,7 +349,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       window.removeEventListener('pagehide', saveOnHide);
       window.removeEventListener(PAGE_UPDATED_EVENT, updated);
     };
-  }, [pageId, sync, syncView, trackRecent, scrollKey]);
+  }, [pageId, sync, syncView, trackRecent, scrollKey, rememberPresentation]);
 
   const handleBlocksChange = useCallback((blocks: EditorBlocks) => {
     blocksRef.current = blocks;
@@ -515,7 +542,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
           {/* Mode a: continuous scroll-linked large title gliding smoothly into the top bar */}
           <motion.div
-            style={{ opacity: headerTitleOpacity, y: headerTitleY, scale: headerTitleScale }}
+            style={{ opacity: headerTitleOpacity, y: headerTitleY }}
             className="sm:hidden min-w-0 flex-1 pointer-events-none origin-left will-change-transform"
           >
             <div className="text-[14.5px] font-semibold leading-[1.2] text-[#191919] dark:text-[#EBEBEB] truncate">
@@ -702,6 +729,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
       <main
         ref={scrollRef}
+        onWheel={() => { if (!restoredScroll.current) userMovedPreview.current = true; }}
+        onTouchMove={() => { if (!restoredScroll.current) userMovedPreview.current = true; }}
         data-ui-page={pageId}
         className="notion-scroll flex-1"
         style={isEditing ? { scrollPaddingBottom: '132px' } : undefined}
@@ -790,7 +819,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
-                  if (!isReadOnly) editorRef.current?.focus();
+                  if (!isReadOnly) {
+                    if (editorRef.current) editorRef.current.focus();
+                    else { pendingEditorFocus.current = true; setEditorMounted(true); }
+                  }
                 }
               }}
               rows={1}
@@ -802,7 +834,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
           <div className="-mx-6 sm:-mx-[54px] mt-1.5">
             {initialBlocks && editorMounted ? (
-              <Suspense fallback={<div className="h-32" />}>
+              <Suspense fallback={<PageReadPreview pageId={pageId} blocks={initialBlocks} onReady={restoreReadingPosition} onEdit={() => { pendingEditorFocus.current = !isReadOnly; setEditorMounted(true); }} />}>
                 <NotionEditor
                   key={pageId}
                   ref={attachEditor}
@@ -819,11 +851,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 />
               </Suspense>
             ) : initialBlocks ? (
-              <div className="px-6 sm:px-[54px] pt-2 space-y-3" aria-hidden="true">
-                <div className="h-4 w-4/5 rounded-full bg-black/[0.04] dark:bg-white/[0.05]" />
-                <div className="h-4 w-3/5 rounded-full bg-black/[0.035] dark:bg-white/[0.045]" />
-                <div className="h-4 w-2/3 rounded-full bg-black/[0.03] dark:bg-white/[0.04]" />
-              </div>
+              <PageReadPreview pageId={pageId} blocks={initialBlocks} onReady={restoreReadingPosition} onEdit={() => { pendingEditorFocus.current = !isReadOnly; setEditorMounted(true); }} />
             ) : null}
           </div>
 
