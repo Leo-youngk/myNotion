@@ -55,6 +55,7 @@ import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
 import { useKeyboardOpen } from '../lib/viewport';
+import { useComposerPlacement } from '../hooks/useComposerPlacement';
 import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
 import { ModelPickerList } from './ModelPickerList';
@@ -411,8 +412,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const draftTouched = useRef(false);
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
+  const composerSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const [hasUnseenReply, setHasUnseenReply] = useState(false);
+  const jumpingToLatest = useRef(false);
   const messageScrollRef = useRef<HTMLElement | null>(null);
-  const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number; anchor?: { id: string; offset: number } } | null>(null);
   const modalPullActiveRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -542,6 +546,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     deltaBufferRef.current = null;
     pendingRequest.current = null;
     pendingPrependScrollRef.current = null;
+    setHasUnseenReply(false);
+    jumpingToLatest.current = false;
     modalPullActiveRef.current = false;
     draftTouched.current = false;
     setLatestRun(null);
@@ -637,7 +643,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (pendingPrependScrollRef.current) return;
     const el = messageScrollRef.current;
     if (!el) return;
-    pendingPrependScrollRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+    const top = el.getBoundingClientRect().top;
+    const anchor = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]')).find((node) => node.getBoundingClientRect().bottom > top);
+    pendingPrependScrollRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop,
+      anchor: anchor ? { id: anchor.dataset.messageId!, offset: anchor.getBoundingClientRect().top - top } : undefined };
     setVisibleCount((c) => c + 30);
   }, []);
 
@@ -646,6 +655,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const el = messageScrollRef.current;
     if (!pending || !el) return;
     pendingPrependScrollRef.current = null;
+    const anchor = pending.anchor && Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]')).find((node) => node.dataset.messageId === pending.anchor!.id);
+    if (anchor && pending.anchor) {
+      el.scrollTop += anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - pending.anchor.offset;
+      return;
+    }
     const delta = el.scrollHeight - pending.prevHeight;
     if (delta > 0) {
       el.scrollTop = pending.prevTop + delta;
@@ -1056,6 +1070,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       userId = regenerateOf ? '' : 'msg-user-' + requestId;
       assistantId = 'msg-assistant-' + requestId;
       const now = new Date().toISOString();
+      captureComposerPlacement();
       setIsStreaming(true);
       setMessages((items) => [
         // Regenerate replaces the old reply in place: hide it and reuse its question.
@@ -1083,8 +1098,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         setInput('');
         setAttachments([]);
         setComposerTall(false);
-        setComposerFocused(false);
-        if (document.activeElement === textareaRef.current) textareaRef.current?.blur();
+        // Keep the active textarea and keyboard alive through the first-send placement transition.
+        setComposerFocused(document.activeElement === textareaRef.current);
         void offlineStore.remove(draftKey).catch(() => {});
       }
       onThreadChanged(started.threadId);
@@ -1276,6 +1291,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     scope.pageIds.length > 0 ||
     Boolean(scope.selection);
 
+  const captureComposerPlacement = useComposerPlacement(composerSurfaceRef, isBlank, isKeyboardOpen);
+
+  useEffect(() => {
+    const el = messageScrollRef.current;
+    if (!jumpingToLatest.current && streamingMsg?.content && el && el.scrollHeight - el.scrollTop - el.clientHeight > 80) setHasUnseenReply(true);
+  }, [streamingMsg?.content]);
+
   return (
     <div
       ref={chatPanelRef}
@@ -1404,11 +1426,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ref={messageScrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
+          if (el.scrollHeight - el.scrollTop - el.clientHeight < 24) { jumpingToLatest.current = false; setHasUnseenReply(false); }
           if (el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
             loadOlderMessages();
           }
         }}
         onTouchStart={(e) => {
+          jumpingToLatest.current = false;
           if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
             modalPullActiveRef.current = true;
             modalPullHandlers.onTouchStart(e);
@@ -1434,6 +1458,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
+        onWheel={() => { jumpingToLatest.current = false; }}
         style={{
           overflowAnchor: 'none',
           paddingTop: compact ? '62px' : 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
@@ -1486,20 +1511,20 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               const isMsgStreaming = msg.status === 'streaming';
               if (msg.role === 'system' && msg.compactedMessages) {
                 return (
-                  <div key={msg.id} className="notion-msg-item">
+                  <div key={msg.id} data-message-id={msg.id} className="notion-msg-item">
                     <CompactedMessage msg={msg} />
                   </div>
                 );
               }
               if (msg.role === 'user') {
                 return (
-                  <div key={msg.id} className="notion-msg-item">
+                  <div key={msg.id} data-message-id={msg.id} className="notion-msg-item">
                     <UserMessage msg={msg} />
                   </div>
                 );
               }
               return (
-                <div key={msg.id} className={isMsgStreaming ? undefined : 'notion-msg-item'}>
+                <div key={msg.id} data-message-id={msg.id} className={isMsgStreaming ? undefined : 'notion-msg-item'}>
                   <AssistantMessage
                     msg={msg}
                     activeToolName={isMsgStreaming ? activeToolName : null}
@@ -1562,6 +1587,19 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       )}
 
       {/* Adaptive Composer: Muse-style centered stage (avatar directly above composer) when blank; floating bottom dock once conversation starts */}
+      {hasUnseenReply && !isBlank && (
+        <button type="button" aria-label="查看最新回复"
+          onClick={() => {
+            const el = messageScrollRef.current;
+            jumpingToLatest.current = true;
+            el?.scrollTo({ top: el.scrollHeight, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+            setHasUnseenReply(false);
+          }}
+          style={{ bottom: 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 12px)' }}
+          className="absolute z-30 left-1/2 -translate-x-1/2 rounded-full border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#282826] shadow-sm px-3 py-1.5 flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]">
+          新回复 <ChevronDown className="w-3.5 h-3.5" />
+        </button>
+      )}
       <div
         ref={composerDockRef}
         data-glass-skip=""
@@ -1614,6 +1652,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           )}
 
         <div
+          ref={composerSurfaceRef}
           data-expanded={composerExpanded ? '' : undefined}
           data-muse-blank={isBlank ? '' : undefined}
           data-composer-tall={composerTall ? '' : undefined}

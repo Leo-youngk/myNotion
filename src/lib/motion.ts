@@ -1,9 +1,16 @@
 /**
- * Calibrated Notion iOS & Apple HIG 120Hz ProMotion spring presets.
- * Crisp departure, zero sluggish tail, critically damped for silky GPU-composited transitions.
+ * Shared navigation, disclosure and control motion defaults.
+ * Browser frame pacing is verified separately from these spring and duration settings.
  */
 
 export const NOTION_EASE = [0.22, 1, 0.36, 1] as const;
+
+/** MotionConfig covers components; imperative navigation/gesture animations need the same policy. */
+export function spatialTransition<T>(transition: T): T | { duration: 0 } {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ? { duration: 0 }
+    : transition;
+}
 
 export const NOTION_SPRINGS = {
   /** Dynamic top capsule & segmented pill transitions */
@@ -50,10 +57,8 @@ export const NOTION_SPRINGS = {
   },
   /** Bottom ActionSheet & keyboard toolbar reveal */
   actionSheet: {
-    type: 'spring' as const,
-    stiffness: 500,
-    damping: 40,
-    mass: 0.74,
+    duration: 0.18,
+    ease: NOTION_EASE,
   },
   /** Floating Liquid Glass dock show/hide */
   dock: {

@@ -314,6 +314,7 @@ export const ChatsView = memo(function ChatsView({
       <ActionSheet
         open={Boolean(renamingThread)}
         title="重命名对话"
+        autoFocusInput
         onClose={() => setRenamingThread(null)}
       >
         <form onSubmit={handleRenameSubmit} className="p-2 space-y-3">

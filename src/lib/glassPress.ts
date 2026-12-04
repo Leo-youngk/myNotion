@@ -161,7 +161,7 @@ function resolveFeel(el: HTMLElement, pointerType: string): GelFeel {
 
 let active: GlassState | null = null;
 
-function release() {
+function release(cancelled = false) {
   const st = active;
   active = null;
   window.removeEventListener('pointermove', onMove);
@@ -175,7 +175,7 @@ function release() {
 
   if (!reduced) {
     const currentScale = (st.springs[0].value + st.springs[1].value) / 2;
-    const impulse = computeTapImpulseVelocity(currentScale, elapsed, st.feel);
+    const impulse = cancelled ? 0 : computeTapImpulseVelocity(currentScale, elapsed, st.feel);
     if (impulse > 0) {
       // Inject outward droplet pop velocity so even a 40ms tap delivers signature jelly rebound
       st.springs[0].velocity = Math.max(st.springs[0].velocity, impulse);
@@ -186,11 +186,17 @@ function release() {
 }
 
 function onMove(e: PointerEvent) {
-  if (active && e.pointerId === active.pointerId) track(active, e.clientX, e.clientY);
+  if (active && e.pointerId === active.pointerId) {
+    if (e.pointerType !== 'mouse' && Math.abs(e.clientY - active.y0) > 10 && active.el.closest('.notion-scroll')) {
+      release(true);
+      return;
+    }
+    track(active, e.clientX, e.clientY);
+  }
 }
 
 function onUp(e: PointerEvent) {
-  if (active && e.pointerId === active.pointerId) release();
+  if (active && e.pointerId === active.pointerId) release(e.type === 'pointercancel');
 }
 
 function onDown(e: PointerEvent) {
@@ -235,8 +241,15 @@ export function installGlassPress(): void {
   const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   reduced = Boolean(mq?.matches);
   mq?.addEventListener?.('change', (e) => {
+    release(true);
     reduced = e.matches;
+    if (reduced) {
+      moving.forEach(settle);
+      moving.clear();
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+    }
   });
   document.addEventListener('pointerdown', onDown, { capture: true, passive: true });
-  window.addEventListener('blur', release);
+  window.addEventListener('blur', () => release(true));
 }
