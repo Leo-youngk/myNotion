@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { type FunctionDeclaration } from '@google/genai';
 import type { AgentCapabilityProfile, Block, BlockInput, BlockOperation, ClientAction, ContextScope, PageWithBlocks, ToolChoiceOption, ToolReceipt } from '../../src/types/workspace';
 import { AI_AVATAR_IDS, isAiAvatarId } from '../../src/lib/aiAvatar';
+import { parsePageSymbol } from '../../src/lib/pageSymbols';
+import { PAGE_ICON_DESCRIPTION, normalizeAiPageIcon } from './pageIcons';
 import { applyBlockOperations, blocksToMarkdown, buildImportPreview, extractBacklinkIds, extractBlockPlainText, isValidBlockType } from '../../src/lib/workspaceLogic';
 import { RevisionConflictError, type WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
@@ -85,7 +87,7 @@ const blockOperation = object({
   blocks: array(blockSpec), blockIds: array(id),
 }, ['type']);
 const metadata = {
-  page_id: id, base_revision: revision, title, icon: string('表情图标，空字符串清除'),
+  page_id: id, base_revision: revision, title, icon: string(PAGE_ICON_DESCRIPTION),
   favorite: boolean('是否收藏'), parent_id: string('父页面 ID，空字符串表示移入根目录'),
   cover_key: string('已有封面 ID，空字符串清除'),
 };
@@ -125,7 +127,7 @@ export const workspaceTools = [
   declare('update_thread', '重命名、置顶、切换指定模型或更新对话的页面引用范围。', object({ thread_id: id, title, pinned: boolean('置顶状态'), model_ref: string('provider:model'), page_ids: array(id) }, ['thread_id']), 'write'),
   declare('delete_threads', '删除用户指定的对话（不可恢复，总是需要用户确认）。', object({ thread_ids: array(id) }, ['thread_ids']), 'delete_thread'),
   declare('list_agents', '列出已有 AI 助手的配置。', object({})),
-  declare('save_agent', '创建或修改 AI 助手；已有助手仅填写需要修改的字段。修改指令（instructions）需要用户确认。', object({ agent_id: id, name: title, icon: metadata.icon, description: string('简短说明'), instructions: string('助手指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] } }), 'write'),
+  declare('save_agent', '创建或修改 AI 助手；已有助手仅填写需要修改的字段。修改指令（instructions）需要用户确认。', object({ agent_id: id, name: title, icon: string('助手图标（emoji 或已有助手图标标识），与页面矢量图标目录不同'), description: string('简短说明'), instructions: string('助手指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] } }), 'write'),
   declare('delete_agent', '删除用户指定的自定义 AI 助手。', object({ agent_id: id }, ['agent_id']), 'delete_agent'),
   declare('list_attachments', '查询用户在工作区上传的原始附件与解析状态。', object({ query: string('文件名关键字'), offset, limit })),
   declare('read_attachment', '按字符分段读取已解析的实际附件正文。检查状态、total 和 next_offset。', object({ attachment_id: id, offset, limit }, ['attachment_id'])),
@@ -556,7 +558,8 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     receipt: { opId, toolName: name, status: 'success', summary, ...fields }, modelOutput: { ok: true, ...output },
   });
   const pageResult = (summary: string, page: PageWithBlocks, previousRevision?: number) => success(summary,
-    { page_id: page.id, title: page.title, revision: page.revision },
+    { page_id: page.id, title: page.title, revision: page.revision, icon: page.icon,
+      ...(parsePageSymbol(page.icon) ? { icon_name: parsePageSymbol(page.icon)!.name } : {}) },
     { pageId: page.id, pageTitle: page.title, pageIcon: page.icon, revision: page.revision, previousRevision });
   const action = (clientAction: ClientAction, summary: string) => success(summary, { client_action: clientAction.type }, { clientAction });
   switch (name) {
@@ -635,7 +638,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       const created = store.createPage({
         title: value(args, 'title'),
         parentId,
-        icon: typeof args.icon === 'string' ? args.icon : undefined,
+        icon: normalizeAiPageIcon(args.icon),
         blocks,
         actor: 'ai',
         opId,
@@ -663,7 +666,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       const updated = store.updatePageMetadata(previous.id, {
         title: typeof args.title === 'string' ? args.title : undefined,
         parentId: typeof args.parent_id === 'string' ? args.parent_id || null : undefined,
-        icon: typeof args.icon === 'string' ? args.icon || null : undefined,
+        icon: normalizeAiPageIcon(args.icon),
         coverKey: typeof args.cover_key === 'string' ? args.cover_key || null : undefined,
         favorite: typeof args.favorite === 'boolean' ? args.favorite : undefined,
         baseRevision: revisionOf(args), actor: 'ai',

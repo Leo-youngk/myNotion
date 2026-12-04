@@ -178,7 +178,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const started = performance.now();
     c.header('Cache-Control', 'no-store');
     c.header('X-MyNotion-Release', '2.5.0');
-    c.header('X-MyNotion-Backend', '20261204.3');
+    c.header('X-MyNotion-Backend', '20261204.4');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
       return c.json({ error: '请求来源无效' }, 403);
