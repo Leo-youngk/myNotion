@@ -1912,3 +1912,17 @@ html .bn-suggestion-menu {
 @keyframes notion-model-menu-enter { from { opacity: 0; transform: translateY(4px) scale(.98); } to { opacity: 1; transform: none; } }
 .notion-model-menu { transform-origin: bottom right; animation: notion-model-menu-enter 140ms ease-out; }
 @media (prefers-reduced-motion: reduce) { .notion-model-menu { animation: none; } }
+
+/* Quiet activity glyph shared by live replies and background conversation rows. */
+.notion-ai-activity { width: 26px; height: 24px; display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 3px; color: #878680; }
+.dark .notion-ai-activity { color: #aba9a4; }
+.notion-ai-activity > span { width: 3px; height: 16px; border-radius: 999px; background: currentColor; transform: scaleY(.35); opacity: .45; animation: notion-ai-wave 1200ms ease-in-out infinite; }
+.notion-ai-activity > span:nth-child(2) { animation-delay: -1000ms; }
+.notion-ai-activity > span:nth-child(3) { animation-delay: -800ms; }
+.notion-ai-activity-compact { width: 18px; height: 18px; gap: 2px; }
+.notion-ai-activity-compact > span { width: 2px; height: 12px; }
+@keyframes notion-ai-wave { 0%, 70%, 100% { transform: scaleY(.35); opacity: .45; } 35% { transform: scaleY(1); opacity: .95; } }
+@media (prefers-reduced-motion: reduce) {
+  .notion-ai-activity > span { animation: none; transform: scaleY(.5); opacity: .7; }
+  .notion-ai-activity > span:nth-child(2) { transform: scaleY(1); }
+}
