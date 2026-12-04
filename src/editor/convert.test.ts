@@ -1,10 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { blockNoteToBlocks, blocksToBlockNote, inlineToMarkdown, markdownToInline } from './convert';
+import { blockNoteToBlocks, blocksToBlockNote, createDocumentSnapshot, fingerprintBlocks, inlineToMarkdown, markdownToInline } from './convert';
 import type { Block } from '../types/workspace';
 import type { NotionBlock } from './schema';
 
 const roundTrip = (md: string) => inlineToMarkdown(markdownToInline(md));
+
+test('incremental snapshots preserve canonical content, nesting, moves, deletions and no-op identity', () => {
+  const snapshot = createDocumentSnapshot();
+  const paragraph = (id: string, text: string, children: NotionBlock[] = []) => ({ id, type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: { underline: true } }], children }) as unknown as NotionBlock;
+  const child = paragraph('child', '中文 **literal**');
+  const parent = paragraph('parent', '正文', [child]);
+  const other = paragraph('other', '不改这个段落');
+  const initial = snapshot([parent, other]);
+  assert.deepEqual(initial.blocks, blockNoteToBlocks([parent, other]));
+  assert.equal(initial.fingerprint, fingerprintBlocks(initial.blocks));
+  assert.equal(snapshot([parent, other]), initial);
+  const edited = paragraph('parent', '新的正文', [child]);
+  const next = snapshot([edited, other]);
+  assert.equal(next.blocks[1], initial.blocks[1]);
+  assert.equal(next.blocks[2], initial.blocks[2]);
+  assert.equal(snapshot(structuredClone([edited, other])), next, 'equivalent fresh nodes do not trigger a save');
+  const movedDoc = [child, paragraph('parent', '新的正文'), other];
+  const moved = snapshot(movedDoc);
+  assert.deepEqual(moved.blocks, blockNoteToBlocks(movedDoc));
+  assert.equal(moved.blocks[0].parentBlockId, null);
+  assert.deepEqual(snapshot([other]).blocks, blockNoteToBlocks([other]));
+});
 
 test('inline markdown round-trips through BlockNote inline content', () => {
   const cases = [

@@ -19,6 +19,8 @@ import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCach
 import { blocksToMarkdown } from './lib/workspaceLogic';
 import { applyWorkspaceEvents } from './lib/workspaceEvents';
 import { NOTION_SPRINGS } from './lib/motion';
+import { warmWhenIdle } from './lib/idleWarmup';
+import { CoalescedTask } from './lib/coalescedTask';
 import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { TopCapsuleNav, type MainTab } from './components/TopCapsuleNav';
@@ -198,7 +200,9 @@ export default function App() {
   });
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
-  const [searchQuery, setSearchQuery] = useState('');
+  // The search field owns its keystrokes; remembering them must not re-render every overlay.
+  const searchQuery = useRef('');
+  const setSearchQuery = useStableCallback((query: string) => { searchQuery.current = query; });
   const [toast, setToast] = useState<{ msg: string; action?: ToastAction } | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
   const needsLoginRef = useRef(false);
@@ -426,27 +430,12 @@ export default function App() {
     return () => window.removeEventListener('mynotion:auth-required', onAuth);
   }, [endSession]);
 
-  useEffect(() => {
-    // Warm AiChatPanel quickly so tapping "万事问 AI" mounts synchronously and focuses immediately.
-    const aiWarmTimer = window.setTimeout(() => {
-      void loadAiChatPanel().catch(() => {});
-    }, 120);
-    // Warm the editor & other secondary chunks while idle on the home screen.
-    const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
-    const warm = () => {
-      void loadAiChatPanel().catch(() => {});
-      void import('./editor/NotionEditor').catch(() => {});
-      void loadSearchView().catch(() => {});
-      void loadSettingsView().catch(() => {});
-    };
-    let fallbackTimer: number | undefined;
-    if (idle) idle(warm);
-    else fallbackTimer = window.setTimeout(warm, 900);
-    return () => {
-      window.clearTimeout(aiWarmTimer);
-      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
-    };
-  }, []);
+  useEffect(() => warmWhenIdle([
+    loadAiChatPanel,
+    () => import('./editor/NotionEditor'),
+    loadSearchView,
+    loadSettingsView,
+  ]), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -748,6 +737,7 @@ export default function App() {
   });
 
   const handleOpenPage = useStableCallback((pageId: string) => {
+    pageCache.prefetch(pageId);
     const route: OverlayRoute = { kind: 'page', pageId };
     const cur = stackRef.current;
     const top = cur[cur.length - 1];
@@ -799,6 +789,8 @@ export default function App() {
   const handleCreatePage = useStableCallback(async (parentId: string | null) => {
     try {
       const created = await api.createPage({ parentId, title: '' });
+      pageCache.commit(created);
+      getPageSync(created.id).seedSnapshotIfEmpty(created);
       void refreshBootstrap();
       handleOpenPage(created.id);
     } catch (err) {
@@ -997,12 +989,11 @@ export default function App() {
     if (stackRef.current.length > 0) popAll('chats');
   });
 
-  const eventFetch = useRef<Promise<void> | null>(null);
-  const handleWorkspaceMutated = useStableCallback((): Promise<void> => {
+  const eventFetch = useRef(new CoalescedTask());
+  const handleWorkspaceMutated = useStableCallback((): Promise<void> => eventFetch.current.run(async () => {
     const after = cursorRef.current;
     if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
-    if (eventFetch.current) return eventFetch.current;
-    eventFetch.current = api.getWorkspaceEvents(after).then(async ({ cursor, reset, events }) => {
+    await api.getWorkspaceEvents(after).then(async ({ cursor, reset, events }) => {
       if (cursorRef.current !== after || !dataRef.current) return;
       if (reset) {
         cursorRef.current = null;
@@ -1037,12 +1028,12 @@ export default function App() {
       removeEntriesWhere((route) => (route.kind === 'page' && removedPages.has(route.pageId))
         || (route.kind === 'chat' && Boolean(route.threadId && removedThreads.has(route.threadId))));
       for (const id of changedPages) if (!removedPages.has(id)) {
+        pageCache.invalidate(id);
         window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
       }
       window.dispatchEvent(new Event('mynotion:workspace-index'));
-    }).catch(() => {}).finally(() => { eventFetch.current = null; });
-    return eventFetch.current;
-  });
+    }).catch(() => {});
+  }));
 
   const workspaceReady = Boolean(data);
   useEffect(() => {
@@ -1328,8 +1319,10 @@ export default function App() {
     if (route?.kind === 'search') {
       return (
         <SearchView
-          initialQuery={searchQuery}
+          initialQuery={searchQuery.current}
           recent={recent}
+          pages={pages}
+          threads={threads}
           onQueryChange={setSearchQuery}
           onClose={handleCloseOverlay}
           onOpenPage={handleOpenPage}

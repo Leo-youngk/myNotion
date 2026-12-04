@@ -378,7 +378,9 @@ export class AgentOrchestrator {
       console.info('ai_latency', JSON.stringify({ runId: snapshot.runId, state: snapshot.state,
         queueMs: executingAt - Date.parse(snapshot.startedAt), prepareMs: preparedAt - executingAt,
         firstTextMs: firstTextAt === undefined ? null : firstTextAt - executingAt,
-        totalMs: Date.now() - executingAt, outputChars: snapshot.text.length }));
+        totalMs: Date.now() - executingAt, outputChars: snapshot.text.length,
+        inputTokens: snapshot.usage?.inputTokens, outputTokens: snapshot.usage?.outputTokens,
+        cachedTokens: snapshot.usage?.cachedTokens }));
       this.live.delete(snapshot.runId);
     }
   }

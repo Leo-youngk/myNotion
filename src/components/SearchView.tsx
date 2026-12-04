@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PageIcon } from './PageIcon';
 import { Search, X } from 'lucide-react';
-import type { RecentItem, SearchResultItem } from '../types/workspace';
+import type { ChatThread, Page, RecentItem, SearchResultItem } from '../types/workspace';
+import { buildTitleIndex, searchTitles } from '../lib/titleSearch';
 import { api } from '../lib/api';
 import { splitHighlightSegments } from '../lib/workspaceLogic';
 import { usePersistedScroll } from '../lib/hooks';
@@ -10,6 +11,8 @@ import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
 interface SearchViewProps {
   initialQuery: string;
   recent: RecentItem[];
+  pages: Page[];
+  threads: ChatThread[];
   onQueryChange: (q: string) => void;
   onClose: () => void;
   onOpenPage: (pageId: string) => void;
@@ -39,6 +42,8 @@ const HighlightText: React.FC<{ text: string; query: string }> = ({ text, query 
 export const SearchView: React.FC<SearchViewProps> = ({
   initialQuery,
   recent,
+  pages,
+  threads,
   onQueryChange,
   onClose,
   onOpenPage,
@@ -62,6 +67,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [titleMatches, setTitleMatches] = useState<SearchResultItem[]>([]);
   const [contentMatches, setContentMatches] = useState<SearchResultItem[]>([]);
   const [searching, setSearching] = useState(false);
+  const titleIndex = useMemo(() => buildTitleIndex(pages, threads), [pages, threads]);
+  // Scoped to this search session and invalidated by every workspace-index update.
+  const resultCache = useMemo(() => new Map<string, { titleMatches: SearchResultItem[]; contentMatches: SearchResultItem[] }>(), [titleIndex, indexVersion]);
   const { ref: scrollRef, onScroll: persistScroll } = usePersistedScroll<HTMLElement>('notion_scroll_search');
 
   useEffect(() => {
@@ -97,18 +105,24 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
     let cancelled = false;
     const controller = new AbortController();
-    setSearching(true);
+    const key = JSON.stringify([filter, query.trim()]);
+    const cached = resultCache.get(key);
+    setTitleMatches(cached?.titleMatches ?? searchTitles(titleIndex, query, filter));
+    setContentMatches(cached?.contentMatches ?? []);
+    setSearching(!cached);
     const timer = window.setTimeout(async () => {
       try {
         const res = await api.search(query.trim(), filter, controller.signal);
         if (!cancelled) {
+          resultCache.delete(key);
+          resultCache.set(key, res);
+          if (resultCache.size > 20) resultCache.delete(resultCache.keys().next().value!);
           setTitleMatches(res.titleMatches);
           setContentMatches(res.contentMatches);
         }
       } catch {
         if (!cancelled && !controller.signal.aborted) {
-          setTitleMatches([]);
-          setContentMatches([]);
+          // Offline/error still leaves the known title results usable.
         }
       } finally {
         if (!cancelled) setSearching(false);
@@ -120,7 +134,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query, filter, onQueryChange, indexVersion]);
+  }, [query, filter, onQueryChange, resultCache, titleIndex]);
 
   const handleSelect = (item: { kind: 'page' | 'thread'; id: string }) => {
     if (item.kind === 'page') onOpenPage(item.id);
