@@ -1086,6 +1086,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       ]);
 
       const started = await api.startAiRun({ ...payload, requestId });
+      // A background run still needs to appear in history if navigation unmounted this panel.
+      onWorkspaceMutated();
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       activeThreadIdRef.current = started.threadId;
       syncedThreadIdRef.current = started.threadId;
@@ -1107,7 +1109,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         void offlineStore.remove(draftKey).catch(() => {});
       }
       onThreadChanged(started.threadId);
-      onWorkspaceMutated();
       connectRun(started.runId);
       return true;
     } catch (error) {

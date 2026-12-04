@@ -277,3 +277,41 @@ test('stream completion preserves code DOM, expansion and user wrap choice', asy
     assert.ok(pre.className.includes('max-h-'), 'manual collapse is retained on later updates');
   } finally { await fixture.close(); await unlink(target); }
 });
+
+const { ChatsView } = await import('../components/ChatsView');
+test('background conversation activity follows each thread state across selection changes and terminal outcomes', async () => {
+  const base: import('../types/workspace').ChatThread = { id: 'active-run', title: '后台对话', modelRef: 'fixture', agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] }, state: 'streaming', pinned: false, draft: '', linkedPageId: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  const props = { threads: [base, { ...base, id: 'other-run', title: '另一对话', state: 'idle' as const }], agents: [], activeThreadId: 'active-run', onOpenThread: () => {}, onStartNewChat: () => {}, onOpenLinkedPage: () => {}, onRenameThread: () => {}, onTogglePinThread: () => {}, onDeleteThread: () => {}, onSaveAgent: async () => {}, onDeleteAgent: async () => {} };
+  const fixture = await renderSheets(React.createElement(ChatsView, props));
+  try {
+    assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, 1);
+    const indicator = fixture.host.querySelector('[data-ai-activity]')!;
+    assert.equal(indicator.textContent, '', 'the visible indicator contains no status words');
+    assert.equal(indicator.children.length, 3);
+    await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, activeThreadId: 'other-run' })));
+    assert.equal(fixture.host.querySelector('[data-ai-activity]'), indicator, 'switching conversations preserves the running marker');
+    for (const state of ['idle', 'error', 'interrupted'] as const) {
+      await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, threads: [{ ...base, state }] })));
+      assert.equal(fixture.host.querySelector('[data-ai-activity]'), null);
+    }
+    await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, threads: [base, { ...base, id: 'second-run' }] })));
+    assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, 2, 'parallel runs have independent markers');
+  } finally { await fixture.close(); }
+});
+
+test('waiting animation is text-free, keeps the trace container, and stops on completion', async () => {
+  const fixture = await renderSheets(React.createElement(AiThinkingActivity, traceProps));
+  try {
+    const trace = fixture.host.querySelector('[data-ai-trace]');
+    const indicator = fixture.host.querySelector('[data-ai-activity]')!;
+    assert.ok(indicator);
+    assert.equal(indicator.textContent, '');
+    assert.equal(indicator.getAttribute('aria-label'), '正在思考');
+    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, activeToolName: 'get_page', thinkingElapsedMs: 5000 })));
+    assert.equal(fixture.host.querySelector('[data-ai-activity]'), indicator);
+    assert.equal(indicator.getAttribute('aria-label'), '正在读取页面');
+    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, hasContent: true, isStreaming: false, elapsedMs: 5000 })));
+    assert.equal(fixture.host.querySelector('[data-ai-trace]'), trace);
+    assert.equal(fixture.host.querySelector('[data-ai-activity]'), null);
+  } finally { await fixture.close(); }
+});

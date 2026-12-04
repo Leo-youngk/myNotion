@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useState } from 'react';
+import { AiActivityIndicator } from './AiActivityIndicator';
 import { PageIcon } from './PageIcon';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -243,9 +244,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
             className="h-6 max-w-full min-w-0 inline-flex items-center gap-1 text-[14px] leading-6 text-[#8F8E8A] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
           >
             {showLiveTrace ? (
-              <span className={`truncate tabular-nums ${!hasContent || activeToolName || isThinking ? 'notion-shimmer-text font-normal' : 'font-normal'}`}>
-                {activeLabel}
-              </span>
+              <AiActivityIndicator label={activeLabel} />
             ) : (
               <span className="truncate tabular-nums">
                 {elapsedMs !== undefined && elapsedMs >= 900

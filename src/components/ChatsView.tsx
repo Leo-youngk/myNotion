@@ -18,6 +18,7 @@ import {
   formatAgentAvatarIcon,
   parseAgentAvatarIcon,
 } from '../lib/aiAvatar';
+import { AiActivityIndicator } from './AiActivityIndicator';
 import { ActionSheet } from './ActionSheet';
 
 interface ChatsViewProps {
@@ -208,6 +209,7 @@ export const ChatsView = memo(function ChatsView({
                       >
                         {thread.title.trim() || '新对话'}
                       </span>
+                      <span className="ml-auto w-5 h-5 shrink-0 flex items-center justify-center">{thread.state === 'streaming' && <AiActivityIndicator compact />}</span>
                     </button>
 
                     <button

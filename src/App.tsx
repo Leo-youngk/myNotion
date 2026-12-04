@@ -1038,6 +1038,8 @@ export default function App() {
   }));
 
   const workspaceReady = Boolean(data);
+  const hasActiveThreads = Boolean(data?.threads.some((thread) => thread.state === 'streaming'));
+  const runningThreadIds = useMemo(() => new Set(data?.threads.filter((thread) => thread.state === 'streaming').map((thread) => thread.id) ?? []), [data?.threads]);
   useEffect(() => {
     if (!isOnline || needsLogin || !workspaceReady) return;
     let timer: number | undefined;
@@ -1048,7 +1050,7 @@ export default function App() {
     const schedule = () => {
       window.clearTimeout(timer);
       if (cancelled || document.visibilityState !== 'visible') return;
-      const delay = POLL_DELAYS[Math.min(idlePolls, POLL_DELAYS.length - 1)];
+      const delay = hasActiveThreads ? 2_000 : POLL_DELAYS[Math.min(idlePolls, POLL_DELAYS.length - 1)];
       timer = window.setTimeout(runPoll, delay);
     };
 
@@ -1080,7 +1082,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onResume);
       window.removeEventListener('pageshow', onResume);
     };
-  }, [isOnline, needsLogin, workspaceReady, handleWorkspaceMutated]);
+  }, [isOnline, needsLogin, workspaceReady, hasActiveThreads, handleWorkspaceMutated]);
 
   useEffect(() => {
     const onSaved = (event: Event) => {
@@ -1474,6 +1476,7 @@ export default function App() {
             <div ref={pagerRef} className="notion-tab-pager relative flex-1 min-h-0">
               <div className="notion-tab-pane" aria-hidden={activeTab !== 'home'}>
                 <HomeView
+                  runningThreadIds={runningThreadIds}
                   pages={pages}
                   recent={recent}
                   activePageId={activePageId}

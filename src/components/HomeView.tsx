@@ -19,11 +19,13 @@ import { NOTION_SPRINGS } from '../lib/motion';
 import { usePersistedScroll } from '../lib/hooks';
 import { isUntitledTitle } from '../lib/pageTitle';
 import { NotionChatBubbleIcon, NotionPageIcon } from './NotionIcons';
+import { AiActivityIndicator } from './AiActivityIndicator';
 import { ActionSheet } from './ActionSheet';
 
 interface HomeViewProps {
   pages: Page[];
   recent: RecentItem[];
+  runningThreadIds?: ReadonlySet<string>;
   activePageId: string | null;
   isBootstrapping?: boolean;
   onOpenPage: (pageId: string) => void;
@@ -57,6 +59,7 @@ const Collapsible: React.FC<{ open: boolean; children: React.ReactNode }> = ({ o
 export const HomeView = memo(function HomeView({
   pages,
   recent,
+  runningThreadIds,
   activePageId,
   isBootstrapping = false,
   onOpenPage,
@@ -372,6 +375,7 @@ export const HomeView = memo(function HomeView({
                         >
                           {rawTitle.trim() || '无标题'}
                         </span>
+                        {item.kind === 'thread' && <span className="ml-auto w-5 h-5 shrink-0 flex items-center justify-center">{runningThreadIds?.has(item.targetId) && <AiActivityIndicator compact />}</span>}
                       </button>
                     );
                   })}
