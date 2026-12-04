@@ -523,6 +523,38 @@ export function blockNoteToBlocks(doc: NotionBlock[]): WorkspaceBlockInput[] {
   return out;
 }
 
+/** BlockNote caches immutable blocks by ProseMirror node. Reuse unchanged conversions per editor. */
+export function createDocumentSnapshot() {
+  const cache = new WeakMap<NotionBlock, { parentId: string | null; block: WorkspaceBlockInput; encoded: string }>();
+  let previous: { blocks: WorkspaceBlockInput[]; fingerprint: string } | undefined;
+  let previousEncoded: string[] = [];
+  return (doc: NotionBlock[]) => {
+    const blocks: WorkspaceBlockInput[] = [];
+    const encoded: string[] = [];
+    const walk = (list: NotionBlock[], parentId: string | null) => {
+      for (const bn of list) {
+        let hit = cache.get(bn);
+        if (!hit || hit.parentId !== parentId) {
+          const block = { id: bn.id, parentBlockId: parentId, ...fromBn(bn) };
+          hit = { parentId, block, encoded: JSON.stringify([block.id, parentId, block.type, block.content, block.props]) };
+          cache.set(bn, hit);
+        }
+        blocks.push(hit.block);
+        encoded.push(hit.encoded);
+        if (bn.children?.length) walk(bn.children as NotionBlock[], bn.id);
+      }
+    };
+    walk(doc, null);
+    if (previous && blocks.length === previous.blocks.length && blocks.every((block, i) => block === previous!.blocks[i])) return previous;
+    if (previous && encoded.length === previousEncoded.length && encoded.every((value, i) => value === previousEncoded[i])) return previous;
+    previousEncoded = encoded;
+    // Whole-document encoding is optional; ordinary keystrokes only compare snapshot identity.
+    let fingerprint: string | undefined;
+    previous = { blocks, get fingerprint() { return fingerprint ??= '[' + encoded.join(',') + ']'; } };
+    return previous;
+  };
+}
+
 /** Stable fingerprint used to skip no-op saves (e.g. selection-only changes). */
 export function fingerprintBlocks(blocks: Pick<Block, 'id' | 'parentBlockId' | 'type' | 'content' | 'props'>[]): string {
   return JSON.stringify(blocks.map((b) => [b.id, b.parentBlockId, b.type, b.content, b.props]));

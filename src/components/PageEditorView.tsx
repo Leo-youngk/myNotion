@@ -24,7 +24,8 @@ import type { Block, Page, PageRevision, PageWithBlocks } from '../types/workspa
 import { api } from '../lib/api';
 import { getPageSync } from '../lib/offlineSync';
 import { pageCache } from '../lib/workspaceCache';
-import { editablePage } from '../lib/pageMerge';
+import { SupersededReadError } from '../lib/sharedRead';
+import { editablePage, sameEditingBlocks } from '../lib/pageMerge';
 import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
@@ -141,6 +142,8 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const pageRef = useRef<PageWithBlocks | null>(initialCachedPage);
   const titleValueRef = useRef(initialCachedPage?.title ?? '');
   const blocksRef = useRef<EditorBlocks>(initialCachedPage ? editablePage(initialCachedPage).blocks : []);
+  const renderedRecord = useRef<typeof sync.record | null>(null);
+  const draftDisplayBlocks = useRef<{ source: EditorBlocks; blocks: Block[] } | null>(null);
   const scrollRef = useRef<HTMLElement | null>(null);
   const lastScrollTop = useRef(0);
   const restoredScroll = useRef(false);
@@ -211,15 +214,20 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     const { snapshot, draft } = sync.record;
     setSaveState(sync.status);
     setConflictPage(sync.status === 'conflict' ? snapshot ?? null : null);
+    if (renderedRecord.current?.snapshot === snapshot && renderedRecord.current?.draft === draft) return;
+    renderedRecord.current = sync.record;
     const base = snapshot || draft?.base;
     if (!base) return;
     const content = draft || editablePage(base);
-    const display = draft ? { ...base, title: draft.title, blocks: toPageBlocks(pageId, draft.blocks) } : base;
+    if (draft && draftDisplayBlocks.current?.source !== draft.blocks) {
+      draftDisplayBlocks.current = { source: draft.blocks, blocks: toPageBlocks(pageId, draft.blocks) };
+    }
+    const display = draft ? { ...base, title: draft.title, blocks: draftDisplayBlocks.current!.blocks } : base;
     if (!pageRef.current) {
       setLoading(false);
     }
     if (!editorRef.current) setInitialBlocks(display.blocks);
-    else if (content.blocks !== blocksRef.current && JSON.stringify(content.blocks) !== JSON.stringify(blocksRef.current)) {
+    else if (!sameEditingBlocks(content.blocks, blocksRef.current)) {
       editorRef.current.replaceContent(display.blocks);
     }
     blocksRef.current = content.blocks;
@@ -252,9 +260,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     const cached = pageCache.getSync(pageId);
     if (cached) sync.seedSnapshotIfEmpty(cached);
     const unsubscribe = sync.subscribe(syncView);
-    const refresh = async () => {
+    const refresh = async (initial = false) => {
       try {
-        const latest = await api.getPage(pageId);
+        const latest = await (initial ? pageCache.load(pageId) : pageCache.fetchFresh(pageId));
         if (!mounted) return;
         setPageDeletedRemotely(false);
         pageCache.set(latest);
@@ -266,6 +274,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         sync.absorb(latest);
       } catch (error) {
         if (!mounted) return;
+        if (error instanceof SupersededReadError) return;
         if (!pageRef.current) {
           setLoading(false);
           setLoadError(error instanceof Error ? error.message : '加载页面失败');
@@ -296,10 +305,12 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     window.addEventListener(PAGE_UPDATED_EVENT, updated);
     window.addEventListener('pagehide', saveOnHide);
     document.addEventListener('visibilitychange', visibility);
+    // Network and local-draft hydration are independent. absorb() merges them safely.
+    const initialRefresh = refresh(true);
     void sync.ready.then(async () => {
       if (!mounted) return;
       syncView();
-      await refresh();
+      await initialRefresh;
       if (mounted && trackRecent) void api.touchRecent('page', pageId).catch(() => {});
       if (mounted) void sync.flush();
     });
@@ -330,6 +341,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
       editorRef.current?.flush();
       await sync.flush();
       const updated = await api.updatePageMeta(pageId, { ...patch, baseRevision: sync.record.snapshot?.revision });
+      pageCache.commit(updated);
       sync.absorb(updated);
       onPageMutated(updated);
       return true;

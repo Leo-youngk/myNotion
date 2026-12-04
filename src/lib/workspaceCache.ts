@@ -8,6 +8,7 @@ import type {
 } from '../types/workspace';
 import { api } from './api';
 import { offlineStore } from './offlineStore';
+import { SharedRead } from './sharedRead';
 
 const MAX_CACHED_THREADS = 40;
 const MAX_CACHED_PAGES = 40;
@@ -246,7 +247,8 @@ function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number, onEvict?: (
 class ThreadCache {
   private entries = new Map<string, ChatThreadWithMessages>();
   private fetchedAt = new Map<string, number>();
-  private inflight = new Map<string, Promise<ChatThreadWithMessages>>();
+  private reads = new SharedRead<ChatThreadWithMessages>();
+  private generation = 0;
 
   getSync(threadId: string | null): ChatThreadWithMessages | undefined {
     if (!threadId) return undefined;
@@ -315,33 +317,22 @@ class ThreadCache {
   }
 
   remove(threadId: string): void {
+    this.generation++;
     this.entries.delete(threadId);
     this.fetchedAt.delete(threadId);
-    this.inflight.delete(threadId);
+    this.reads.invalidate(threadId);
     void offlineStore.removeThread(threadId);
   }
 
   fetchFresh(threadId: string): Promise<ChatThreadWithMessages> {
-    const existingPromise = this.inflight.get(threadId);
-    if (existingPromise) return existingPromise;
-
-    const req = api
-      .getThread(threadId)
-      .then((fresh) => {
-        this.fetchedAt.set(threadId, Date.now());
-        // Trust server response merged cleanly with any active local streaming state
-        const merged = this.set(fresh, true);
-        return merged;
-      })
-      .finally(() => {
-        this.inflight.delete(threadId);
-      });
-    this.inflight.set(threadId, req);
-    return req;
+    return this.reads.run(threadId, () => api.getThread(threadId), (fresh) => {
+      this.fetchedAt.set(threadId, Date.now());
+      return this.set(fresh, true);
+    });
   }
 
   prefetch(threadId: string): void {
-    if (!threadId || this.inflight.has(threadId)) return;
+    if (!threadId) return;
     const last = this.fetchedAt.get(threadId) ?? 0;
     if (Date.now() - last < PREFETCH_COOLDOWN_MS && this.entries.has(threadId)) return;
     void this.fetchFresh(threadId).catch(() => {});
@@ -351,7 +342,9 @@ class ThreadCache {
   async hydrateFromIdb(threadId: string): Promise<ChatThreadWithMessages | undefined> {
     const mem = this.getSync(threadId);
     if (mem) return mem;
+    const generation = this.generation;
     const cached = await offlineStore.getThread(threadId);
+    if (generation !== this.generation) return undefined;
     if (cached && !this.entries.has(threadId)) {
       lruSet(this.entries, threadId, cached, MAX_CACHED_THREADS, (evicted) => this.fetchedAt.delete(evicted));
     }
@@ -361,14 +354,17 @@ class ThreadCache {
   clear(): void {
     this.entries.clear();
     this.fetchedAt.clear();
-    this.inflight.clear();
+    this.generation++;
+    this.reads.clear();
   }
 }
 
-class PageMemoryCache {
+export class PageMemoryCache {
   private entries = new Map<string, PageWithBlocks>();
   private fetchedAt = new Map<string, number>();
-  private inflight = new Map<string, Promise<PageWithBlocks>>();
+  private reads = new SharedRead<PageWithBlocks>();
+  // Keep the validated SERVER snapshot separate from the displayed local draft.
+  private validation = new Map<string, { etag: string; page: PageWithBlocks }>();
 
   getSync(pageId: string | null): PageWithBlocks | undefined {
     if (!pageId) return undefined;
@@ -383,38 +379,61 @@ class PageMemoryCache {
   set(page: PageWithBlocks): void {
     const existing = this.entries.get(page.id);
     if (existing && existing.revision > page.revision) return;
-    lruSet(this.entries, page.id, page, MAX_CACHED_PAGES, (evicted) => this.fetchedAt.delete(evicted));
+    lruSet(this.entries, page.id, page, MAX_CACHED_PAGES, (evicted) => {
+      this.fetchedAt.delete(evicted);
+      this.validation.delete(evicted);
+    });
   }
 
   remove(pageId: string): void {
     this.entries.delete(pageId);
     this.fetchedAt.delete(pageId);
-    this.inflight.delete(pageId);
+    this.reads.invalidate(pageId);
+    this.validation.delete(pageId);
+  }
+
+  invalidate(pageId: string): void {
+    this.fetchedAt.delete(pageId);
+    this.reads.invalidate(pageId);
+  }
+
+  fetchFresh(pageId: string): Promise<PageWithBlocks> {
+    let etag: string | null = null;
+    return this.reads.run(pageId, () => api.getPage(pageId, this.validation.get(pageId), (value) => { etag = value; }), (page) => {
+      if (etag) this.validation.set(pageId, { etag, page });
+      else this.validation.delete(pageId);
+      this.fetchedAt.set(pageId, Date.now());
+      this.set(page);
+      return this.getSync(pageId)!;
+    });
+  }
+
+  /** Opening a just-prefetched page joins the same request or reuses its fresh response. */
+  load(pageId: string): Promise<PageWithBlocks> {
+    const cached = this.getSync(pageId);
+    if (cached && Date.now() - (this.fetchedAt.get(pageId) ?? 0) < PREFETCH_COOLDOWN_MS) return Promise.resolve(cached);
+    return this.fetchFresh(pageId);
+  }
+
+  commit(page: PageWithBlocks): void {
+    this.invalidate(page.id);
+    this.validation.delete(page.id);
+    this.set(page);
+    this.fetchedAt.set(page.id, Date.now());
   }
 
   prefetch(pageId: string, onFetched?: (page: PageWithBlocks) => void): void {
-    if (!pageId || this.inflight.has(pageId)) return;
+    if (!pageId) return;
     const last = this.fetchedAt.get(pageId) ?? 0;
     if (Date.now() - last < PREFETCH_COOLDOWN_MS && this.entries.has(pageId)) return;
-    const req = api
-      .getPage(pageId)
-      .then((page) => {
-        this.fetchedAt.set(pageId, Date.now());
-        this.set(page);
-        onFetched?.(page);
-        return page;
-      })
-      .finally(() => {
-        this.inflight.delete(pageId);
-      });
-    this.inflight.set(pageId, req);
-    void req.catch(() => {});
+    void this.fetchFresh(pageId).then(onFetched).catch(() => {});
   }
 
   clear(): void {
     this.entries.clear();
     this.fetchedAt.clear();
-    this.inflight.clear();
+    this.reads.clear();
+    this.validation.clear();
   }
 }
 

@@ -61,3 +61,7 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
 if (import.meta.env.DEV && new URLSearchParams(location.search).get('uiDiagnostics') === '1') {
   void import('./lib/uiDiagnostics').then(({ installUiDiagnostics }) => installUiDiagnostics());
 }
+
+if (new URLSearchParams(location.search).get('perfDiagnostics') === '1') {
+  void import('./lib/performanceDiagnostics').then(({ installPerformanceDiagnostics }) => installPerformanceDiagnostics());
+}

@@ -53,9 +53,9 @@ export class ApiError extends Error {
 
 async function requestJson<T>(
   url: string,
-  init?: RequestInit & { timeoutMs?: number }
+  init?: RequestInit & { timeoutMs?: number; notModified?: T; onEtag?: (etag: string | null) => void }
 ): Promise<T> {
-  const { timeoutMs = 15000, signal: externalSignal, ...rest } = init || {};
+  const { timeoutMs = 15000, signal: externalSignal, notModified, onEtag, ...rest } = init || {};
   const method = (rest.method || 'GET').toUpperCase();
   const maxAttempts = method === 'GET' ? 2 : 1;
 
@@ -81,6 +81,10 @@ async function requestJson<T>(
           ...(rest.headers || {}),
         },
       });
+      if (res.status === 304 && notModified !== undefined) {
+        onEtag?.(res.headers.get('ETag'));
+        return notModified;
+      }
       const data = await res.json().catch(() => ({}));
       if ((res.status === 401 || res.status === 503) && data.authRequired) {
         window.dispatchEvent(new CustomEvent('mynotion:auth-required'));
@@ -97,6 +101,7 @@ async function requestJson<T>(
         }
         throw new ApiError(data.error || `请求失败 (${res.status})`, res.status);
       }
+      onEtag?.(res.headers.get('ETag'));
       return data as T;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -147,7 +152,10 @@ export const api = {
     }),
 
   // Pages
-  getPage: (pageId: string) => requestJson<PageWithBlocks>(`/api/pages/${encodeURIComponent(pageId)}`),
+  getPage: (pageId: string, validation?: { etag: string; page: PageWithBlocks }, onEtag?: (etag: string | null) => void) =>
+    requestJson<PageWithBlocks>(`/api/pages/${encodeURIComponent(pageId)}`, {
+      ...(validation ? { headers: { 'If-None-Match': validation.etag }, notModified: validation.page } : {}), onEtag,
+    }),
 
   createPage: (payload: {
     parentId?: string | null;

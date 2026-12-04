@@ -178,7 +178,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const started = performance.now();
     c.header('Cache-Control', 'no-store');
     c.header('X-MyNotion-Release', '2.5.0');
-    c.header('X-MyNotion-Backend', '20261204.2');
+    c.header('X-MyNotion-Backend', '20261204.3');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
       return c.json({ error: '请求来源无效' }, 403);
@@ -290,7 +290,7 @@ export function createApiApp(deps: AppDeps): Hono {
 
   // ---- Pages ----
   app.get('/api/pages/:id', (c) => {
-    const page = store.getPage(c.req.param('id'));
+    const page = store.getPageMeta(c.req.param('id'));
     if (!page) return c.json({ error: '页面不存在' }, 404);
     const version = store.cacheVersion('pages', 'blocks');
     const etag = `"page-${page.id}-r${page.revision}-v${version}"`;
@@ -298,7 +298,7 @@ export function createApiApp(deps: AppDeps): Hono {
     if (c.req.header('If-None-Match') === etag) {
       return c.body(null, 304);
     }
-    return cachedJson(c, 'page:' + page.id, version, () => page);
+    return cachedJson(c, 'page:' + page.id, version, () => store.getPage(page.id));
   });
 
   app.post('/api/pages', async (c) => {

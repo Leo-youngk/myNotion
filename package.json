@@ -13,6 +13,7 @@
     "test": "node --import tsx --test src/editor/*.test.ts src/lib/*.test.ts server/*.test.ts server/ai/*.test.ts",
     "deploy:parser": "wrangler deploy --config wrangler.parser.jsonc",
     "benchmark:backend": "node --import tsx scripts/benchmark-backend.ts",
+    "benchmark:ui": "node --import tsx scripts/benchmark-ui.ts",
     "smoke:workers": "vite build && wrangler deploy --dry-run --outdir ../backend-worker-bundle && wrangler deploy --config wrangler.parser.jsonc --dry-run --outdir ../parser-worker-bundle && node --import tsx scripts/smoke-workers.ts ..",
     "deploy": "vite build && npm run deploy:parser && wrangler deploy"
   },

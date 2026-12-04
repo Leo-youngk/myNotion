@@ -98,7 +98,12 @@ test('cached page responses and ETags follow children/backlinks and bootstrap fo
   const page = store.createPage({ title: 'parent' });
   const before = await app.request('/api/pages/' + page.id);
   const etag = before.headers.get('ETag')!;
+  const originalGet = store.getPage.bind(store);
+  let builds = 0;
+  store.getPage = (id) => { builds++; return originalGet(id); };
   assert.equal((await app.request('/api/pages/' + page.id, { headers: { 'If-None-Match': etag } })).status, 304);
+  await app.request('/api/pages/' + page.id);
+  assert.equal(builds, 0, 'cached/304 responses must skip page reconstruction');
   const source = store.createPage({ title: 'backlink', blocks: [{ type: 'paragraph', content: `[[${page.id}|parent]]`, parentBlockId: null, props: {} }] });
   const after = await app.request('/api/pages/' + page.id, { headers: { 'If-None-Match': etag } });
   assert.equal(after.status, 200);

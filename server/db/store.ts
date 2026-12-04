@@ -541,6 +541,11 @@ export class WorkspaceStore {
     return { ...page, blocks, children, backlinks };
   }
 
+  /** Metadata lookup without constructing blocks, children or backlinks. */
+  getPageMeta(pageId: string): Page | null {
+    return this.getPageIndex().get(pageId) ?? null;
+  }
+
   createPage(input: {
     parentId?: string | null;
     title?: string;

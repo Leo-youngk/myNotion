@@ -27,9 +27,18 @@ function canonicalValue(val: unknown): unknown {
 }
 
 export const canonicalEqual = (left: unknown, right: unknown) =>
-  JSON.stringify(canonicalValue(left)) === JSON.stringify(canonicalValue(right));
+  left === right || JSON.stringify(canonicalValue(left)) === JSON.stringify(canonicalValue(right));
 const same = canonicalEqual;
 const structure = (blocks: EditingBlock[]) => blocks.map(({ id, parentBlockId }) => [id, parentBlockId]);
+
+function sameBlock(left: EditingBlock, right: EditingBlock): boolean {
+  return left === right || left.id === right.id && left.parentBlockId === right.parentBlockId
+    && left.type === right.type && left.content === right.content && same(left.props, right.props);
+}
+
+export function sameEditingBlocks(left: EditingBlock[], right: EditingBlock[]): boolean {
+  return left === right || left.length === right.length && left.every((block, i) => sameBlock(block, right[i]));
+}
 
 export function mergePageContent(base: PageContent, local: PageContent, remote: PageContent): PageContent | null {
   const baseShape = structure(base.blocks);
@@ -60,7 +69,7 @@ export function diffPageBlocks(base: EditingBlock[], next: EditingBlock[]): Bloc
   if (!same(structure(base), structure(next))) return [{ type: 'replace_all', blocks: next }];
   const operations: BlockOperation[] = [];
   next.forEach((block, index) => {
-    if (same(block, base[index])) return;
+    if (sameBlock(block, base[index])) return;
     operations.push({ type: 'update', blockId: block.id, blockType: block.type, content: block.content, props: block.props, replaceProps: true });
   });
   return operations;

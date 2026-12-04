@@ -19,9 +19,9 @@ import type { Block } from '../types/workspace';
 import { api } from '../lib/api';
 import { AiInlinePanel, type AiSession, type AiTarget } from './AiInlinePanel';
 import { MobileEditorToolbar } from './MobileEditorToolbar';
-import { blockNoteToBlocks, blocksToBlockNote, fingerprintBlocks } from './convert';
+import { blockNoteToBlocks, blocksToBlockNote, createDocumentSnapshot } from './convert';
 import { consumeBlockNavigation, getRegisteredPages, INSERT_MARKDOWN_EVENT, OPEN_BLOCK_EVENT } from './pagesRegistry';
-import { canonicalEqual, editableBlock, mergePageContent } from '../lib/pageMerge';
+import { canonicalEqual, editableBlock, mergePageContent, sameEditingBlocks } from '../lib/pageMerge';
 import { notionSchema, type NotionBlock, type NotionEditor as Editor, type NotionPartialBlock } from './schema';
 
 export type EditorBlocks = ReturnType<typeof blockNoteToBlocks>;
@@ -196,7 +196,6 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     const isDark = useIsDark();
     const isMobile = useIsMobile();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
-    const lastFingerprintRef = useRef<string>('');
     const lastEmittedBlocksRef = useRef<EditorBlocks>([]);
     const changeTimerRef = useRef<number | null>(null);
     const compositionEndRafRef = useRef<number | null>(null);
@@ -213,10 +212,11 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     const sessionCounter = useRef(0);
     const focusOnCloseRef = useRef(true);
 
+    const initialContent = useMemo(() => blocksToBlockNote(initialBlocks), [initialBlocks]);
     const editor = useCreateBlockNote(
       {
         schema: notionSchema,
-        initialContent: blocksToBlockNote(initialBlocks),
+        initialContent,
         dictionary: {
           ...zh,
           placeholders: {
@@ -239,12 +239,12 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       []
     ) as Editor;
 
+    const readDocument = useMemo(() => createDocumentSnapshot(), [editor]);
     // Baseline fingerprint so the initial render doesn't trigger a save.
     useEffect(() => {
-      const initial = blockNoteToBlocks(editor.document as NotionBlock[]);
-      lastEmittedBlocksRef.current = initial;
-      lastFingerprintRef.current = fingerprintBlocks(initial);
-    }, [editor]);
+      const initial = readDocument(editor.document as NotionBlock[]);
+      lastEmittedBlocksRef.current = initial.blocks;
+    }, [editor, readDocument]);
 
     // Close inline AI and reset focus state if the page becomes read-only (e.g. moved to trash).
     useEffect(() => {
@@ -270,14 +270,12 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           changeTimerRef.current = null;
         }
         if (!force && editor.prosemirrorView.composing) return;
-        const blocks = blockNoteToBlocks(editor.document as NotionBlock[]);
-        const fp = fingerprintBlocks(blocks);
-        if (fp === lastFingerprintRef.current) return;
-        lastFingerprintRef.current = fp;
+        const { blocks } = readDocument(editor.document as NotionBlock[]);
+        if (sameEditingBlocks(blocks, lastEmittedBlocksRef.current)) return;
         lastEmittedBlocksRef.current = blocks;
         onBlocksChangeRef.current(blocks);
       },
-      [editor]
+      [editor, readDocument]
     );
 
     const handleChange = useCallback(() => {
@@ -481,7 +479,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       const incoming = flatten(next);
       const sameTree = incoming.length === current.length
         && incoming.every((item, index) => item.block.id === current[index].block.id && item.parent === current[index].parent);
-      const currentWs = sameTree ? blockNoteToBlocks(editor.document as NotionBlock[]) : [];
+      const currentWs = sameTree ? readDocument(editor.document as NotionBlock[]).blocks : [];
       const incomingById = sameTree ? new Map(blocks.map((b) => [b.id, editableBlock(b)])) : null;
       const cursor = editor.isFocused() ? editor.getTextCursorPosition().block : null;
       applyingRemote.current = true;
@@ -503,13 +501,12 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             if (cursor && editor.getBlock(cursor.id)) editor.setTextCursorPosition(cursor.id, 'start');
           }
         });
-        const applied = blockNoteToBlocks(editor.document as NotionBlock[]);
+        const applied = readDocument(editor.document as NotionBlock[]).blocks;
         lastEmittedBlocksRef.current = applied;
-        lastFingerprintRef.current = fingerprintBlocks(applied);
       } finally {
         applyingRemote.current = false;
       }
-    }, [editor]);
+    }, [editor, readDocument]);
 
     useImperativeHandle(
       ref,
@@ -571,7 +568,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           walk(editor.document as NotionBlock[]);
           return out;
         },
-        getBlocks: () => blockNoteToBlocks(editor.document as NotionBlock[]),
+        getBlocks: () => readDocument(editor.document as NotionBlock[]).blocks,
       }),
       [editor, emitChange, replaceContent, scrollToBlock, openAi, extractBlockText]
     );
@@ -729,8 +726,8 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             if (pendingRemote.current) {
               const server = pendingRemote.current;
               pendingRemote.current = null;
-              const localBlocks = blockNoteToBlocks(editor.document as NotionBlock[]);
-              if (fingerprintBlocks(localBlocks) === lastFingerprintRef.current) {
+              const localBlocks = readDocument(editor.document as NotionBlock[]).blocks;
+              if (sameEditingBlocks(localBlocks, lastEmittedBlocksRef.current)) {
                 replaceContent(server);
               } else {
                 const merged = mergePageContent(
@@ -742,7 +739,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
                   const now = new Date().toISOString();
                   replaceContent(merged.blocks.map((b, i) => ({ ...b, pageId, orderKey: (i + 1) * 1000, updatedAt: now })));
                   // Ensure the merged local+remote blocks are emitted to PageSync.
-                  lastFingerprintRef.current = '';
+                  lastEmittedBlocksRef.current = [];
                 }
               }
             }
