@@ -7,6 +7,7 @@ import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type {
   AiAvatarId,
+  ReasoningEffort,
   BlockOperation,
   BootstrapPayload,
   ContextScope,
@@ -15,6 +16,7 @@ import type {
   ThemePreference,
   ToolReceipt,
 } from '../src/types/workspace';
+import { isReasoningEffort, supportsReasoningEffort } from '../src/lib/modelReasoning';
 import { isAiAvatarId } from '../src/lib/aiAvatar';
 import { buildImportPreview } from '../src/lib/workspaceLogic';
 import { PageUnavailableError, RevisionConflictError, WorkspacePersistenceError, type WorkspaceStore } from './db/store';
@@ -512,6 +514,11 @@ export function createApiApp(deps: AppDeps): Hono {
         }
         patch.modelRef = raw.modelRef;
       }
+      if (raw.reasoningEffort !== undefined) {
+        const resolved = resolveModelRef(patch.modelRef ?? store.getThread(c.req.param('id'))?.modelRef ?? '');
+        if (!isReasoningEffort(raw.reasoningEffort) || !resolved || !supportsReasoningEffort(resolved.modelName, resolved.protocol, raw.reasoningEffort)) return c.json({ error: '当前模型不支持所选思考强度' }, 400);
+        patch.reasoningEffort = raw.reasoningEffort;
+      }
       if (raw.agentId !== undefined) {
         if (typeof raw.agentId !== 'string') return c.json({ error: 'agentId 必须为字符串' }, 400);
         patch.agentId = raw.agentId;
@@ -598,8 +605,9 @@ export function createApiApp(deps: AppDeps): Hono {
       const body = await c.req.json<{
         requestId?: string; threadId?: string | null; prompt: string; modelRef?: string; agentId?: string;
         scope?: ContextScope; attachments?: MessageAttachment[]; continuationOf?: string; timeZone?: string;
-        regenerateOf?: string; origin?: string;
+        regenerateOf?: string; origin?: string; reasoningEffort?: ReasoningEffort;
       }>();
+      if (body.reasoningEffort !== undefined && !isReasoningEffort(body.reasoningEffort)) return c.json({ error: '思考强度参数无效' }, 400);
       const overrides = providers.read();
       const requested = typeof body.modelRef === 'string' ? body.modelRef.trim() : '';
       const origin = body.origin === 'choice' || body.origin === 'continue' || body.origin === 'regenerate' || body.origin === 'composer' ? body.origin : undefined;
@@ -607,6 +615,7 @@ export function createApiApp(deps: AppDeps): Hono {
         requestId: body.requestId || crypto.randomUUID(),
         threadId: body.threadId, prompt: typeof body.prompt === 'string' ? body.prompt : '',
         modelRef: requested || pickEffectiveModelRef(store.getDefaultModelRef(), overrides),
+        reasoningEffort: body.reasoningEffort,
         agentId: body.agentId || 'agent-personal', scope: body.scope || { mode: 'workspace', pageIds: [] },
         attachments: body.attachments, continuationOf: body.continuationOf, timeZone: typeof body.timeZone === 'string' ? body.timeZone.slice(0, 80) : undefined,
         regenerateOf: typeof body.regenerateOf === 'string' ? body.regenerateOf : undefined, origin,

@@ -71,7 +71,7 @@ export class ProviderSettings {
     if (typeof input.vision === 'boolean') output.vision = input.vision;
     if (Number.isInteger(input.contextWindow) && Number(input.contextWindow) >= 1024 && Number(input.contextWindow) <= 4_000_000) output.contextWindow = Number(input.contextWindow);
     if (Number.isInteger(input.maxOutput) && Number(input.maxOutput) >= 64 && Number(input.maxOutput) <= 200_000) output.maxOutput = Number(input.maxOutput);
-    if (input.reasoning === 'low' || input.reasoning === 'medium' || input.reasoning === 'high') output.reasoning = input.reasoning;
+    if (input.reasoning === 'low' || input.reasoning === 'medium' || input.reasoning === 'high' || input.reasoning === 'xhigh' || input.reasoning === 'max') output.reasoning = input.reasoning;
     return output;
   }
 

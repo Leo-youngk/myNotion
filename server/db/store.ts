@@ -1024,12 +1024,13 @@ export class WorkspaceStore {
 
   updateThread(
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId'>>
   ): ChatThread {
     const thread = this.db.threads.find((t) => t.id === threadId);
     if (!thread) throw new Error('对话不存在');
     if (patch.title !== undefined) thread.title = patch.title;
-    if (patch.modelRef !== undefined) thread.modelRef = patch.modelRef;
+    if (patch.modelRef !== undefined && patch.modelRef !== thread.modelRef) { thread.modelRef = patch.modelRef; thread.reasoningEffort = 'auto'; }
+    if (patch.reasoningEffort !== undefined) thread.reasoningEffort = patch.reasoningEffort;
     if (patch.agentId !== undefined) thread.agentId = patch.agentId;
     if (patch.scope !== undefined) thread.scope = patch.scope;
     if (patch.pinned !== undefined) thread.pinned = patch.pinned;

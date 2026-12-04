@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { PageIcon } from './PageIcon';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -29,18 +29,6 @@ interface AiThinkingActivityProps {
   /** 'trace' renders thinking + step timeline above text; 'cards' renders created/edited page & choice cards below text (Video 01:01) */
   section?: 'trace' | 'cards' | 'all';
 }
-
-const THINKING_PHASES_WORKSPACE = [
-  '正在思考',
-  '正在梳理工作区上下文',
-  '正在组织回答',
-];
-
-const THINKING_PHASES_PAGE = [
-  '正在思考',
-  '正在阅读当前页面',
-  '正在组织回答',
-];
 
 const TOOL_STATUS_LABELS: Record<string, string> = {
   search_workspace: '正在搜索工作区',
@@ -146,32 +134,15 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   confirmationsExpired = false,
   section = 'all',
 }) => {
-  const [phaseIdx, setPhaseIdx] = useState(0);
   const [traceExpanded, setTraceExpanded] = useState(false);
+  const [traceSeen, setTraceSeen] = useState(isStreaming || receipts.length > 0 || (elapsedMs ?? 0) >= 900);
+  const traceId = useId();
   const [pickedChoices, setPickedChoices] = useState<Record<string, string>>({});
   const [confirmBusyOpId, setConfirmBusyOpId] = useState<string | null>(null);
 
-  const phases = hasBoundPages ? THINKING_PHASES_PAGE : THINKING_PHASES_WORKSPACE;
-
   useEffect(() => {
-    if (!isStreaming || hasContent || activeToolName) {
-      setPhaseIdx(0);
-      return;
-    }
-    const timer = window.setInterval(() => {
-      setPhaseIdx((prev) => (prev < phases.length - 1 ? prev + 1 : prev));
-    }, 2400);
-    return () => window.clearInterval(timer);
-  }, [isStreaming, hasContent, activeToolName, phases.length]);
-
-  // Auto-expand live step list while streaming multi-step runs, then fold cleanly on completion.
-  useEffect(() => {
-    if (isStreaming && receipts.length >= 2) {
-      setTraceExpanded(true);
-    } else if (!isStreaming) {
-      setTraceExpanded(false);
-    }
-  }, [isStreaming, receipts.length]);
+    if (isStreaming || receipts.length > 0 || (elapsedMs ?? 0) >= 900) setTraceSeen(true);
+  }, [isStreaming, receipts.length, elapsedMs]);
 
   // Clear confirmation busy spinner as soon as receipt leaves pending_confirmation.
   useEffect(() => {
@@ -222,8 +193,8 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
     : isThinking
       ? thinkingLabel
       : !hasContent
-        ? phases[phaseIdx]
-        : `已执行 ${receipts.length} 个步骤`;
+        ? '正在思考'
+        : '正在回答';
 
   // Post-reply action cards: actual mutations, interactive choice prompts, pending/cancelled confirmations,
   // or UNRECOVERED failed WRITE operations. Read-only misses and transient retries that later succeeded
@@ -243,14 +214,15 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   });
   const traceSteps = receipts;
 
-  const showLiveTrace = isStreaming && (!hasContent || Boolean(activeToolName) || traceSteps.length > 0 || isThinking);
+  const showLiveTrace = isStreaming;
   const showCompletedTrace =
     !isStreaming && (traceSteps.length > 0 || (elapsedMs !== undefined && elapsedMs >= 900));
 
   const renderTrace = section === 'all' || section === 'trace';
   const renderCards = section === 'all' || section === 'cards';
 
-  const hasTraceUi = renderTrace && (showLiveTrace || showCompletedTrace);
+  const hasTraceUi = renderTrace && (traceSeen || showLiveTrace || showCompletedTrace);
+  const hasDetails = traceSteps.length > 0 || Boolean(activeToolName);
   const hasCardsUi = renderCards && writeOrConfirmReceipts.length > 0;
 
   if (!hasTraceUi && !hasCardsUi) {
@@ -261,27 +233,29 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
     <div className="space-y-2">
       {/* 1. Minimalist Live / Completed Thinking & Step Timeline (Video 00:14, 00:33-01:00) */}
       {hasTraceUi && (
-        <div>
+        <div data-ai-trace="">
           <button
             type="button"
             onClick={() => setTraceExpanded((v) => !v)}
-            aria-expanded={traceExpanded}
-            className="inline-flex items-center gap-1 py-0.5 text-[14px] text-[#8F8E8A] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
+            aria-expanded={hasDetails ? traceExpanded : undefined}
+            aria-controls={hasDetails ? traceId : undefined}
+            disabled={!hasDetails}
+            className="h-6 max-w-full min-w-0 inline-flex items-center gap-1 text-[14px] leading-6 text-[#8F8E8A] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
           >
             {showLiveTrace ? (
-              <span className={!hasContent || activeToolName || isThinking ? 'notion-shimmer-text font-normal' : 'font-normal'}>
+              <span className={`truncate tabular-nums ${!hasContent || activeToolName || isThinking ? 'notion-shimmer-text font-normal' : 'font-normal'}`}>
                 {activeLabel}
               </span>
             ) : (
-              <span>
+              <span className="truncate tabular-nums">
                 {elapsedMs !== undefined && elapsedMs >= 900
                   ? traceSteps.length > 0
                     ? `${formatElapsedZh(elapsedMs)} · ${traceSteps.length} 个步骤`
                     : formatElapsedZh(elapsedMs)
-                  : `已运行 ${traceSteps.length} 个步骤`}
+                  : traceSteps.length ? `已运行 ${traceSteps.length} 个步骤` : '已完成'}
               </span>
             )}
-            {(traceSteps.length > 0 || showLiveTrace) && (
+            {hasDetails && (
               <ChevronRight
                 className={`w-3.5 h-3.5 text-[#A5A4A0] transition-transform duration-200 ease-out ${
                   traceExpanded ? 'rotate-90' : 'rotate-0'
@@ -294,6 +268,8 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
             {traceExpanded && (traceSteps.length > 0 || activeToolName) && (
               <motion.div
                 key="step-timeline"
+                id={traceId}
+                data-ai-trace-details=""
                 initial={{ height: 0, opacity: 0 }}
                 animate={{ height: 'auto', opacity: 1 }}
                 exit={{ height: 0, opacity: 0 }}

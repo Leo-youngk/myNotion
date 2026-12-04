@@ -21,7 +21,8 @@ import {
   X,
 } from 'lucide-react';
 import { sanitizeHref } from '../lib/workspaceLogic';
-import { splitMarkdownBlocks } from '../lib/markdownBlocks';
+import { StreamingMarkdownBlocks } from '../lib/markdownBlocks';
+import { useSmoothStreamingText } from '../hooks/useSmoothStreamingText';
 import {
   formatCodeLanguage,
   parseCalloutHeader,
@@ -264,10 +265,11 @@ const MarkdownCodeBlock: React.FC<{
   children: React.ReactNode;
   onInsert?: (markdown: string) => void;
   disableCollapse?: boolean;
-}> = memo(function MarkdownCodeBlock({ children, onInsert, disableCollapse = false }) {
+  defaultExpanded?: boolean;
+}> = memo(function MarkdownCodeBlock({ children, onInsert, disableCollapse = false, defaultExpanded = false }) {
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
 
   const codeEl = React.Children.toArray(children).find((child) =>
     React.isValidElement(child)
@@ -557,7 +559,7 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
 function useMarkdownComponents(
   onOpenPage?: (pageId: string) => void,
   onInsert?: (markdown: string) => void,
-  disableCodeCollapse = false
+  defaultCodeExpanded = false
 ): Components {
   return useMemo<Components>(
     () => ({
@@ -589,7 +591,7 @@ function useMarkdownComponents(
         );
       },
       pre: ({ children }) => (
-        <MarkdownCodeBlock onInsert={onInsert} disableCollapse={disableCodeCollapse}>
+        <MarkdownCodeBlock onInsert={onInsert} defaultExpanded={defaultCodeExpanded}>
           {children}
         </MarkdownCodeBlock>
       ),
@@ -616,7 +618,7 @@ function useMarkdownComponents(
         return <input type={type} checked={Boolean(checked)} readOnly />;
       },
     }),
-    [onOpenPage, onInsert, disableCodeCollapse]
+    [onOpenPage, onInsert, defaultCodeExpanded]
   );
 }
 
@@ -627,22 +629,24 @@ const MarkdownFragment = memo(function MarkdownFragment({
   onInsert,
   wrapped = false,
   animateEnter = false,
-  disableCodeCollapse = false,
+  defaultCodeExpanded = false,
+  deferHighlight = false,
 }: {
   text: string;
   onOpenPage?: (pageId: string) => void;
   onInsert?: (markdown: string) => void;
   wrapped?: boolean;
   animateEnter?: boolean;
-  disableCodeCollapse?: boolean;
+  defaultCodeExpanded?: boolean;
+  deferHighlight?: boolean;
 }) {
-  const components = useMarkdownComponents(onOpenPage, onInsert, disableCodeCollapse);
+  const components = useMarkdownComponents(onOpenPage, onInsert, defaultCodeExpanded);
   const processed = useMemo(() => preprocess(text), [text]);
   const tier = selectMarkdownPluginTier(processed);
   const content = (
     <ReactMarkdown
       remarkPlugins={REMARK_BY_TIER[tier]}
-      rehypePlugins={REHYPE_BY_TIER[tier] as unknown as React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']}
+      rehypePlugins={(deferHighlight ? (tier === 'math' || tier === 'full' ? REHYPE_MATH : REHYPE_PLAIN) : REHYPE_BY_TIER[tier]) as unknown as React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']}
       urlTransform={urlTransform}
       components={components}
     >
@@ -674,16 +678,20 @@ Markdown.displayName = 'Markdown';
  */
 export const StreamingMarkdown: React.FC<StreamingMarkdownProps> = memo(
   ({ text, className, onOpenPage, onInsert, streaming = true }) => {
+    const reveal = useSmoothStreamingText(text, streaming);
+    const presenting = streaming || reveal.pending;
+    const accumulator = useRef<StreamingMarkdownBlocks | null>(null);
+    if (!accumulator.current) accumulator.current = new StreamingMarkdownBlocks();
     const blocks = useMemo(() => {
-      const raw = splitMarkdownBlocks(text);
-      if (!streaming || raw.length === 0) return raw;
+      const raw = accumulator.current!.update(reveal.text);
+      if (!presenting || raw.length === 0) return raw;
       const lastIdx = raw.length - 1;
       raw[lastIdx] = stabilizeStreamingMarkdown(raw[lastIdx]);
       return raw;
-    }, [text, streaming]);
+    }, [reveal.text, presenting]);
 
     return (
-      <div className={`notion-md ${className || ''}`}>
+      <div className={`notion-md ${presenting ? 'notion-md-streaming' : ''} ${className || ''}`} data-stream-pending={reveal.pending ? '' : undefined}>
         {blocks.map((block, i) => (
           <MarkdownFragment
             key={i}
@@ -691,8 +699,8 @@ export const StreamingMarkdown: React.FC<StreamingMarkdownProps> = memo(
             onOpenPage={onOpenPage}
             onInsert={onInsert}
             wrapped
-            animateEnter={streaming}
-            disableCodeCollapse={streaming && i === blocks.length - 1}
+            defaultCodeExpanded
+            deferHighlight={presenting && i === blocks.length - 1}
           />
         ))}
       </div>
