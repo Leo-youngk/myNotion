@@ -1484,3 +1484,19 @@ html .bn-suggestion-menu {
   contain-intrinsic-size: auto 110px;
 }
 
+/*
+ * Desktop (>=768px) Notion-for-Windows/Mac layout: the sidebar owns search / tabs / quick actions
+ * (DesktopSidebar.tsx), so the lists drop the iPhone floating-capsule clearance and dock padding.
+ */
+@media (min-width: 768px) {
+  .notion-sidebar-list {
+    padding-top: 4px !important;
+    padding-bottom: 12px !important;
+    padding-inline: 8px;
+  }
+
+  /* Sidebar collapsed: leave room for the reopen button at the top-left of the page header. */
+  [data-sidebar='closed'] [data-ui-header] {
+    padding-left: 46px;
+  }
+}

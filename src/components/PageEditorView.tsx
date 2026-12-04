@@ -8,6 +8,7 @@ import {
   FilePlus,
   FolderInput,
   History,
+  Link2,
   Image as ImageIcon,
   Menu,
   MoreHorizontal,
@@ -55,6 +56,13 @@ const EMOJI_CHOICES = [
   '📄', '📝', '📖', '📚', '🌿', '🧘', '📐', '🌱', '🎙️', '📓',
   '🗂️', '🪶', '💡', '✦', '🧭', '📌', '⚡', '🎯', '🔖', '🛠️',
 ];
+
+function formatEditedDate(iso: string | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
 
 interface PageEditorViewProps {
   pageId: string;
@@ -485,7 +493,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               data-glass-press="subtle"
               onClick={handleBack}
               aria-label={`返回${parentLabel}`}
-              className="notion-press shrink-0 w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
+              className="md:hidden notion-press shrink-0 w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
             >
               <ChevronLeft className="w-[22px] h-[22px]" strokeWidth={1.95} />
             </button>
@@ -506,8 +514,31 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
 
           {/* Desktop breadcrumb */}
           <nav className="hidden sm:flex items-center gap-1 min-w-0 text-[14px] text-[#191919] dark:text-[#EBEBEB]" aria-label="页面路径">
-            {!hideBack && <span className="text-[#8F8E8A]">{parentLabel} /</span>}
-            <span className="truncate max-w-[280px] px-1 py-0.5 font-medium">
+            {(() => {
+              const crumbs: (Page | null)[] =
+                ancestors.length > 3 ? [ancestors[0], null, ancestors[ancestors.length - 1]] : ancestors;
+              return crumbs.map((a, i) =>
+                a ? (
+                  <React.Fragment key={a.id}>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPage(a.id)}
+                      className="shrink min-w-0 max-w-[200px] truncate px-1.5 h-6 rounded-md text-[#6F6E6B] dark:text-[#9B9A97] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                    >
+                      {a.icon ? `${a.icon} ` : ''}
+                      {a.title || '无标题'}
+                    </button>
+                    <span className="text-[#B4B3AF]" aria-hidden="true">/</span>
+                  </React.Fragment>
+                ) : (
+                  <React.Fragment key={`ellipsis-${i}`}>
+                    <span className="px-1.5 text-[#8F8E8A]">…</span>
+                    <span className="text-[#B4B3AF]" aria-hidden="true">/</span>
+                  </React.Fragment>
+                ),
+              );
+            })()}
+            <span className="truncate max-w-[320px] px-1.5 text-[#191919] dark:text-[#EBEBEB]">
               {page?.icon ? `${page.icon} ` : ''}
               {titleLabel}
             </span>
@@ -522,6 +553,12 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           >
             {saveState === 'saving' ? '同步中' : saveState === 'local' ? '已存本机' : !isOnline || saveState === 'offline' ? '离线' : ''}
           </span>
+
+          {page && (
+            <span className="hidden md:inline px-2 text-[13px] text-[#9B9A97] whitespace-nowrap">
+              上次编辑 {formatEditedDate(page.updatedAt)}
+            </span>
+          )}
 
           {/* Mobile editing controls: Undo / Redo / Done */}
           {isEditing ? (
@@ -582,6 +619,41 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           >
             <NotionAiAvatar size={18} />
             <span>问 AI</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={async () => {
+              const url = `${window.location.origin}/page/${encodeURIComponent(pageId)}`;
+              try {
+                if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+                await navigator.clipboard.writeText(url);
+                onNotify('已复制页面链接');
+              } catch {
+                onNotify('复制失败，请手动复制地址栏链接');
+              }
+            }}
+            aria-label="复制页面链接"
+            title="复制页面链接"
+            className="hidden md:flex notion-press w-8 h-8 rounded-lg items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+          >
+            <Link2 className="w-[17px] h-[17px]" strokeWidth={1.8} />
+          </button>
+
+          <button
+            type="button"
+            disabled={!page}
+            onClick={() => {
+              if (page) void handleMetaUpdate({ favorite: !page.favorite });
+            }}
+            aria-label={page?.favorite ? '取消收藏' : '收藏页面'}
+            title={page?.favorite ? '取消收藏' : '收藏页面'}
+            className="hidden md:flex notion-press w-8 h-8 rounded-lg items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] disabled:opacity-40"
+          >
+            <Star
+              className={`w-[17px] h-[17px] ${page?.favorite ? 'fill-amber-400 text-amber-400' : ''}`}
+              strokeWidth={1.8}
+            />
           </button>
 
           {!isEditing && (
@@ -703,7 +775,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         )}
 
         <div
-          className={`notion-page max-w-[760px] mx-auto px-6 sm:px-[54px] sm:pb-24 ${
+          className={`notion-page max-w-[760px] lg:max-w-[1096px] mx-auto px-6 sm:px-[54px] sm:pb-24 ${
             isEditing ? 'pb-[calc(var(--dock-bottom)+156px)]' : 'pb-[calc(var(--dock-bottom)+92px)]'
           }`}
         >

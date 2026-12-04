@@ -22,6 +22,7 @@ import { TopCapsuleNav, type MainTab } from './components/TopCapsuleNav';
 import { HomeView } from './components/HomeView';
 import { ChatsView } from './components/ChatsView';
 import { FloatingDock } from './components/FloatingDock';
+import { DesktopSidebarBottom, DesktopSidebarReopen, DesktopSidebarTop } from './components/DesktopSidebar';
 import { PageEditorView } from './components/PageEditorView';
 import { NotionAiAvatar } from './components/NotionIcons';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -157,6 +158,20 @@ export default function App() {
   const isOnline = useOnlineStatus();
   const isDesktop = useMediaQuery('(min-width: 768px)');
   const isWide = useMediaQuery('(min-width: 1180px)');
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    try {
+      return localStorage.getItem('notion_sidebar_open') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('notion_sidebar_open', sidebarOpen ? '1' : '0');
+    } catch {
+      /* storage disabled */
+    }
+  }, [sidebarOpen]);
   const isDesktopRef = useRef(isDesktop);
   isDesktopRef.current = isDesktop;
 
@@ -1342,6 +1357,7 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
         <div
+          data-sidebar={sidebarOpen ? 'open' : 'closed'}
           className="relative w-full flex overflow-hidden bg-black md:bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
           style={{ height: '100%' }}
         >
@@ -1349,10 +1365,20 @@ export default function App() {
           <motion.div
             inert={baseCovered}
             style={!isDesktop ? { x: baseX, scale: baseScale } : undefined}
-            className={`notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col overflow-hidden origin-top md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] ${
+            className={`notion-home-surface relative w-full md:w-[270px] shrink-0 h-full flex flex-col overflow-hidden origin-top md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] ${
               !isDesktop && (stack.length > 0 || exiting.length > 0) ? 'will-change-transform' : ''
-            } ${hasModalAboveBase ? 'rounded-t-[16px]' : ''}`}
+            } ${hasModalAboveBase ? 'rounded-t-[16px]' : ''} ${!sidebarOpen ? 'md:hidden' : ''}`}
           >
+            {isDesktop ? (
+              <DesktopSidebarTop
+                activeTab={activeTab}
+                onSelectTab={handleSelectTab}
+                onSearch={handleOpenSearch}
+                onNewPage={() => handleHomeCreatePage(null)}
+                onNewChat={() => handleStartNewChat()}
+                onToggleSidebar={() => setSidebarOpen(false)}
+              />
+            ) : (
             <TopCapsuleNav
               activeTab={activeTab}
               progress={tabProgress}
@@ -1363,6 +1389,7 @@ export default function App() {
               onScrubProgress={handleTabScrubProgress}
               onScrubEnd={handleTabScrubEnd}
             />
+            )}
 
             {/* Swipe left/right between Home & Chats (Video 00:03-00:05, 01:53-01:54) */}
             <div ref={pagerRef} className="notion-tab-pager relative flex-1 min-h-0">
@@ -1400,12 +1427,20 @@ export default function App() {
               </div>
             </div>
 
+            {isDesktop ? (
+              <DesktopSidebarBottom
+                userInitial={data?.user.initial || 'L'}
+                userName={data?.user.name || ''}
+                onOpenSettings={handleOpenSettings}
+              />
+            ) : (
             <FloatingDock
               composeLabel={activeTab === 'home' ? '新建页面' : '新建对话'}
               onSearch={handleOpenSearch}
               onAskAi={handleDockAskAi}
               onCompose={handleDockCompose}
             />
+            )}
 
             {!isDesktop && (
               <motion.div
@@ -1450,6 +1485,8 @@ export default function App() {
                 </MobileOverlayShell>
               );
             })}
+
+          {isDesktop && !sidebarOpen && <DesktopSidebarReopen onClick={() => setSidebarOpen(true)} />}
 
           <AnimatePresence>
             {!isOnline && (

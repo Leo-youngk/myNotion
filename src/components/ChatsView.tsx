@@ -137,7 +137,7 @@ export const ChatsView = memo(function ChatsView({
     <div
       ref={scrollRef}
       onScroll={onScroll}
-      className="notion-scroll flex-1 px-3 sm:px-4"
+      className="notion-scroll notion-sidebar-list flex-1 px-3 sm:px-4"
       style={{
         paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 6px) + 53px)',
         paddingBottom: 'calc(var(--dock-bottom) + 72px)',
