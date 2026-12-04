@@ -2014,6 +2014,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         open={showModelSheet}
         title="选择模型"
         autoFocusInput={false}
+        heightClass="h-[min(560px,85%)]"
         subtitle="只对这次对话生效"
         onClose={() => setShowModelSheet(false)}
       >

@@ -1,7 +1,7 @@
 import type { ModelOption, ProviderMetadata } from '../types/workspace';
 import { modelDisplayLabel, providerDisplayName, sortProvidersForDisplay } from './providerDisplay';
 
-const normalize = (text: string) => text.normalize('NFKC').toLocaleLowerCase().trim();
+const normalize = (text: string) => text.normalize('NFKC').toLowerCase().trim();
 const compact = (text: string) => text.replace(/[\s._/\-:]+/g, '');
 
 /** Build once per provider update; keystrokes only scan the prepared search strings. */
@@ -23,9 +23,9 @@ export function buildModelIndex(providers: readonly ProviderMetadata[], includeU
 }
 
 export function filterModelGroups(index: ReturnType<typeof buildModelIndex>, query: string) {
-  const tokens = normalize(query).split(/\s+/).filter(Boolean);
+  const tokens = normalize(query).split(/\s+/).filter(Boolean).map((text) => ({ text, compact: compact(text) }));
   return index.flatMap(({ provider, name, entries }) => {
-    const models = entries.filter((entry) => tokens.every((token) => entry.text.includes(token) || Boolean(compact(token)) && entry.compact.includes(compact(token))))
+    const models = entries.filter((entry) => tokens.every((token) => entry.text.includes(token.text) || Boolean(token.compact) && entry.compact.includes(token.compact)))
       .map((entry) => entry.model);
     return models.length ? [{ provider, name, models, total: entries.length }] : [];
   });
