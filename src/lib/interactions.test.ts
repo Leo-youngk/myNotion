@@ -257,7 +257,7 @@ test('stream completion preserves code DOM, expansion and user wrap choice', asy
   const target = new URL(`markdown-${process.pid}.mjs`, directory);
   const result = await build({ entryPoints: [new URL('../components/Markdown.tsx', import.meta.url).pathname], bundle: true, write: false, format: 'esm', platform: 'node', target: 'node22', loader: { '.css': 'empty' }, external: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'lucide-react', 'motion/react'], mainFields: ['module', 'main'], logLevel: 'silent' });
   await writeFile(target, result.outputFiles[0].contents);
-  const { StreamingMarkdown } = await import(pathToFileURL(target.pathname).href);
+  const { StreamingMarkdown, Markdown } = await import(pathToFileURL(target.pathname).href);
   const text = '```ts\n' + Array.from({ length: 30 }, (_, i) => `const value${i} = ${i};`).join('\n') + '\n```';
   const fixture = await renderSheets(React.createElement(StreamingMarkdown, { text, streaming: true }));
   try {
@@ -284,6 +284,16 @@ test('stream completion preserves code DOM, expansion and user wrap choice', asy
     assert.equal(fixture.host.textContent!.includes('"type"'), false);
     await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: '```mynotion-ui\n' + uiJson + '\n```\n\n完成', streaming: false })));
     assert.equal(fixture.host.querySelector('input'), field, 'later text preserves the same form DOM');
+    const quoted = '中世纪的农民活在**“任务导向”和“深度时间”**里。';
+    await act(async () => fixture.root.render(React.createElement(Markdown, { text: quoted })));
+    assert.equal(fixture.host.querySelector('strong')?.textContent, '“任务导向”和“深度时间”', 'historical replies use CJK-compatible emphasis');
+    assert.ok(!fixture.host.textContent!.includes('**'));
+    await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: quoted, streaming: true })));
+    const emphasis = fixture.host.querySelector('strong');
+    assert.ok(emphasis);
+    await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: quoted, streaming: false })));
+    assert.equal(fixture.host.querySelector('strong'), emphasis, 'stream completion keeps formatted DOM in place');
+
 
   } finally { await fixture.close(); await unlink(target); }
 });

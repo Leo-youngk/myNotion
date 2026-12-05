@@ -2,6 +2,7 @@ import React, { memo, lazy, Suspense, useCallback, useEffect, useMemo, useRef, u
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
@@ -50,8 +51,9 @@ interface StreamingMarkdownProps extends MarkdownProps {
   streaming?: boolean;
 }
 
-const REMARK_PLAIN = [remarkGfm];
-const REMARK_MATH = [remarkGfm, remarkMath];
+// Parse CJK quote/punctuation boundaries natively; do not rewrite or strip the source text.
+const REMARK_PLAIN = [remarkGfm, remarkCjkFriendly];
+const REMARK_MATH = [remarkGfm, remarkCjkFriendly, remarkMath];
 const REHYPE_PLAIN: readonly unknown[] = [];
 const REHYPE_CODE = [
   // Disable highlightAuto (detect: false) to eliminate O(35 grammars) CPU spikes & language flicker on unlabeled blocks.
