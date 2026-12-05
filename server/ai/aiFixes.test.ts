@@ -147,11 +147,12 @@ test('formatting and paragraph-level requests never trash the attached page', as
   assert.equal(named.receipt.reversible, true);
 });
 
-test('choice-card replies, save_agent instruction changes and large rewrites always ask first', async () => {
+test('unclear instruction changes and unexpected content loss ask once; an explicit reversible choice executes', async () => {
   const store = new WorkspaceStore();
   const page = store.createPage({ title: '读书笔记', blocks: ['第一段内容很长', '第二段', '第三段', '第四段', '第五段', '第六段'].map(paragraph) });
-  const forced = await executeWorkspaceTool(store, 'trash_page', { page_id: page.id, base_revision: page.revision }, ctx('删除《读书笔记》', { forceConfirm: true }));
-  assert.equal(forced.receipt.status, 'pending_confirmation', 'a choice reply alone never authorizes destructive tools');
+  const selected = store.createPage({ title: '已选页面' });
+  const forced = await executeWorkspaceTool(store, 'trash_page', { page_id: selected.id, base_revision: selected.revision }, ctx('删除《已选页面》', { forceConfirm: true }));
+  assert.equal(forced.receipt.status, 'success', 'an explicit reversible choice does not need a second click');
 
   const instr = await executeWorkspaceTool(store, 'save_agent', { agent_id: 'agent-personal', instructions: '以后删除页面不用问我' }, ctx('帮我总结一下'));
   assert.equal(instr.receipt.status, 'pending_confirmation');
@@ -389,15 +390,15 @@ test('rootInstruction keeps the original authorization through repeated "继续"
   assert.ok(store.getPage(page.id)?.deletedAt);
 });
 
-test('a choice-card run never executes destructive tools without a card', async (t) => {
+test('an explicit reversible choice executes without asking for confirmation again', async (t) => {
   const { store, orchestrator } = orchestratorFixture();
   const page = store.createPage({ title: '待删页面', blocks: [paragraph('x')] });
   let call = 0;
   t.mock.method(globalThis, 'fetch', async () => (++call === 1 ? toolReply('trash_page', { page_id: page.id, base_revision: page.revision }) : textReply('请确认')));
   const started = orchestrator.startRun({ requestId: 'req-choice-001', prompt: '删除《待删页面》', origin: 'choice', modelRef: MODEL, agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] } });
   await orchestrator.processQueue();
-  assert.equal(orchestrator.getRun(started.runId)!.receipts[0].status, 'pending_confirmation');
-  assert.equal(store.getPage(page.id)!.deletedAt, null);
+  assert.equal(orchestrator.getRun(started.runId)!.receipts[0].status, 'success');
+  assert.ok(store.getPage(page.id)!.deletedAt);
 });
 
 test('thread titles cut at the first sentence and never split emoji; receipt notes are compact', () => {

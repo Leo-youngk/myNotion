@@ -4,8 +4,15 @@ import { resolve } from 'node:path';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 
 const bundleRoot = resolve(process.argv[2] || '..');
-const fixtureModel = `export default {async fetch(request) {
+const fixtureModel = `let requests=0;export default {async fetch(request) {
+ if(new URL(request.url).pathname==='/stats')return Response.json({requests});
+ requests++;
  const body=await request.json();
+ if(body.messages?.some(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('ui-runtime'))){
+  const fence=String.fromCharCode(96).repeat(3);
+  const text=fence+'mynotion-ui\\n'+JSON.stringify({v:1,id:'runtime-plan',type:'plan',title:'运行时阅读计划',items:[{id:'t1',text:'读第一章'}]})+'\\n'+fence;
+  return new Response('data: '+JSON.stringify({choices:[{delta:{content:text}}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+ }
  const bookPrompt=body.messages?.findLast(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('book-runtime'));
  if(bookPrompt){
   if(body.messages.at(-1)?.role!=='tool'){
@@ -86,6 +93,26 @@ try {
   const thread = await call('/api/threads/' + run.threadId).then((r) => r.json() as Promise<any>);
   assert.equal(thread.latestRun.state, 'completed');
   assert.equal(thread.messages.at(-1).content, '已读取内部解析测试正文');
+  const uiStart = await call('/api/ai/runs', { requestId: 'local-ui-runtime', prompt: '做个阅读计划 ui-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash' }).then(r => r.json() as Promise<any>);
+  await call('/api/ai/runs/' + uiStart.runId + '/events').then(r => r.text());
+  const uiThread = await call('/api/threads/' + uiStart.threadId).then(r => r.json() as Promise<any>);
+  const uiMessage = uiThread.messages.at(-1);
+  assert.equal(uiMessage.status, 'complete'); assert.ok(uiMessage.content.includes('mynotion-ui'));
+  const model = await mf.getWorker('fixture-model');
+  const requestCount = () => model.fetch('https://fixture/stats').then(r => r.json() as Promise<any>).then(r => r.requests);
+  const beforeUiRequests = await requestCount();
+  const uiPayload = { messageId: uiMessage.id, cardId: 'runtime-plan', items: [{ id: 't1', text: '编辑后的章节', date: '2026-12-08' }] };
+  const uiSaved = await call('/api/ai/ui-action', uiPayload);
+  assert.equal(uiSaved.status, 200, await uiSaved.clone().text());
+  const uiReceipt = (await uiSaved.json() as any).receipt;
+  const uiDuplicate = await call('/api/ai/ui-action', uiPayload).then(r => r.json() as Promise<any>);
+  assert.equal(uiDuplicate.receipt.opId, uiReceipt.opId);
+  const uiPage = await call('/api/pages/' + uiReceipt.pageId).then(r => r.json() as Promise<any>);
+  assert.equal(uiPage.blocks[0].type, 'todo'); assert.equal(uiPage.blocks[0].content, '2026-12-08 · 编辑后的章节');
+  const uiReload = await call('/api/threads/' + uiStart.threadId).then(r => r.json() as Promise<any>);
+  assert.equal(uiReload.latestRun.receipts[0].uiCardId, 'runtime-plan');
+  assert.equal((await call('/api/ai/ui-action', { ...uiPayload, undo: true }).then(r => r.json() as Promise<any>)).receipt.status, 'cancelled');
+  assert.equal(await requestCount(), beforeUiRequests, 'save, retry and undo must not call the model');
   const beforeIcon = await call('/api/pages/' + created.id).then((r) => r.json() as Promise<any>);
   const iconStarted = await call('/api/ai/runs', {
     requestId: 'local-runtime-icon-request',
@@ -143,5 +170,5 @@ try {
     assert.equal((await call('/api/attachments/' + record.id + '/retry', {})).status, 200);
     assert.equal((await awaitAttachment(record.id)).parseStatus, 'failed');
   }
-  console.log('Workers runtime smoke passed: extensionless EPUB parsing/tool reading, empty-text rejection/retry, per-thread reasoning payload/persistence/validation, auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
+  console.log('Workers runtime smoke passed: generated UI save/dedup/undo/run hydration without model calls, extensionless EPUB parsing/tool reading, empty-text rejection/retry, per-thread reasoning payload/persistence/validation, auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
 } finally { await mf.dispose(); }

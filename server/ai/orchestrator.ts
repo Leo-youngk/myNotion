@@ -9,6 +9,7 @@ import { ProviderStreamError } from './sse';
 import { buildTimeLine, resolveTimeZone } from './clock';
 import { buildReceiptNote, buildWorkspaceOutline, deriveThreadTitle, renderPageForContext } from './context';
 import { isReasoningEffort, supportsReasoningEffort } from '../../src/lib/modelReasoning';
+import { uiReplyRulesForPrompt } from '../../src/lib/generatedUi';
 import { VersionCache } from '../cache';
 
 interface LiveRun {
@@ -283,7 +284,7 @@ export class AgentOrchestrator {
       const allowedTools = getAllowedToolNames(capabilityProfile);
       const now = new Date();
       const timeZone = resolveTimeZone(snapshot.timeZone);
-      const system = buildAgentSystemPrompt(agent, { now, timeZone });
+      const system = buildAgentSystemPrompt(agent, { now, timeZone }) + uiReplyRulesForPrompt(latest.content);
       const previous = snapshot.continuationOf ? this.getRun(snapshot.continuationOf) : null;
       const replacedRun = snapshot.regenerateOf ? this.store.listRuns().find((item) => item.assistantMessageId === snapshot.regenerateOf) : undefined;
       const images: ModelImage[] = [];

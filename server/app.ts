@@ -3,6 +3,7 @@
  * Cloudflare Durable Object (worker/index.ts), so iPhone PWA and local dev share one codebase.
  */
 import crypto from 'node:crypto';
+import { applyUiAction } from './ai/uiActions';
 import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type {
@@ -661,6 +662,11 @@ export function createApiApp(deps: AppDeps): Hono {
     });
     return result.receipt.status === 'success' ? c.json({ receipt: result.receipt }) : c.json({ error: result.receipt.summary }, 409);
   });
+  app.post('/api/ai/ui-action', async (c) => {
+    try { return c.json({ receipt: await applyUiAction(store, await readJsonWithLimit(c, 120000, '交互内容过大')) }); }
+    catch (error) { if (error instanceof WorkspacePersistenceError) throw error; return c.json({ error: errMessage(error, '保存失败') }, 400); }
+  });
+
   app.post('/api/ai/confirm', async (c) => {
     const body = await c.req.json<{ messageId?: string; opId?: string; approve?: boolean }>().catch(() => null);
     if (!body?.messageId || !body?.opId) return c.json({ error: '缺少确认参数' }, 400);

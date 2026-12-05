@@ -201,6 +201,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   // or UNRECOVERED failed WRITE operations. Read-only misses and transient retries that later succeeded
   // (e.g. revision-conflict auto-retry) stay inside the collapsible step trace cleanly.
   const writeOrConfirmReceipts = receipts.filter((r, idx) => {
+    if (r.uiCardId) return false;
     if (Boolean(r.choices?.options?.length) || r.status === 'pending_confirmation' || r.status === 'cancelled') {
       return true;
     }

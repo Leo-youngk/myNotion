@@ -120,6 +120,8 @@ export interface ToolChoicePrompt {
 }
 
 export interface ToolReceipt {
+  uiCardId?: string;
+  uiState?: { items: { id: string; text: string; date?: string }[]; pageIds: string[]; parentId: string };
   opId: string;
   toolName: string;
   status: 'success' | 'error' | 'pending_confirmation' | 'cancelled';

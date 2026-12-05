@@ -50,6 +50,8 @@ import {
 import { getAiAvatarMeta, setGlobalAiAvatar, type AiAvatarId } from '../lib/aiAvatar';
 import { AiAvatarPickerSheet } from './AiAvatarPicker';
 import { AiThinkingActivity } from './AiThinkingActivity';
+import { UiMessageContext } from '../lib/generatedUiContext';
+import { uiMessageAsMarkdown } from '../lib/generatedUi';
 import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
@@ -114,6 +116,8 @@ const UserMessage = memo(function UserMessage({ msg }: { msg: ChatMessage }) {
 });
 
 interface AssistantMessageProps {
+  pages: Page[];
+  onUiReceipt: (messageId: string, receipt: ToolReceipt) => void;
   msg: ChatMessage;
   activeToolName: string | null;
   elapsedMs?: number;
@@ -141,6 +145,7 @@ const isSettingsError = (message?: string | null) =>
 
 /** Memoized: while one reply streams, earlier replies (and their markdown) don't re-render. */
 const AssistantMessage = memo(function AssistantMessage({
+  pages, onUiReceipt,
   msg,
   activeToolName,
   elapsedMs,
@@ -160,6 +165,7 @@ const AssistantMessage = memo(function AssistantMessage({
   onInsert,
   onOpenSettings,
 }: AssistantMessageProps) {
+  const uiHost = useMemo(() => ({ messageId: msg.id, streaming: msg.status !== 'complete', pages, receipts: msg.toolReceipts || [], onReceipt: (receipt: ToolReceipt) => onUiReceipt(msg.id, receipt), onOpenPage }), [msg.id, msg.status, pages, msg.toolReceipts, onUiReceipt, onOpenPage]);
   const isMsgStreaming = msg.status === 'streaming';
   const confirm = (rec: ToolReceipt, approve: boolean) => onConfirmTool(msg.id, rec, approve);
   return (
@@ -180,12 +186,12 @@ const AssistantMessage = memo(function AssistantMessage({
 
       {(msg.content || isMsgStreaming) && (
         <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
-          <StreamingMarkdown
+          <UiMessageContext.Provider value={uiHost}><StreamingMarkdown
             streaming={isMsgStreaming}
             text={msg.content}
             onOpenPage={onOpenPage}
             onInsert={canInsert ? onInsert : undefined}
-          />
+          /></UiMessageContext.Provider>
         </div>
       )}
 
@@ -209,7 +215,7 @@ const AssistantMessage = memo(function AssistantMessage({
         <div className="flex items-center gap-1 -ml-1.5 text-[#9B9A97]">
           <button
             type="button"
-            onClick={() => onCopy(msg.content)}
+            onClick={() => onCopy(uiMessageAsMarkdown(msg.content))}
             aria-label="复制回复"
             title="复制"
             className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
@@ -230,7 +236,7 @@ const AssistantMessage = memo(function AssistantMessage({
           {canInsert && (
             <button
               type="button"
-              onClick={() => onInsert(msg.content)}
+              onClick={() => onInsert(uiMessageAsMarkdown(msg.content))}
               className="h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[12.5px] hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
             >
               <FileInput className="w-3.5 h-3.5" />
@@ -928,6 +934,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     reader.readAsDataURL(file);
   };
 
+  const onUiReceipt = useStableCallback((messageId: string, receipt: ToolReceipt) => {
+    setMessages(items => { const target = items.find(m => m.id === messageId); if (!target) return items; const next = items.map(m => m.id === messageId ? { ...m, toolReceipts: [...(m.toolReceipts || []).filter(r => r.opId !== receipt.opId && (!receipt.uiCardId || r.uiCardId !== receipt.uiCardId)), receipt] } : m); persistLiveThread(target.threadId, next); return next; });
+    onWorkspaceMutated();
+  });
+
   const presentReceipt = (receipt: ToolReceipt, allowNavigation: boolean) => {
     if (receipt.status !== 'success') return;
     if (receipt.workspaceChanged) onWorkspaceMutated();
@@ -1272,7 +1283,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const onConfirmTool = useStableCallback((messageId: string, receipt: ToolReceipt, approve: boolean) =>
     handleConfirmTool(messageId, receipt, approve)
   );
-  // A tapped choice card never authorizes destructive actions by itself (the server forces a confirmation card).
+  // The server resolves exact reversible targets; irreversible actions retain their confirmation card.
   const onSelectChoice = useStableCallback((reply: string) => handleSend(reply, undefined, { origin: 'choice' }));
   const onInsertMessage = useStableCallback((markdown: string) => void handleInsertIntoPage(markdown));
   const onOpenPageStable = useStableCallback((pageId: string) => onOpenPage(pageId));
@@ -1531,6 +1542,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               return (
                 <div key={msg.id} data-message-id={msg.id} className={presentedLiveIds.current.has(msg.id) ? undefined : 'notion-msg-item'}>
                   <AssistantMessage
+                    pages={pages}
+                    onUiReceipt={onUiReceipt}
                     msg={msg}
                     activeToolName={isMsgStreaming ? activeToolName : null}
                     elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}

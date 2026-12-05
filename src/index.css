@@ -1926,3 +1926,19 @@ html .bn-suggestion-menu {
   .notion-ai-activity > span { animation: none; transform: scaleY(.5); opacity: .7; }
   .notion-ai-activity > span:nth-child(2) { transform: scaleY(1); }
 }
+
+.notion-generated-ui { container-type: inline-size; }
+.notion-plan-row { display: grid; grid-template-columns: minmax(0,1fr) 24px; gap: 6px; }
+.notion-plan-row > input { grid-column: 1; }
+.notion-plan-row > button { grid-column: 2; grid-row: 1 / span 2; }
+.notion-comparison-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,220px),1fr)); gap: 8px; }
+@container (min-width: 420px) { .notion-plan-row { grid-template-columns: minmax(0,1fr) 150px 24px; } .notion-plan-row > input { grid-column: auto; } .notion-plan-row > button { grid-column: 3; grid-row: 1; } }
+.notion-ui-placeholder { min-height: 160px; padding: 20px 0; display: flex; flex-direction: column; gap: 14px; }
+.notion-ui-placeholder > span { width: 75%; height: 12px; border-radius: 8px; background: currentColor; opacity: .06; }
+.notion-ui-placeholder > span:nth-child(2) { width: 95%; }
+.notion-table-scroll { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+.notion-table-more-right { mask-image: linear-gradient(to right,#000 calc(100% - 18px),transparent); }
+.notion-table-more-left { mask-image: linear-gradient(to right,transparent,#000 18px); }
+.notion-table-more-left.notion-table-more-right { mask-image: linear-gradient(to right,transparent,#000 18px,#000 calc(100% - 18px),transparent); }
+.notion-ui-field { font-size: 16px; }
+@media (min-width: 640px) { .notion-ui-field { font-size: 14px; } }

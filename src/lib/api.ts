@@ -315,6 +315,8 @@ export const api = {
   cancelAiRun: (runId: string) =>
     requestJson<{ ok: boolean }>(`/api/ai/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
 
+  applyUiAction: (payload: { messageId: string; cardId: string; undo?: boolean; items?: { id: string; text: string; date?: string }[]; pageIds?: string[]; parentId?: string; revisions?: Record<string, number> }) => requestJson<{ receipt: ToolReceipt }>('/api/ai/ui-action', { method: 'POST', body: JSON.stringify(payload) }),
+
   undoToolOperation: (operationId: string) => requestJson<{ receipt: ToolReceipt }>('/api/ai/operations/undo', {
     method: 'POST', body: JSON.stringify({ operationId, requestId: generateUuid() }),
   }),
