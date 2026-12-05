@@ -25,3 +25,16 @@ export function validateAttachmentBytes(data: Uint8Array, mimeType: string) {
   if (mimeType === 'image/webp' && (Buffer.from(data.subarray(0, 4)).toString('ascii') !== 'RIFF' || Buffer.from(data.subarray(8, 12)).toString('ascii') !== 'WEBP')) throw new Error('文件内容与 WebP 类型不符');
 }
 
+
+export function hasReadableAttachmentText(text: unknown): text is string {
+  return typeof text === 'string' && /[^\s\u200B-\u200D\uFEFF]/u.test(text);
+}
+
+export function requireReadableAttachmentText(text: unknown, mimeType: string): string {
+  if (!hasReadableAttachmentText(text)) {
+    throw new Error(mimeType === typeByExtension.epub
+      ? 'EPUB 没有可提取的文字正文，纯图片书籍需要 OCR；请换用带文字的版本'
+      : '文件没有可提取的文字正文，请检查文件内容或换用带文字的版本');
+  }
+  return text;
+}

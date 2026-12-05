@@ -3,7 +3,7 @@ import type { AttachmentRecord } from '../../src/types/workspace';
 import type { BlobStorage } from '../app';
 import type { WorkspaceStore } from '../db/store';
 import type { WorkspaceDatabase } from '../db/seed';
-import { attachmentMime, validateAttachmentBytes } from './types';
+import { attachmentMime, hasReadableAttachmentText, requireReadableAttachmentText, validateAttachmentBytes } from './types';
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export type AttachmentParser = (bytes: Uint8Array, mimeType: string) => Promise<string>;
@@ -16,7 +16,9 @@ export class AttachmentService {
   constructor(private readonly store: WorkspaceStore, private readonly blobs: BlobStorage, private readonly parser: AttachmentParser) {
     // Recover from prior isolate OOM/restart during parsing so a poison-pill file never crash-loops the DO.
     for (const item of store.listAttachments()) {
-      if (item.parseStatus === 'parsing') {
+      if (item.parseStatus === 'ready' && !hasReadableAttachmentText(item.extractedText)) {
+        store.saveAttachmentRecord({ ...item, extractedText: undefined, parseStatus: 'failed', parseError: '文件没有可提取的文字正文，纯图片书籍需要 OCR；请换用带文字的版本' });
+      } else if (item.parseStatus === 'parsing') {
         store.saveAttachmentRecord({
           ...item,
           parseStatus: 'failed',
@@ -100,7 +102,7 @@ export class AttachmentService {
   retry(id: string) {
     const current = this.store.getAttachment(id);
     if (!current || current.parseStatus === 'vision') throw new Error('附件无法进行文本解析');
-    return this.store.saveAttachmentRecord({ ...current, parseStatus: 'uploaded', parseError: undefined });
+    return this.store.saveAttachmentRecord({ ...current, extractedText: undefined, parseStatus: 'uploaded', parseError: undefined });
   }
 
   private isPending(record: AttachmentRecord) {
@@ -115,7 +117,7 @@ export class AttachmentService {
         this.store.saveAttachmentRecord({ ...attachment, parseStatus: 'parsing' });
         const bytes = await this.blobs.get(attachment.storagePath);
         if (!bytes) throw new Error('附件原文件不存在');
-        const text = await this.parser(bytes, attachment.mimeType);
+        const text = requireReadableAttachmentText(await this.parser(bytes, attachment.mimeType), attachment.mimeType);
         const latest = this.store.getAttachment(attachment.id);
         if (latest && latest.storagePath === attachment.storagePath) {
           this.store.saveAttachmentRecord({ ...latest, extractedText: text, parseStatus: 'ready', parseError: undefined });

@@ -4,7 +4,7 @@ import { parse, type DefaultTreeAdapterTypes } from 'parse5';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { posix } from 'node:path';
 
-import { typeByExtension } from './types';
+import { hasReadableAttachmentText, requireReadableAttachmentText, typeByExtension } from './types';
 export { attachmentMime, validateAttachmentBytes } from './types';
 
 const MAX_EXTRACTED_TEXT_CHARS = 1_500_000;
@@ -23,12 +23,11 @@ function decode(data: Uint8Array): string {
   }
 }
 
-function zipEntries(data: Uint8Array, accepts: (path: string) => boolean): Record<string, Uint8Array> {
-  let total = 0;
+function zipEntries(data: Uint8Array, accepts: (path: string) => boolean, budget = { total: 0 }): Record<string, Uint8Array> {
   return unzipSync(data, { filter(entry) {
     if (!accepts(entry.name)) return false;
-    total += entry.originalSize;
-    if (entry.originalSize > 6_000_000 || total > 12_000_000) throw new Error('解压后的正文超过 12 MB 上限');
+    budget.total += entry.originalSize;
+    if (entry.originalSize > 6_000_000 || budget.total > 12_000_000) throw new Error('解压后的正文超过 12 MB 上限');
     return true;
   } });
 }
@@ -40,12 +39,13 @@ function markdown(node: HtmlNode, depth = 0): string {
   if (!('childNodes' in node)) return '';
   const tag = 'tagName' in node ? node.tagName : '';
   if (['head', 'script', 'style', 'iframe', 'template', 'svg'].includes(tag)) return '';
+  if (tag === 'br') return '\n';
   const inner = node.childNodes.map((child) => markdown(child, depth + 1)).join('');
+  if (!hasReadableAttachmentText(inner)) return '';
   if (/^h[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + inner.trim() + '\n\n';
   if (tag === 'p' || tag === 'section' || tag === 'article' || tag === 'div') return '\n\n' + inner.trim() + '\n\n';
   if (tag === 'li') return '\n- ' + inner.trim();
   if (tag === 'blockquote') return '\n> ' + inner.trim().replace(/\n/g, '\n> ') + '\n';
-  if (tag === 'br') return '\n';
   if (tag === 'strong' || tag === 'b') return '**' + inner + '**';
   if (tag === 'em' || tag === 'i') return '*' + inner + '*';
   if (tag === 'pre') return '\n\n~~~\n' + inner.trimEnd() + '\n~~~\n\n';
@@ -68,24 +68,34 @@ function safeDecodeUri(raw: string): string {
 }
 
 function epub(data: Uint8Array): string {
-  const entries = zipEntries(data, (name) => /\.(xml|opf|xhtml|html|htm)$/i.test(name));
+  // EPUB declares its content in container/manifest/spine; filenames need no extension.
+  // Extract just those entries, keeping one shared decompression budget across the passes.
+  const budget = { total: 0 };
+  const entries = zipEntries(data, (name) => name === 'META-INF/container.xml', budget);
   const container = Object.hasOwn(entries, 'META-INF/container.xml') ? entries['META-INF/container.xml'] : undefined;
   if (!container) throw new Error('EPUB 容器缺少目录描述');
   const description = xml.parse(decode(container));
   const root = list(description.container?.rootfiles?.rootfile)[0] as Record<string, string> | undefined;
   const packagePath = root?.['@_full-path']?.trim();
-  if (!packagePath || !Object.hasOwn(entries, packagePath)) throw new Error('EPUB 缺少书籍包描述');
+  if (!packagePath) throw new Error('EPUB 缺少书籍包描述');
+  Object.assign(entries, zipEntries(data, (name) => name === packagePath, budget));
+  if (!Object.hasOwn(entries, packagePath)) throw new Error('EPUB 缺少书籍包描述');
   const book = xml.parse(decode(entries[packagePath])).package;
   const manifest = new Map(list<Record<string, string>>(book?.manifest?.item).map((item) => [item['@_id'], { href: item['@_href'], mediaType: item['@_media-type'] || '' }]));
   const spine = list<Record<string, string>>(book?.spine?.itemref);
   if (!spine.length) throw new Error('EPUB 缺少阅读顺序');
-  const sections = spine.map((ref) => {
+  const chapterPaths = spine.map((ref) => {
     const item = manifest.get(ref['@_idref']);
     if (!item?.href) throw new Error('EPUB 章节引用无效');
     const cleanHref = safeDecodeUri(item.href.split('#')[0]);
     const path = posix.normalize(posix.join(posix.dirname(packagePath), cleanHref));
     // Skip non-HTML spine items (e.g. SVG/image covers) instead of failing the entire book.
     if (!/\.(xhtml|html|htm|xml)$/i.test(path) && !item.mediaType.includes('html')) return '';
+    return path;
+  }).filter(Boolean);
+  const needed = new Set(chapterPaths);
+  Object.assign(entries, zipEntries(data, (name) => needed.has(name), budget));
+  const sections = chapterPaths.map((path) => {
     if (!Object.hasOwn(entries, path)) throw new Error('EPUB 缺少章节文件：' + path);
     return clean(markdown(parse(decode(entries[path]))));
   });
@@ -127,7 +137,7 @@ function capExtractedText(text: string): string {
   return text.slice(0, MAX_EXTRACTED_TEXT_CHARS) + '\n\n…（正文过长，已自动截断至 150 万字符）';
 }
 
-export async function parseAttachment(data: Uint8Array, mimeType: string): Promise<string> {
+async function extractAttachment(data: Uint8Array, mimeType: string): Promise<string> {
   if (mimeType === typeByExtension.pdf) {
     const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     const doc = await getDocumentProxy(view, { useSystemFonts: false });
@@ -147,4 +157,8 @@ export async function parseAttachment(data: Uint8Array, mimeType: string): Promi
   if (mimeType === 'text/html') return capExtractedText(clean(markdown(parse(decode(data)))));
   if (mimeType.startsWith('text/') || mimeType === 'application/json') return capExtractedText(decode(data));
   throw new Error('此类型没有可提取的正文');
+}
+
+export async function parseAttachment(data: Uint8Array, mimeType: string): Promise<string> {
+  return requireReadableAttachmentText(await extractAttachment(data, mimeType), mimeType);
 }
