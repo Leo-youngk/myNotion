@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
+import { zipSync, strToU8 } from 'fflate';
 import { resolve } from 'node:path';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 
 const bundleRoot = resolve(process.argv[2] || '..');
 const fixtureModel = `export default {async fetch(request) {
  const body=await request.json();
+ const bookPrompt=body.messages?.findLast(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('book-runtime'));
+ if(bookPrompt){
+  if(body.messages.at(-1)?.role!=='tool'){
+   const target=/book-runtime id=(\\S+)/.exec(bookPrompt.content);
+   const tool={index:0,id:'book-read-call',function:{name:'read_attachment',arguments:JSON.stringify({attachment_id:target[1],offset:0,limit:50000})}};
+   return new Response('data: '+JSON.stringify({choices:[{delta:{tool_calls:[tool]}}]})+'\\n\\ndata: '+JSON.stringify({choices:[{finish_reason:'tool_calls'}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+  }
+  const result=JSON.parse(body.messages.at(-1).content);
+  if(!result.text?.includes('书籍正文终点')||result.next_offset!==null)return new Response('book text incomplete',{status:400});
+  return new Response('data: '+JSON.stringify({choices:[{delta:{content:'已读取书籍正文终点'}}]})+'\\n\\ndata: '+JSON.stringify({choices:[{finish_reason:'stop'}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+ }
+
  const iconPrompt=body.messages?.findLast(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('vector-icon-runtime'));
  if(iconPrompt&&body.messages.at(-1)?.role!=='tool'){
   if(!JSON.stringify(body.tools).includes('小幽灵=ghost'))return new Response('icon catalog missing',{status:500});
@@ -103,5 +116,32 @@ try {
   assert.ok((await call('/api/ai/runs/' + inheritedRun.runId + '/events').then((r) => r.text())).includes('强度：low'));
   assert.equal((await call('/api/ai/runs', { requestId: 'local-invalid-effort', prompt: 'effort-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash', reasoningEffort: 'medium' })).status, 400);
   assert.equal((await call('/api/ai/runs', { requestId: 'local-null-effort', prompt: 'effort-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash', reasoningEffort: null })).status, 400);
-  console.log('Workers runtime smoke passed: per-thread reasoning payload/persistence/validation, auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
+  const makeBook = (body: string) => zipSync({
+    'META-INF/container.xml': strToU8('<container><rootfiles><rootfile full-path="OPS/package"/></rootfiles></container>'),
+    'OPS/package': strToU8('<package><manifest><item id="c" href="chapter" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>'),
+    'OPS/chapter': strToU8('<html><body>' + body + '</body></html>'),
+  });
+  const awaitAttachment = async (id: string) => {
+    for (let i = 0; i < 200; i++) {
+      const meta = await call('/api/attachments/' + id + '/status').then((r) => r.json() as Promise<any>);
+      if (meta.parseStatus === 'ready' || meta.parseStatus === 'failed') return meta;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error('Book parsing did not finish');
+  };
+  const repairedBook = await call('/api/attachments', { fileName: 'runtime-book.epub', mimeType: 'application/epub+zip', base64Data: Buffer.from(makeBook('<h1>测试书</h1><p>书籍正文起点</p><p>书籍正文终点</p>')).toString('base64') }).then((r) => r.json() as Promise<any>);
+  assert.equal((await awaitAttachment(repairedBook.id)).parseStatus, 'ready');
+  const bookStarted = await call('/api/ai/runs', { requestId: 'local-runtime-book-request', prompt: 'book-runtime id=' + repairedBook.id, modelRef: 'opencode_go:deepseek-v4.1-flash', attachments: [{ id: repairedBook.id, name: repairedBook.fileName, mimeType: repairedBook.mimeType, size: repairedBook.size }] });
+  assert.equal(bookStarted.status, 201);
+  const bookRun = await bookStarted.json() as any;
+  assert.ok((await call('/api/ai/runs/' + bookRun.runId + '/events').then((r) => r.text())).includes('已读取书籍正文终点'));
+  for (const [name, bytes] of [['image-only.epub', makeBook('<div><img src="cover.jpg"/></div>')], ['empty.txt', strToU8('  \n\t')]] as const) {
+    const record = await call('/api/attachments', { fileName: name, mimeType: '', base64Data: Buffer.from(bytes).toString('base64') }).then((r) => r.json() as Promise<any>);
+    const status = await awaitAttachment(record.id);
+    assert.equal(status.parseStatus, 'failed');
+    assert.match(status.parseError, /没有可提取.*文字正文/);
+    assert.equal((await call('/api/attachments/' + record.id + '/retry', {})).status, 200);
+    assert.equal((await awaitAttachment(record.id)).parseStatus, 'failed');
+  }
+  console.log('Workers runtime smoke passed: extensionless EPUB parsing/tool reading, empty-text rejection/retry, per-thread reasoning payload/persistence/validation, auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
 } finally { await mf.dispose(); }

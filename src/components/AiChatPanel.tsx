@@ -1724,7 +1724,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && (
                     <span aria-label="附件解析中" title="解析中，完成后才能发送">解析中…</span>
                   )}
-                  {att.parseStatus === 'failed' && (
+                  {att.parseStatus === 'failed' && <>
+                    <button type="button" className="shrink-0 text-amber-700 dark:text-amber-300" aria-label={`查看 ${att.name} 解析失败原因`}
+                      onClick={() => onNotify(att.parseError || '没有提取到正文，请换用带文字的文件')}>解析失败</button>
                     <button
                       type="button"
                       aria-label="重试附件解析"
@@ -1743,7 +1745,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     >
                       <RefreshCw className="w-3 h-3" />
                     </button>
-                  )}
+                  </>}
                   <button
                     type="button"
                     onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
