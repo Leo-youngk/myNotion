@@ -171,6 +171,10 @@ export function stabilizeStreamingMarkdown(text: string): string {
 
   let openCodeTicks = 0;
   let boldOpen = false;
+  let boldStart = -1;
+  let singlesInBold = 0;
+  let singleStars = 0;
+  let lastSingleStar = -1;
   let strikeOpen = false;
 
   for (let i = 0; i < tail.length; i++) {
@@ -194,8 +198,14 @@ export function stabilizeStreamingMarkdown(text: string): string {
 
     if (ch === '*' && tail[i + 1] === '*') {
       boldOpen = !boldOpen;
+      if (boldOpen) { boldStart = i; singlesInBold = 0; }
       i += 1;
       continue;
+    }
+    if (ch === '*') {
+      singleStars += 1;
+      lastSingleStar = i;
+      if (boldOpen) singlesInBold += 1;
     }
     if (ch === '~' && tail[i + 1] === '~') {
       strikeOpen = !strikeOpen;
@@ -209,7 +219,13 @@ export function stabilizeStreamingMarkdown(text: string): string {
     if (!tail.endsWith('`')) tail += '`'.repeat(openCodeTicks);
   } else {
     if (strikeOpen && !/~~\s*$/.test(tail)) tail += '~~';
-    if (boldOpen && !/\*\*\s*$/.test(tail)) tail += '**';
+    if (boldOpen) {
+      if (boldStart + 2 === tail.length) tail = tail.slice(0, boldStart); // An opener without text waits for its content.
+      else if (lastSingleStar === tail.length - 1 && singlesInBold === 1) tail += '*'; // Half of the closing ** has arrived.
+      else if (!/\*\*\s*$/.test(tail)) tail += '**';
+    } else if (singleStars % 2 === 1 && lastSingleStar === tail.length - 1) {
+      tail = tail.slice(0, -1); // Hold a lone opening * until the next token, without changing the stored reply.
+    }
   }
 
   return head + tail;
