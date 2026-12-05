@@ -10,7 +10,7 @@ import type { AttachmentService } from '../files/attachments';
 import type { WorkspaceDatabase } from '../db/seed';
 import { getAllowedToolNames } from './agentProfiles';
 import { resolveModelRef } from './providers';
-import { authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
+import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
 
 /** Pending confirmation cards expire after this long (or once a newer run starts in the thread). */
@@ -111,9 +111,9 @@ export const workspaceTools = [
   declare('update_page', '修改页面名称、父页面、封面、图标或收藏状态。仅填写需要改变的字段。', object(metadata, ['page_id', 'base_revision']), 'write'),
   declare('move_page', '移动页面或调整页面元数据。空 parent_id 表示根页面。', object(metadata, ['page_id', 'base_revision']), 'write'),
   declare('reorganize_pages', '在一个事务中移动多个页面。按需设置父页面和读取时的版本。', object({ moves: array(object({ page_id: id, parent_id: metadata.parent_id, base_revision: revision }, ['page_id', 'parent_id', 'base_revision'])) }, ['moves']), 'write'),
-  declare('patch_blocks', '按版本执行块插入、编辑、删除、重排和嵌套移动。只修改相关块，保留其余格式。insert 可用 block 或 blocks（按顺序插入，支持 children 嵌套），返回 inserted_blocks（新块 ID）。大幅删减内容的 replace_all / delete 需要用户确认。', object({ page_id: id, base_revision: revision, summary: string('写入摘要'), operations: array(blockOperation) }, ['page_id', 'base_revision', 'operations']), 'write'),
+  declare('patch_blocks', '按版本执行块插入、编辑、删除、重排和嵌套移动。只修改相关块，保留其余格式。insert 可用 block 或 blocks（按顺序插入，支持 children 嵌套），返回 inserted_blocks（新块 ID）。用户明确要求重写或删减时直接执行；未授权的大幅内容丢失需要确认。', object({ page_id: id, base_revision: revision, summary: string('写入摘要'), operations: array(blockOperation) }, ['page_id', 'base_revision', 'operations']), 'write'),
   declare('trash_page', '把页面移入回收站（可恢复）。指代不明确时系统会让用户点卡片确认。', object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision']), 'trash'),
-  declare('batch_trash_pages', '事务内将多个确定的页面移入回收站；超过 3 个页面时需要用户确认。', object({ targets: array(object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision'])) }, ['targets']), 'trash'),
+  declare('batch_trash_pages', '事务内将多个确定的页面移入回收站；明确指定目标时直接执行。', object({ targets: array(object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision'])) }, ['targets']), 'trash'),
   declare('permanently_delete_page', '执行用户明确要求的永久删除（不可恢复，总是需要用户确认）。普通删除使用 trash_page。', object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision']), 'permanent'),
   declare('empty_trash', '仅在用户要求清空回收站时调用（不可恢复，总是需要用户确认）。', object({}), 'empty_trash'),
   declare('restore_page', '从回收站恢复指定页面。', object({ page_id: id }, ['page_id']), 'restore'),
@@ -477,13 +477,13 @@ function isMajorContentLoss(page: PageWithBlocks, operations: BlockOperation[]):
   return kept.length < before.length * 0.5 || textVolume(kept) < textVolume(before) * 0.5;
 }
 
-/** Trash targets named only by pronoun/wildcard, or more than 3 pages, need a confirmation card. */
+/** Unresolved targets need one confirmation; named pages and the sole selected page execute directly. */
 function trashGate(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): ConfirmationGate | null {
   const scope = context.scope ?? { mode: 'workspace', pageIds: [] };
   const prompt = context.userInstruction;
   const inputs = name === 'trash_page' ? [args] : records(args.targets);
   if (!inputs.length) throw new Error('缺少要移入回收站的页面');
-  let needsConfirmation = inputs.length > 3;
+  let needsConfirmation = false;
   for (const input of inputs) {
     const page = requirePage(store, value(input, 'page_id'), false);
     if (page.revision !== revisionOf(input)) throw new RevisionConflictError(page);
@@ -498,7 +498,7 @@ function trashGate(store: WorkspaceStore, name: string, args: Arguments, context
       if (!shouldOfferConfirmation('trash', prompt)) throw new Error('请识别用户明确指定的删除目标');
       needsConfirmation = true;
     } else if (match === 'implicit') {
-      needsConfirmation = true;
+      needsConfirmation ||= !(scope.pageIds.length === 1 && scope.pageIds[0] === page.id && /这篇|这个页面|当前|选中|this|current|selected/i.test(prompt));
     }
   }
   return needsConfirmation ? { summary: buildConfirmationSummary(store, name, args) } : null;
@@ -529,7 +529,7 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     }
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
-      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim()) {
+      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim() && !explicitlyChangesAgentInstructions(context.userInstruction)) {
         return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
@@ -538,7 +538,7 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
       const page = requirePage(store, value(args, 'page_id'));
       if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
       const ctx = createSpecContext(() => 'blk-' + crypto.randomUUID(), page.blocks.map((item) => item.id));
-      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks))) {
+      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks)) && !explicitlyRequestsMajorRewrite(context.userInstruction)) {
         return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
@@ -546,7 +546,7 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     default:
       break;
   }
-  if (context.forceConfirm && isDestructiveIntent(intent)) {
+  if (context.forceConfirm && intent !== 'trash' && isDestructiveIntent(intent)) {
     validatePendingConfirmationTarget(store, name, args);
     return { summary: buildConfirmationSummary(store, name, args) };
   }
@@ -677,13 +677,14 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     }
     case 'reorganize_pages': {
       const changes = records(args.moves);
+      if (new Set(changes.map(move => move.page_id)).size !== changes.length) throw new Error('页面不能重复移动');
       const baseline = changes.map((move) => {
         const page = requirePage(store, value(move, 'page_id'));
         if (page.revision !== revisionOf(move)) throw new RevisionConflictError(page);
         return page;
       });
       const pages = changes.map((move, index) => store.updatePageMetadata(baseline[index].id, { parentId: typeof move.parent_id === 'string' ? move.parent_id || null : null, actor: 'ai' }));
-      return success('已移动 ' + pages.length + ' 个页面', { pages: pages.map((page) => page.id) });
+      return success('已移动 ' + pages.length + ' 个页面', { pages: pages.map((page) => page.id), undo_moves: baseline.map(page => ({ page_id: page.id, parent_id: page.parentId, revision: store.getPage(page.id)!.revision })) });
     }
     case 'patch_blocks': {
       const pageId = value(args, 'page_id');
@@ -772,6 +773,12 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         const targets = ids(modelOutput.page_ids);
         targets.forEach((id) => store.restorePage(id));
         return success('已恢复回收站页面', { page_ids: targets });
+      }
+      if (receipt.toolName === 'reorganize_pages') {
+        const moves = records(modelOutput.undo_moves);
+        moves.forEach(move => { if (requirePage(store, value(move, 'page_id')).revision !== Number(move.revision)) throw new Error('页面已有后续修改，无法撤销分组'); });
+        moves.slice().reverse().forEach(move => store.updatePageMetadata(value(move, 'page_id'), { parentId: typeof move.parent_id === 'string' ? move.parent_id : null, actor: 'ai' }));
+        return success('已撤销页面分组', { page_ids: moves.map(move => move.page_id) });
       }
       const page = requirePage(store, receipt.pageId || '');
       if (page.revision !== receipt.revision) throw new Error('页面已有后续修改，请选择具体历史版本恢复');
@@ -961,7 +968,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
   }
 }
 
-const reversible = new Set(['create_page', 'duplicate_page', 'trash_page', 'batch_trash_pages', 'patch_blocks', 'insert_attachment', 'move_page', 'update_page', 'restore_page_revision']);
+const reversible = new Set(['reorganize_pages', 'create_page', 'duplicate_page', 'trash_page', 'batch_trash_pages', 'patch_blocks', 'insert_attachment', 'move_page', 'update_page', 'restore_page_revision']);
 
 function validatePendingConfirmationTarget(store: WorkspaceStore, name: string, args: Arguments): void {
   if (name === 'trash_page') {

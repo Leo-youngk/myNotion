@@ -162,3 +162,11 @@ export function targetsContentInsidePage(prompt: string): boolean {
   return BLOCK_LEVEL_UNIT.test(normalized) && !PAGE_NOUN.test(normalized.replace(/这篇笔记里|页面里|笔记里|文档里|页面中|笔记中/g, ''));
 }
 
+
+/** Explicit rewriting/shrinking is already authorization for a reversible edit. */
+export function explicitlyRequestsMajorRewrite(prompt: string): boolean {
+  return directClauses(prompt).some(clause => /重写|重新写|改写|浓缩|精简(?:成|为|到)|缩写|清空(?:正文|内容)|删除.{0,12}(?:段|句|正文)|删掉.{0,12}(?:段|句|正文)|\b(rewrite|condense|shorten)\b/i.test(clause));
+}
+export function explicitlyChangesAgentInstructions(prompt: string): boolean {
+  return directClauses(prompt).some(clause => /助手|代理|agent/i.test(clause) && /指令|提示词|instructions?|prompt/i.test(clause) && /修改|更新|改成|设置|换成|\b(change|update|set|edit)\b/i.test(clause));
+}

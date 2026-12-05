@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -21,6 +21,9 @@ import {
   X,
 } from 'lucide-react';
 import { sanitizeHref } from '../lib/workspaceLogic';
+import { UiStreamingContext } from '../lib/generatedUiContext';
+import { ResponsiveTable } from './ResponsiveTable';
+const GeneratedUi = lazy(() => import('./GeneratedUi'));
 import { StreamingMarkdownBlocks } from '../lib/markdownBlocks';
 import { useSmoothStreamingText } from '../hooks/useSmoothStreamingText';
 import {
@@ -28,7 +31,6 @@ import {
   parseCalloutHeader,
   selectMarkdownPluginTier,
   stabilizeStreamingMarkdown,
-  tableRowsToTsv,
   type CalloutKind,
   type MarkdownPluginTier,
 } from '../lib/markdownEnhance';
@@ -297,6 +299,8 @@ const MarkdownCodeBlock: React.FC<{
     onInsert(`\`\`\`${fenceLang}\n${rawCode}\n\`\`\``);
   }, [onInsert, rawLang, rawCode]);
 
+  if (rawLang === 'mynotion-ui') return <Suspense fallback={<div className="notion-ui-placeholder" aria-label="正在载入交互内容" />}><GeneratedUi raw={rawCode} /></Suspense>;
+
   return (
     <div className="notion-code-card group/code my-3 rounded-[11px] border border-black/[0.075] dark:border-white/[0.085] bg-[#F7F6F3] dark:bg-[#222220] overflow-hidden">
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-black/[0.055] dark:border-white/[0.065] bg-black/[0.02] dark:bg-white/[0.025]">
@@ -390,52 +394,6 @@ const MarkdownCodeBlock: React.FC<{
           )}
         </button>
       )}
-    </div>
-  );
-});
-
-const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = memo(function MarkdownTableCard({ children }) {
-  const tableRef = useRef<HTMLTableElement | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  const handleCopyTable = useCallback(() => {
-    const table = tableRef.current;
-    if (!table) return;
-    const rows = Array.from(table.querySelectorAll('tr')).map((tr) =>
-      Array.from(tr.querySelectorAll('th, td')).map((cell) => cell.textContent || '')
-    );
-    const tsv = tableRowsToTsv(rows);
-    void copyText(tsv).then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    });
-  }, []);
-
-  return (
-    <div className="notion-table-card my-3 rounded-[11px] border border-black/[0.08] dark:border-white/[0.09] bg-[#FFFFFF] dark:bg-[#1E1E1D] overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-black/[0.055] dark:border-white/[0.065] bg-[#F9F9F8] dark:bg-white/[0.025]">
-        <span className="text-[12px] font-medium text-[#787774] dark:text-[#9B9A97] select-none">数据表格</span>
-        <button
-          type="button"
-          data-glass-press="subtle"
-          onClick={handleCopyTable}
-          aria-label="复制表格内容"
-          className={`h-6 px-2 rounded-md inline-flex items-center gap-1 text-[12px] transition-colors ${
-            copied
-              ? 'text-[#2E7D52] dark:text-[#66C28F]'
-              : 'text-[#787774] dark:text-[#9B9A97] hover:bg-black/[0.055] dark:hover:bg-white/[0.08] hover:text-[#191919] dark:hover:text-[#EBEBEB]'
-          }`}
-        >
-          {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copied ? '已复制' : '复制表格'}</span>
-        </button>
-      </div>
-      <div className="overflow-x-auto [-webkit-overflow-scrolling:touch]">
-        <table ref={tableRef} className="notion-md-table w-full border-collapse text-[14px] leading-[1.55] tabular-nums">
-          {children}
-        </table>
-      </div>
     </div>
   );
 });
@@ -595,7 +553,7 @@ function useMarkdownComponents(
           {children}
         </MarkdownCodeBlock>
       ),
-      table: ({ children }) => <MarkdownTableCard>{children}</MarkdownTableCard>,
+      table: ({ children }) => <ResponsiveTable>{children}</ResponsiveTable>,
       blockquote: ({ children }) => <MarkdownBlockquote>{children}</MarkdownBlockquote>,
       img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
       input: ({ checked, type }) => {
@@ -644,6 +602,7 @@ const MarkdownFragment = memo(function MarkdownFragment({
   const processed = useMemo(() => preprocess(text), [text]);
   const tier = selectMarkdownPluginTier(processed);
   const content = (
+    <UiStreamingContext.Provider value={deferHighlight}>
     <ReactMarkdown
       remarkPlugins={REMARK_BY_TIER[tier]}
       rehypePlugins={(deferHighlight ? (tier === 'math' || tier === 'full' ? REHYPE_MATH : REHYPE_PLAIN) : REHYPE_BY_TIER[tier]) as unknown as React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']}
@@ -652,6 +611,7 @@ const MarkdownFragment = memo(function MarkdownFragment({
     >
       {processed}
     </ReactMarkdown>
+    </UiStreamingContext.Provider>
   );
   if (wrapped) {
     return (

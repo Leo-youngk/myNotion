@@ -275,6 +275,16 @@ test('stream completion preserves code DOM, expansion and user wrap choice', asy
     await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: text + '\n\n完成', streaming: false })));
     assert.equal(fixture.host.querySelector('pre'), pre);
     assert.ok(pre.className.includes('max-h-'), 'manual collapse is retained on later updates');
+    const uiJson = JSON.stringify({ v: 1, id: 'stream-plan', type: 'plan', title: '流式计划', items: [{ id: 't1', text: '读书' }] });
+    await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: '```mynotion-ui\n{"v":', streaming: true })));
+    assert.equal(fixture.host.querySelector('pre'), null, 'internal UI JSON never flashes as a code block');
+    await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: '```mynotion-ui\n' + uiJson + '\n```', streaming: false })));
+    const field = fixture.host.querySelector('input');
+    assert.ok(field, 'the real Markdown renderer resolves the lazy UI component');
+    assert.equal(fixture.host.textContent!.includes('"type"'), false);
+    await act(async () => fixture.root.render(React.createElement(StreamingMarkdown, { text: '```mynotion-ui\n' + uiJson + '\n```\n\n完成', streaming: false })));
+    assert.equal(fixture.host.querySelector('input'), field, 'later text preserves the same form DOM');
+
   } finally { await fixture.close(); await unlink(target); }
 });
 
@@ -314,4 +324,78 @@ test('waiting animation is text-free, keeps the trace container, and stops on co
     assert.equal(fixture.host.querySelector('[data-ai-trace]'), trace);
     assert.equal(fixture.host.querySelector('[data-ai-activity]'), null);
   } finally { await fixture.close(); }
+});
+
+const { ResponsiveTable } = await import('../components/ResponsiveTable');
+const { default: GeneratedUi } = await import('../components/GeneratedUi');
+const { UiMessageContext } = await import('./generatedUiContext');
+const { offlineStore } = await import('./offlineStore');
+const { api } = await import('./api');
+test('table pagination bounds live DOM rows, keeps the selected page and copies all source rows', async () => {
+  let copied = '';
+  const original = navigator.clipboard.writeText;
+  navigator.clipboard.writeText = async text => { copied = text; };
+  const table = (count: number) => React.createElement(ResponsiveTable, { children: [React.createElement('thead', { key: 'h' }, React.createElement('tr', null, React.createElement('th', null, '编号'))), React.createElement('tbody', { key: 'b' }, Array.from({ length: count }, (_, i) => React.createElement('tr', { key: i }, React.createElement('td', null, '行' + i))))] });
+  const fixture = await renderSheets(table(25));
+  try {
+    assert.equal(fixture.host.querySelectorAll('tbody tr').length, 10);
+    await act(async () => fixture.host.querySelector<HTMLButtonElement>('[aria-label="表格下一页"]')!.click());
+    assert.equal(fixture.host.querySelector('tbody td')!.textContent, '行10');
+    const scroll = fixture.host.querySelector('.notion-table-scroll');
+    await act(async () => fixture.root.render(table(26)));
+    assert.equal(fixture.host.querySelector('.notion-table-scroll'), scroll);
+    assert.equal(fixture.host.querySelector('tbody td')!.textContent, '行10');
+    await act(async () => fixture.host.querySelector<HTMLButtonElement>('[aria-label="复制完整表格"]')!.click());
+    assert.equal(copied.split('\n').length, 27); assert.ok(copied.includes('行25'));
+    await act(async () => fixture.host.querySelector<HTMLButtonElement>('[aria-label="表格下一页"]')!.click());
+    assert.equal(fixture.host.querySelectorAll('tbody tr').length, 6);
+  } finally { navigator.clipboard.writeText = original; await fixture.close(); }
+});
+
+test('UI plans restore local edits/removals, keep input identity, and save only once on explicit click', async () => {
+  const raw = JSON.stringify({ v: 1, id: 'reading', title: '阅读安排', type: 'plan', items: [{ id: 't1', text: '第一章' }, { id: 't2', text: '第二章' }] });
+  const oldRead = offlineStore.read, oldWrite = offlineStore.write, oldRemove = offlineStore.remove, oldApply = api.applyUiAction;
+  let cache: unknown = { items: [{ id: 't2', text: '本机修改' }], pageIds: [], parentId: '' };
+  let calls = 0, request: any, received: any;
+  offlineStore.read = async <T,>() => cache as T;
+  offlineStore.write = async (_key, value) => { cache = structuredClone(value); return _key; };
+  offlineStore.remove = async () => { cache = undefined; };
+  const receipt = { opId: 'ui-save', uiCardId: 'reading', toolName: 'create_page', summary: '已保存', status: 'success' as const, pageId: 'saved', reversible: true };
+  api.applyUiAction = async payload => { calls++; request = payload; return { receipt }; };
+  const host = { messageId: 'message', streaming: true, pages: [], receipts: [] as import('../types/workspace').ToolReceipt[], onReceipt: (r: unknown) => { received = r; }, onOpenPage() {} };
+  const view = () => React.createElement(UiMessageContext.Provider, { value: { ...host } }, React.createElement(GeneratedUi, { raw }));
+  const fixture = await renderSheets(view());
+  try {
+    let input = fixture.host.querySelector<HTMLInputElement>('input:not([type=date])')!;
+    assert.equal(input.value, '本机修改'); assert.equal(fixture.host.querySelectorAll('input[type=date]').length, 1, 'removed tasks do not reappear after hydration');
+    assert.equal(input.disabled, true, 'no early save while the rest of the reply streams');
+    host.streaming = false;
+    await act(async () => fixture.root.render(view()));
+    assert.equal(fixture.host.querySelector('input'), input); assert.equal(input.disabled, false);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')!.set!.call(input, '继续改成第三章');
+      input.dispatchEvent(new dom.Event('input', { bubbles: true }) as unknown as Event);
+    });
+    assert.equal(calls, 0, 'typing never sends a request');
+    await act(async () => { const save = Array.from(fixture.host.querySelectorAll('button')).find(b => b.textContent === '保存为笔记')!; save.click(); save.click(); });
+    assert.equal(calls, 1); assert.equal(request.items[0].text, '继续改成第三章'); assert.equal(received, receipt);
+    host.receipts = [receipt]; await act(async () => fixture.root.render(view()));
+    assert.ok(fixture.host.textContent!.includes('已保存')); assert.ok(fixture.host.textContent!.includes('撤销'));
+    assert.equal(cache, undefined);
+  } finally { await fixture.close(); offlineStore.read = oldRead; offlineStore.write = oldWrite; offlineStore.remove = oldRemove; api.applyUiAction = oldApply; }
+});
+
+test('leaving an unsaved UI plan flushes edits locally without any API write', async () => {
+  const oldRead = offlineStore.read, oldWrite = offlineStore.write;
+  const writes: { key: string; value: any }[] = [];
+  offlineStore.read = async () => undefined;
+  offlineStore.write = async (key, value) => { writes.push({ key, value }); return key; };
+  const raw = JSON.stringify({ v: 1, id: 'draft', title: '草稿', type: 'plan', items: [{ id: 'a', text: '任务甲' }, { id: 'b', text: '任务乙' }] });
+  const fixture = await renderSheets(React.createElement(UiMessageContext.Provider, { value: { messageId: 'local-message', streaming: false, pages: [], receipts: [], onReceipt() { assert.fail('unsaved plan must not save'); }, onOpenPage() {} } }, React.createElement(GeneratedUi, { raw })));
+  try {
+    await act(async () => fixture.host.querySelector<HTMLButtonElement>('[aria-label="移除任务 1"]')!.click());
+    await fixture.close();
+    assert.equal(writes.length, 1); assert.equal(writes[0].key, 'ui-draft:local-message:draft');
+    assert.deepEqual(writes[0].value.items.map((i: any) => i.id), ['b']);
+  } finally { offlineStore.read = oldRead; offlineStore.write = oldWrite; }
 });

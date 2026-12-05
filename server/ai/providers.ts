@@ -619,6 +619,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
   let fullText = '';
   let usage: AiUsage | undefined;
   let calls = 0;
+  const interactiveSignatures = new Set<string>();
   for (let round = 0; round < budget; round++) {
     params.signal.throwIfAborted();
     announced = 0;
@@ -645,6 +646,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
     for (const [index, call] of result.calls.entries()) {
       params.signal.throwIfAborted();
       const signature = JSON.stringify([call.name, call.args]);
+      if (interactiveSignatures.has(signature)) continue;
       const repeated = (attempts.get(signature) ?? 0) + 1;
       attempts.set(signature, repeated);
       calls += 1;
@@ -655,12 +657,15 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal, timeZone: params.timeZone,
         allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
       });
+      if (output.receipt.status === 'pending_confirmation' || output.receipt.choices?.options.length) interactiveSignatures.add(signature);
       receipts.push(output.receipt);
       params.callbacks.onToolResult(output.receipt);
       if (output.receipt.status === 'success' && call.name === 'delete_threads' && Array.isArray(output.modelOutput.thread_ids)
         && output.modelOutput.thread_ids.includes(params.threadId)) return { fullText, receipts, usage };
       results.push(output.modelOutput);
     }
+    // The card itself is the response: no second model round to ask the same question again.
+    if (receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length)) return { fullText: fullText.trimEnd(), receipts, usage };
     result.appendResults(results);
   }
   throw new ProviderStreamError('工具轮次预算用完，已记录执行进度，可继续任务', true);

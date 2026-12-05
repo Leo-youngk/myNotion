@@ -114,17 +114,19 @@ test('hierarchy, references, and idempotent full-access AI operations use the sa
   const revision = store.getPage(child.id)!.revision;
   const denied = await executeWorkspaceTool(store, 'permanently_delete_page', { page_id: child.id, base_revision: revision }, { ...context, toolCallId: 'denied', userInstruction: '删除这篇笔记' });
   assert.equal(denied.receipt.status, 'error');
-  // Pronoun-only target ("这篇") on an attached page asks for a confirmation card instead of trashing directly.
+  // A single explicitly attached page is an unambiguous reversible target.
   const implicit = await executeWorkspaceTool(store, 'trash_page', { page_id: child.id, base_revision: revision }, { ...context, toolCallId: 'implicit', userInstruction: '删除这篇笔记' });
-  assert.equal(implicit.receipt.status, 'pending_confirmation');
-  assert.equal(store.getPage(child.id)!.deletedAt, null);
-  const args = { page_id: child.id, base_revision: revision };
+  assert.equal(implicit.receipt.status, 'success');
+  assert.ok(store.getPage(child.id)!.deletedAt);
+  store.restorePage(child.id);
+  const nextRevision = store.getPage(child.id)!.revision;
+  const args = { page_id: child.id, base_revision: nextRevision };
   const access = { ...context, toolCallId: 'trash', userInstruction: '删除《有内容的笔记》' };
   const trash = await executeWorkspaceTool(store, 'trash_page', args, access);
   assert.equal(trash.receipt.status, 'success');
   const duplicate = await executeWorkspaceTool(store, 'trash_page', args, access);
   assert.deepEqual(duplicate, trash);
-  assert.equal(store.getPage(child.id)!.revision, revision + 1);
+  assert.equal(store.getPage(child.id)!.revision, nextRevision + 1);
   const event = store.eventsSince(0).events.find((event) => event.type === 'page.trashed');
   assert.equal(event?.source, 'ai');
   store.restorePage(child.id);
