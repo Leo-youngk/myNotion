@@ -169,11 +169,29 @@ const toolsByName = new Map(workspaceTools.map((tool) => [tool.name, tool]));
 const defaultWorkspaceTools = workspaceTools.filter((tool) => !YOUTUBE_TOOL_NAMES.has(tool.name));
 const toolSchemasByPermissions = new Map<string, { openai: typeof OPENAI_TOOLS_SCHEMA; anthropic: typeof ANTHROPIC_TOOLS_SCHEMA; gemini: typeof GEMINI_TOOL_DECLARATIONS }>();
 
-export const OPENAI_TOOLS_SCHEMA = defaultWorkspaceTools.map(({ name, description, schema }) => ({
+/** Keep the full shared icon catalog once per request, rather than in every metadata tool. */
+function schemaTools(tools: typeof workspaceTools) {
+  let catalogIncluded = false;
+  const compact = (input: unknown): unknown => {
+    if (Array.isArray(input)) return input.map(compact);
+    if (!input || typeof input !== 'object') return input;
+    return Object.fromEntries(Object.entries(input).map(([key, value]) => {
+      if (key === 'description' && value === PAGE_ICON_DESCRIPTION) {
+        if (catalogIncluded) return [key, '页面图标：symbol:ID；完整矢量目录见本组工具前面的 icon 参数。省略保留，空字符串清除；仅明确要求时用 emoji。'];
+        catalogIncluded = true;
+      }
+      return [key, compact(value)];
+    }));
+  };
+  return tools.map((tool) => ({ ...tool, schema: compact(tool.schema) as Specification }));
+}
+
+const defaultSchemaTools = schemaTools(defaultWorkspaceTools);
+export const OPENAI_TOOLS_SCHEMA = defaultSchemaTools.map(({ name, description, schema }) => ({
   type: 'function', function: { name, description, parameters: schema },
 }));
-export const ANTHROPIC_TOOLS_SCHEMA = defaultWorkspaceTools.map(({ name, description, schema }) => ({ name, description, input_schema: schema }));
-export const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = defaultWorkspaceTools.map(({ name, description, schema }) => ({
+export const ANTHROPIC_TOOLS_SCHEMA = defaultSchemaTools.map(({ name, description, schema }) => ({ name, description, input_schema: schema }));
+export const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = defaultSchemaTools.map(({ name, description, schema }) => ({
   name, description, parametersJsonSchema: schema,
 }));
 
@@ -188,7 +206,7 @@ export function getToolSchemasForAllowed(allowedTools?: ReadonlySet<string> | nu
   const key = [...allowedTools].sort().join('\0');
   const cached = toolSchemasByPermissions.get(key);
   if (cached) return cached;
-  const filtered = workspaceTools.filter((tool) => allowedTools.has(tool.name));
+  const filtered = schemaTools(workspaceTools.filter((tool) => allowedTools.has(tool.name)));
   const schemas = {
     openai: filtered.map(({ name, description, schema }) => ({
       type: 'function', function: { name, description, parameters: schema },

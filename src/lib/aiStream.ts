@@ -37,6 +37,9 @@ export interface InlineAiHandlers {
  * Returns an abort function that cancels both the client stream and the server job.
  */
 export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandlers): () => void {
+  // Stable for network retries; a deliberate retry / refinement starts a fresh invocation and ID.
+  const requestId = 'inline-' + (globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+  const requestBody = JSON.stringify({ ...payload, requestId, timeZone: payload.timeZone ?? deviceTimeZone() });
   let activeController: AbortController | null = null;
   let cancelled = false;
   let full = '';
@@ -124,25 +127,35 @@ export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandl
   const run = async () => {
     const startRequest = async () => {
       activeController = new AbortController();
-      const body = JSON.stringify({ ...payload, timeZone: payload.timeZone ?? deviceTimeZone() });
       return fetch('/api/ai/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body,
+        body: requestBody,
         signal: activeController.signal,
       });
     };
 
     try {
-      const res = await startRequest();
-      if (!res.ok || !res.body) {
-        const data = await res.json().catch(() => ({}) as { error?: string });
-        if (!cancelled) {
-          handlers.onError((data as { error?: string }).error || `请求失败 (${res.status})`);
+      for (let startAttempt = 0; startAttempt < 3 && !cancelled; startAttempt++) {
+        try {
+          const res = await startRequest();
+          if (!res.ok || !res.body) {
+            const data = await res.json().catch(() => ({}) as { error?: string });
+            if (!cancelled) {
+              handlers.onError((data as { error?: string }).error || `请求失败 (${res.status})`);
+            }
+            return;
+          }
+          await consumeResponse(res);
+          if (finished || jobId) break;
+        } catch (error) {
+          if (cancelled) return;
+          if (jobId) break;
+          if (startAttempt === 2) throw error;
         }
-        return;
+        // A lost start frame can be recovered by the same ID without starting another paid generation.
+        if (isHidden()) await waitUntilVisible();
       }
-      await consumeResponse(res);
     } catch (err) {
       if (cancelled) return;
       if (!jobId) {

@@ -775,6 +775,8 @@ export function createApiApp(deps: AppDeps): Hono {
 
   interface InlineJob {
     id: string;
+    requestId?: string;
+    requestFingerprint?: string;
     modelRef: string;
     text: string;
     finalText?: string;
@@ -840,10 +842,21 @@ export function createApiApp(deps: AppDeps): Hono {
     const parsed = parseInlineRequest(body);
     if (!parsed) return c.json({ error: '缺少 AI 指令或选中文本' }, 400);
     pruneInlineJobs();
-    const modelRef = resolveInlineModel(typeof body.modelRef === 'string' ? body.modelRef : undefined);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 80) : undefined;
+    const requestId = typeof body.requestId === 'string' ? body.requestId : undefined;
+    if (body.requestId !== undefined && (!requestId || !/^[A-Za-z0-9_-]{8,100}$/.test(requestId))) return c.json({ error: '需要有效的 requestId' }, 400);
+    const requestedModel = typeof body.modelRef === 'string' ? body.modelRef : undefined;
+    const requestFingerprint = crypto.createHash('sha256').update(JSON.stringify([parsed, requestedModel, sessionId])).digest('hex');
+    const previous = requestId ? [...inlineJobs.values()].find(job => job.requestId === requestId) : undefined;
+    if (previous) {
+      if (previous.requestFingerprint !== requestFingerprint) return c.json({ error: 'requestId 已用于不同的 AI 指令' }, 409);
+      return attachInlineTransport(previous, c.req.raw.signal, 0);
+    }
+    const modelRef = resolveInlineModel(requestedModel);
     const job: InlineJob = {
       id: 'inl-' + crypto.randomUUID(),
+      requestId,
+      requestFingerprint,
       modelRef,
       text: '',
       elapsedMs: 0,
