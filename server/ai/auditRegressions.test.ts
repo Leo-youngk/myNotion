@@ -150,11 +150,13 @@ test('POST /api/ai/confirm syncs aiRuns snapshot so GET /api/threads/:id never r
   assert.equal(confirmRes.status, 200);
   const confirmJson = (await confirmRes.json()) as { receipt: { status: string } };
   assert.equal(confirmJson.receipt.status, 'success');
+  assert.match(store.getMessage(assistantMsg.id)!.content, /已移入回收站/);
 
   const reloadRes = await app.request(`/api/threads/${encodeURIComponent(thread.id)}`);
   assert.equal(reloadRes.status, 200);
   const reloaded = (await reloadRes.json()) as ChatThreadWithMessages;
   const reloadedMsg = reloaded.messages.find((m) => m.id === assistantMsg.id);
+  assert.equal(reloaded.latestRun?.text, store.getMessage(assistantMsg.id)!.content, 'run hydration preserves the confirmation explanation');
   assert.ok(reloadedMsg);
   assert.equal(
     reloadedMsg.toolReceipts?.some((r) => r.status === 'pending_confirmation'),

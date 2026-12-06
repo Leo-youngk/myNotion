@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import type { AgentRunEvent, ReasoningEffort, AiRunOrigin, AiRunSnapshot, ChatMessage, ContextScope, MessageAttachment, ToolReceipt } from '../../src/types/workspace';
+import type { AgentRunEvent, AiRunProgress, ReasoningEffort, AiRunOrigin, AiRunSnapshot, ChatMessage, ContextScope, MessageAttachment, ToolReceipt } from '../../src/types/workspace';
 import type { WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { BlobStorage } from '../app';
 import { assertModelReady, getProvidersMetadata, resolveModelRef, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
 import { buildAgentSystemPrompt, getAllowedToolNamesForAgent, isYoutubeEnabledForAgent, resolveAgentCapabilityProfile } from './agentProfiles';
-import { workspaceTools } from './tools';
+import { workspaceTools, getToolSchemasForAllowed } from './tools';
 import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
 import {
   buildYoutubeAttachmentFileName,
@@ -20,6 +20,9 @@ import { isReasoningEffort, supportsReasoningEffort } from '../../src/lib/modelR
 import { uiReplyRulesForPrompt } from '../../src/lib/generatedUi';
 import { VersionCache } from '../cache';
 import type { ToolEfficiencyMetrics } from './toolEfficiency';
+import { appendToolOutcome } from './toolOutcomes';
+import { AiRequestBudget, estimateRequestTokens, mergeUsage, resolveContextLimits } from './contextBudget';
+import { prepareConversationContext } from './conversationContext';
 
 interface LiveRun {
   snapshot: AiRunSnapshot;
@@ -154,6 +157,7 @@ export class AgentOrchestrator {
         regenerateOf: replaced?.message.id,
         origin: input.origin,
         confirmDestructive: input.origin === 'choice' || Boolean(prior?.confirmDestructive) || Boolean(replaced?.run?.confirmDestructive) || undefined,
+        progress: { phase: 'queued', since: now },
       };
       this.store.saveRun(run);
       return this.identifiers(run);
@@ -215,6 +219,12 @@ export class AgentOrchestrator {
     this.store.saveRun(run.snapshot);
     run.checkpointAt = Date.now();
     run.savedLength = run.snapshot.text.length;
+  }
+
+  private reportProgress(run: LiveRun, phase: AiRunProgress['phase'], round?: number) {
+    if (run.snapshot.progress?.phase === phase && (round === undefined || run.snapshot.progress.round === round)) return;
+    run.snapshot.progress = { phase, since: new Date().toISOString(), round };
+    this.emit(run, { type: 'progress', progress: run.snapshot.progress, messageId: run.snapshot.assistantMessageId });
   }
 
   /** Lets attachments that are still being parsed finish (up to ~20 s) instead of failing read_attachment. */
@@ -411,6 +421,7 @@ export class AgentOrchestrator {
     const signal = AbortSignal.any([run.abort.signal, AbortSignal.timeout(12 * 60_000)]);
     try {
       snapshot.state = 'running';
+      this.reportProgress(run, 'preparing');
       this.emit(run, { type: 'status', state: snapshot.state, messageId: snapshot.assistantMessageId });
       this.checkpoint(run);
 
@@ -418,6 +429,7 @@ export class AgentOrchestrator {
       let latest = thread?.messages.find((message) => message.id === snapshot.userMessageId);
       if (!thread || !latest) throw new Error('对话已不存在');
       if (latest.attachments?.length) {
+        this.reportProgress(run, 'attachments');
         await this.waitForAttachments(latest.attachments, signal);
         thread = this.store.getThread(snapshot.threadId);
         latest = thread?.messages.find((message) => message.id === snapshot.userMessageId);
@@ -438,6 +450,7 @@ export class AgentOrchestrator {
         thread = this.store.getThread(snapshot.threadId) ?? thread;
       }
       const now = new Date();
+      this.reportProgress(run, 'context');
       const timeZone = resolveTimeZone(snapshot.timeZone);
       const system = buildAgentSystemPrompt(agent, { now, timeZone }) + uiReplyRulesForPrompt(latest.content);
       const previous = snapshot.continuationOf ? this.getRun(snapshot.continuationOf) : null;
@@ -461,10 +474,38 @@ export class AgentOrchestrator {
         now,
         youtubeNotes,
       );
+      const resolved = resolveModelRef(snapshot.modelRef)!;
+      const providerSetup = overrides[resolved.providerId];
+      const limits = resolveContextLimits(model?.capabilities.contextWindow,
+        providerSetup?.modelSettings?.[resolved.modelName]?.maxOutput ?? providerSetup?.maxOutput);
+      const budget = new AiRequestBudget(limits.inputLimit, limits.runTokenLimit);
+      let summaryUsage: AiRunSnapshot['usage'];
+      const schemas = getToolSchemasForAllowed(allowedTools);
+      const staticTools = model?.capabilities.tools === false ? []
+        : resolved.protocol === 'gemini' ? schemas.gemini : resolved.protocol === 'anthropic' ? schemas.anthropic : schemas.openai;
+      const prepared = await prepareConversationContext({
+        store: this.store, threadId: thread.id, modelRef: snapshot.modelRef, overrides, budget,
+        target: limits.target, signal,
+        overheadTokens: estimateRequestTokens({ system, context: contextBlock, tools: staticTools }),
+        onCompacting: () => this.reportProgress(run, 'compacting'),
+        onUsage: usage => {
+          summaryUsage = mergeUsage(summaryUsage, usage);
+          snapshot.usage = summaryUsage;
+          this.emit(run, { type: 'usage', usage: summaryUsage, messageId: snapshot.assistantMessageId });
+        },
+      });
+      const previousModel = thread.messages.filter(message => message.role === 'assistant'
+        && message.id !== snapshot.assistantMessageId && !message.supersededBy).at(-1)?.modelRef;
+      snapshot.contextInfo = { estimatedInputTokens: prepared.estimatedTokens, inputLimit: limits.inputLimit,
+        runTokenLimit: limits.runTokenLimit, summarizedMessages: prepared.checkpoint?.sourceCount ?? 0,
+        modelChanged: Boolean(previousModel && previousModel !== snapshot.modelRef), summaryUsage };
+      snapshot.contextInfo.summaryCreated = prepared.summaryCalls > 0;
+      this.reportProgress(run, 'context');
       // Earlier replies keep a one-line note of what they changed so follow-ups don't re-read to find out.
-      const rawMessages = thread.messages.filter((message) => message.id !== snapshot.assistantMessageId && !message.supersededBy
+      const rawMessages = prepared.messages.filter((message) => message.id !== snapshot.assistantMessageId && !message.supersededBy
         && (Boolean(message.content.trim()) || (message.role === 'assistant' && Boolean(buildReceiptNote(message.toolReceipts)))));
-      const systemSummaries: string[] = [];
+      const systemSummaries: string[] = prepared.summary
+        ? [prepared.summary + '\n[原聊天仍完整保存；需要精确原文时可调用 read_conversation 搜索或按消息 ID 分段读取，不要凭摘要编造原话。]'] : [];
       const history: { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }[] = [];
       const includedAttachments = new Set<string>();
       for (const message of rawMessages) {
@@ -502,13 +543,11 @@ export class AgentOrchestrator {
       const effectiveSystem = systemSummaries.length
         ? system + '\n\n[历史对话压缩摘要，仅作背景参考]\n' + systemSummaries.join('\n\n')
         : system;
-      const contextLimit = model?.capabilities.contextWindow;
-      const bytes = history.reduce((sum, message) => sum + new TextEncoder().encode(message.content).byteLength, 0);
-      if (contextLimit && bytes > contextLimit * 4) throw new Error('历史对话可能超过所选模型的上下文上限，请手动整理上下文');
+      snapshot.contextInfo.estimatedInputTokens = estimateRequestTokens({ system: effectiveSystem, history, tools: staticTools });
       const toolRoundBudget = Number(process.env.MYNOTION_TOOL_ROUND_BUDGET || 36);
       preparedAt = Date.now();
       const result = await runAgentTurn({
-        store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, reasoningEffort: snapshot.reasoningEffort, overrides, systemInstruction: effectiveSystem, history,
+        store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, reasoningEffort: snapshot.reasoningEffort, overrides, systemInstruction: effectiveSystem, history, budget,
         userInstruction: composeInstruction(snapshot.rootInstruction, latest.content), scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
         resumeFrom: previous?.runId ?? replacedRun?.runId, attachments: this.attachments, youtube: this.youtube, timeZone, allowedTools,
@@ -516,31 +555,41 @@ export class AgentOrchestrator {
         cancelThread: (id) => this.cancelThread(id),
         callbacks: {
           onDelta: (delta) => {
+            this.reportProgress(run, 'responding');
             firstTextAt ??= Date.now();
             snapshot.text += delta;
             this.emit(run, { type: 'delta', delta, messageId: snapshot.assistantMessageId });
             if (Date.now() - run.checkpointAt >= 2000 || snapshot.text.length - run.savedLength >= 8192) this.checkpoint(run);
           },
-          onToolStart: (toolName) => this.emit(run, { type: 'tool_start', toolName, messageId: snapshot.assistantMessageId }),
+          onToolStart: (toolName) => {
+            this.reportProgress(run, 'tools');
+            this.emit(run, { type: 'tool_start', toolName, messageId: snapshot.assistantMessageId });
+          },
           onToolResult: (receipt) => {
             if (!snapshot.receipts.some((item) => item.opId === receipt.opId)) snapshot.receipts.push(receipt);
             this.emit(run, { type: 'tool_result', receipt, messageId: snapshot.assistantMessageId });
             this.checkpoint(run);
           },
           onUsage: (usage) => {
-            snapshot.usage = usage;
-            this.emit(run, { type: 'usage', usage, messageId: snapshot.assistantMessageId });
+            snapshot.usage = mergeUsage(summaryUsage, usage);
+            this.emit(run, { type: 'usage', usage: snapshot.usage, messageId: snapshot.assistantMessageId });
           },
-          onThinking: (elapsedMs) => this.emit(run, { type: 'thinking', elapsedMs, messageId: snapshot.assistantMessageId }, true),
+          onThinking: (elapsedMs) => {
+            this.reportProgress(run, 'thinking');
+            this.emit(run, { type: 'thinking', elapsedMs, messageId: snapshot.assistantMessageId }, true);
+          },
+          onProgress: (phase, round) => this.reportProgress(run, phase, round),
         },
       });
       snapshot.text = result.fullText;
-      snapshot.usage = result.usage;
+      snapshot.usage = mergeUsage(summaryUsage, result.usage);
       efficiency = result.efficiency;
+      this.reportProgress(run, 'finishing');
       this.finish(run, 'completed');
     } catch (error) {
       const message = error instanceof Error ? error.message : '模型请求失败';
       const hasProgress = Boolean(snapshot.text || snapshot.receipts.length);
+      if (!snapshot.text.trim() && snapshot.receipts.some(receipt => receipt.workspaceChanged)) snapshot.text = appendToolOutcome('', snapshot.receipts);
       const state = run.abort.signal.aborted ? 'cancelled'
         : signal.aborted || (error instanceof ProviderStreamError && (error.partial || hasProgress)) ? 'interrupted' : 'error';
       this.finish(run, state, state === 'cancelled' ? '已停止生成' : message);
@@ -582,7 +631,7 @@ export class AgentOrchestrator {
     this.store.atomic(() => {
       this.store.updateMessage(run.assistantMessageId, {
         content: run.text, status: state === 'completed' ? 'complete' : state === 'error' ? 'error' : 'interrupted',
-        error, toolReceipts: run.receipts, usage: run.usage,
+        error, toolReceipts: run.receipts, usage: run.usage, contextInfo: run.contextInfo,
       });
       this.store.updateThread(run.threadId, { state: state === 'completed' ? 'idle' : state === 'error' ? 'error' : 'interrupted' });
       this.store.saveRun(run);
@@ -623,6 +672,23 @@ export class AgentOrchestrator {
       }
     }
     this.store.updateRunReceipt(assistantMessageId, opId, receipt);
+  }
+
+  /** Confirmation results must survive both message reload and run snapshot hydration. */
+  explainToolOutcome(assistantMessageId: string, receipt: ToolReceipt): void {
+    const message = this.store.getMessage(assistantMessageId);
+    if (!message) return;
+    const content = appendToolOutcome(message.content, [receipt]);
+    this.store.updateMessage(assistantMessageId, { content });
+    for (const saved of this.store.listRuns().filter(run => run.assistantMessageId === assistantMessageId)) {
+      const live = this.live.get(saved.runId);
+      const snapshot = live?.snapshot ?? saved;
+      snapshot.text = content;
+      snapshot.seq++;
+      snapshot.updatedAt = new Date().toISOString();
+      this.store.saveRun(snapshot);
+      if (live) this.emit(live, { type: 'snapshot', run: structuredClone(snapshot) });
+    }
   }
 
   hasQueued(): boolean { return this.store.listRuns().some((run) => run.state === 'queued'); }

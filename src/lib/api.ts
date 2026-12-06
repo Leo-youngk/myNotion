@@ -1,4 +1,5 @@
 import type {
+  ChatMessage,
   AgentCapabilityProfile,
   AgentRunEvent,
   AiAvatarId,
@@ -332,7 +333,7 @@ export const api = {
     toolName: string;
     args: Record<string, unknown>;
   }) =>
-    requestJson<{ receipt: ToolReceipt; pages?: Page[]; trashedPages?: Page[]; expired?: boolean }>('/api/ai/confirm', {
+    requestJson<{ receipt: ToolReceipt; message?: ChatMessage | null; pages?: Page[]; trashedPages?: Page[]; expired?: boolean }>('/api/ai/confirm', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -420,7 +421,8 @@ export function subscribeRunEvents(
   runId: string,
   initialAfterSeq: number,
   onEvent: (ev: AgentRunEvent) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  onConnectionChange?: (state: 'connecting' | 'connected' | 'reconnecting' | 'paused') => void,
 ): () => void {
   let finished = false;
   let probing = false;
@@ -454,6 +456,7 @@ export function subscribeRunEvents(
 
   const scheduleRetry = (immediate = false) => {
     if (finished || retryTimer !== null || isHidden()) return;
+    onConnectionChange?.('reconnecting');
     if (retries >= 3) onError?.(new Error('连接中断，正在重新订阅任务'));
     const delayMs = immediate ? 150 : Math.min(10_000, 350 * 2 ** retries);
     retries = Math.min(retries + 1, 6);
@@ -525,6 +528,7 @@ export function subscribeRunEvents(
 
   const connect = () => {
     if (finished || isHidden()) return;
+    onConnectionChange?.(retries > 0 ? 'reconnecting' : 'connecting');
     closeSocket();
     lastActivityAt = Date.now();
     const url = `/api/ai/runs/${encodeURIComponent(runId)}/events?afterSeq=${lastSeq}`;
@@ -535,6 +539,7 @@ export function subscribeRunEvents(
       if (es !== socket || finished) return;
       lastActivityAt = Date.now();
       retries = 0;
+      onConnectionChange?.('connected');
     };
 
     socket.addEventListener('ping', () => {
@@ -570,6 +575,7 @@ export function subscribeRunEvents(
     socket.onerror = () => {
       if (es !== socket || finished) return;
       closeSocket();
+      onConnectionChange?.(isHidden() ? 'paused' : 'reconnecting');
       if (isHidden()) {
         // App went to background: iOS/mobile browsers suspend sockets; wait silently until visible.
         pausedForHidden = true;
@@ -595,6 +601,7 @@ export function subscribeRunEvents(
     if (finished) return;
     if (isHidden()) {
       pausedForHidden = true;
+      onConnectionChange?.('paused');
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
         retryTimer = null;

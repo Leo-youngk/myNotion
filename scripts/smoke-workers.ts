@@ -8,6 +8,13 @@ const fixtureModel = `let requests=0;export default {async fetch(request) {
  if(new URL(request.url).pathname==='/stats')return Response.json({requests});
  requests++;
  const body=await request.json();
+ if(body.messages?.[0]?.content?.startsWith('你只负责整理对话数据')){
+  return new Response('data: '+JSON.stringify({choices:[{delta:{content:'用户要求保留金额42，禁止删除；已核对原始条件，继续比较。'},finish_reason:'stop'}],usage:{prompt_tokens:4000,completion_tokens:40}})+'\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+ }
+ if(body.messages?.some(m=>m.role==='user'&&m.content?.includes('checkpoint-switch-runtime'))){
+  if(!body.messages[0].content.includes('保留金额42，禁止删除')||body.messages.some(m=>m.role==='user'&&m.content?.includes('context-original-0')))return new Response('checkpoint replay mismatch',{status:400});
+  return new Response('data: '+JSON.stringify({choices:[{delta:{content:'已复用摘要'},finish_reason:'stop'}]})+'\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+ }
  if(body.messages?.some(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('ui-runtime'))){
   const fence=String.fromCharCode(96).repeat(3);
   const text=fence+'mynotion-ui\\n'+JSON.stringify({v:1,id:'runtime-plan',type:'plan',title:'运行时阅读计划',items:[{id:'t1',text:'读第一章'}]})+'\\n'+fence;
@@ -93,6 +100,28 @@ try {
   const thread = await call('/api/threads/' + run.threadId).then((r) => r.json() as Promise<any>);
   assert.equal(thread.latestRun.state, 'completed');
   assert.equal(thread.messages.at(-1).content, '已读取内部解析测试正文');
+  let contextThreadId: string | undefined;
+  const originalPrompt = 'context-original-0 ' + '金额42，不能删除，保留原始条件。'.repeat(80);
+  const contextBefore = await requestCountForContext();
+  async function requestCountForContext() { const model = await mf.getWorker('fixture-model'); return model.fetch('https://fixture/stats').then(r => r.json() as Promise<any>).then(r => r.requests); }
+  for (let index = 0; index < 3; index++) {
+    const started = await call('/api/ai/runs', { requestId: 'context-runtime-' + index, threadId: contextThreadId,
+      prompt: index === 0 ? originalPrompt : 'context-original-' + index + ' 继续核对条件。',
+      modelRef: 'opencode_go:deepseek-v4.1-flash', agentId: 'agent-deep-chat' }).then(r => r.json() as Promise<any>);
+    contextThreadId = started.threadId;
+    await call('/api/ai/runs/' + started.runId + '/events').then(r => r.text());
+  }
+  const compacted = await call('/api/threads/' + contextThreadId + '/compact', {}).then(r => r.json() as Promise<any>);
+  assert.equal(compacted.messages.length, 6); assert.equal(compacted.messages[0].content, originalPrompt);
+  assert.equal(compacted.contextCheckpoint.sourceCount, 2);
+  assert.ok(compacted.contextCheckpoint.summary.includes('金额42'));
+  const switched = await call('/api/ai/runs', { requestId: 'checkpoint-model-switch', threadId: contextThreadId, prompt: 'checkpoint-switch-runtime', modelRef: 'opencode_go:kimi-k3', agentId: 'agent-deep-chat' }).then(r => r.json() as Promise<any>);
+  assert.ok((await call('/api/ai/runs/' + switched.runId + '/events').then(r => r.text())).includes('已复用摘要'));
+  const contextReload = await call('/api/threads/' + contextThreadId).then(r => r.json() as Promise<any>);
+  assert.equal(contextReload.messages.length, 8); assert.equal(contextReload.messages[0].content, originalPrompt);
+  assert.equal(contextReload.latestRun.contextInfo.modelChanged, true);
+  assert.equal(contextReload.latestRun.contextInfo.summaryCreated, false);
+  assert.equal(await requestCountForContext() - contextBefore, 5, 'three replies, one summary, one switched-model reply');
   const uiStart = await call('/api/ai/runs', { requestId: 'local-ui-runtime', prompt: '做个阅读计划 ui-runtime', modelRef: 'opencode_go:deepseek-v4.1-flash' }).then(r => r.json() as Promise<any>);
   await call('/api/ai/runs/' + uiStart.runId + '/events').then(r => r.text());
   const uiThread = await call('/api/threads/' + uiStart.threadId).then(r => r.json() as Promise<any>);

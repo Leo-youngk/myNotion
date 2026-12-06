@@ -29,7 +29,7 @@ test('agent capability profiles resolve and scope tool allowlists accurately', (
   assert.ok(allowed);
   assert.deepEqual(
     Array.from(allowed).sort(),
-    ['ask_user_choices', 'batch_get_pages', 'create_page', 'get_page', 'list_pages', 'read_attachment', 'search_workspace'],
+    ['ask_user_choices', 'batch_get_pages', 'create_page', 'get_page', 'list_pages', 'read_attachment', 'read_conversation', 'search_workspace'],
   );
 
   assert.equal(isToolAllowedForProfile('dialogue_notes', 'create_page'), true);

@@ -25,6 +25,7 @@ import {
 import type {
   AiRunOrigin,
   AiRunSnapshot,
+  AiRunProgress,
   ChatMessage,
   ChatThread,
   ChatThreadWithMessages,
@@ -40,6 +41,7 @@ import type {
 } from '../types/workspace';
 import { api, ApiError, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
+import type { RunConnection } from '../lib/aiProgress';
 import { offlineStore } from '../lib/offlineStore';
 import { registerUpdatePreparation } from '../lib/pwaUpdates';
 import { PageIcon } from './PageIcon';
@@ -143,6 +145,9 @@ interface AssistantMessageProps {
   activeToolName: string | null;
   elapsedMs?: number;
   thinkingElapsedMs?: number;
+  progress?: AiRunProgress;
+  connection?: RunConnection;
+  runStartedAt?: string;
   hasBoundPages: boolean;
   canInsert: boolean;
   choicesInteractive: boolean;
@@ -171,6 +176,7 @@ const AssistantMessage = memo(function AssistantMessage({
   activeToolName,
   elapsedMs,
   thinkingElapsedMs,
+  progress, connection, runStartedAt,
   hasBoundPages,
   canInsert,
   choicesInteractive,
@@ -197,6 +203,9 @@ const AssistantMessage = memo(function AssistantMessage({
         hasContent={Boolean(msg.content)}
         activeToolName={isMsgStreaming ? activeToolName : null}
         thinkingElapsedMs={isMsgStreaming ? thinkingElapsedMs : undefined}
+        progress={isMsgStreaming ? progress : undefined}
+        connection={isMsgStreaming ? connection : undefined}
+        runStartedAt={runStartedAt || msg.createdAt}
         receipts={msg.toolReceipts || []}
         elapsedMs={elapsedMs}
         hasBoundPages={hasBoundPages}
@@ -268,8 +277,19 @@ const AssistantMessage = memo(function AssistantMessage({
       )}
 
       {showUsage && msg.usage && msg.status !== 'streaming' && (
-        <p className="text-[11px] text-[#787774] dark:text-[#ABA9A4] tabular-nums">
+        <div className="text-[11px] text-[#787774] dark:text-[#ABA9A4] tabular-nums">
+        <p>
           输入 {msg.usage.inputTokens ?? '—'} · 输出 {msg.usage.outputTokens ?? '—'} · 缓存 {msg.usage.cachedTokens ?? '—'}
+        </p>
+        {msg.contextInfo && <p>初始上下文约 {msg.contextInfo.estimatedInputTokens.toLocaleString()} / {msg.contextInfo.inputLimit.toLocaleString()} token
+          {msg.contextInfo.summaryUsage ? ` · 整理输入 ${msg.contextInfo.summaryUsage.inputTokens ?? '—'}，输出 ${msg.contextInfo.summaryUsage.outputTokens ?? '—'}（已计入上方）` : ''}</p>}
+        </div>
+      )}
+
+      {msg.status !== 'streaming' && (msg.contextInfo?.summaryCreated || msg.contextInfo?.modelChanged) && (
+        <p data-ai-context-note="" className="text-[11px] leading-5 text-[#9B9A97]">
+          {msg.contextInfo.summaryCreated ? `已整理较早 ${msg.contextInfo.summarizedMessages} 条记录，原聊天仍完整保留。` : ''}
+          {msg.contextInfo.modelChanged ? ' 已切换模型，缓存可能未命中；仍按同一上下文预算处理。' : ''}
         </p>
       )}
 
@@ -395,6 +415,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
   /** Latest reasoning heartbeat (ms) for the streaming reply; undefined when the model isn't reasoning. */
   const [thinkingMs, setThinkingMs] = useState<number | undefined>(undefined);
+  const [runProgress, setRunProgress] = useState<AiRunProgress | undefined>(initialCachedThread?.latestRun?.progress);
+  const [runConnection, setRunConnection] = useState<RunConnection>('connecting');
+  const [isCompacting, setIsCompacting] = useState(false);
+  const compactingStartedAt = useRef<string>('');
+  const compactingToken = useRef<symbol | null>(null);
   const thinkingRef = useRef(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [showUsage] = useState(readShowUsage);
@@ -646,6 +671,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     activeThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
     setIsStreaming(false);
+    setIsCompacting(false);
+    compactingToken.current = null;
+    setRunProgress(undefined);
     setActiveRunId(null);
     setActiveToolName(null);
     thinkingRef.current = false;
@@ -1110,6 +1138,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const applyRun = (run: AiRunSnapshot, allowNavigation: boolean) => {
     setLatestRun(run);
+    setRunProgress(run.progress);
     const inProgress = run.state === 'queued' || run.state === 'running';
     if (inProgress) presentedLiveIds.current.add(run.assistantMessageId);
     activeRunIdRef.current = inProgress ? run.runId : null;
@@ -1121,6 +1150,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const next: ChatMessage = {
       id: run.assistantMessageId, threadId: run.threadId, role: 'assistant', content: run.text, status,
       error: run.error, modelRef: run.modelRef, toolReceipts: run.receipts, createdAt: run.startedAt, usage: run.usage,
+      contextInfo: run.contextInfo,
     };
     setMessages((items) => {
       const updated = items.some((message) => message.id === next.id)
@@ -1159,6 +1189,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     activeRunIdRef.current = runId;
     setActiveRunId(runId);
     setIsStreaming(true);
+    setRunProgress(undefined);
+    setRunConnection('connecting');
+    setActiveToolName(null);
     setThinking(undefined);
     unsubscribeRef.current = subscribeRunEvents(runId, 0, (event) => {
       setErrorBanner(null);
@@ -1170,6 +1203,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (event.type === 'thinking') {
         // Transient heartbeat while the model reasons: "正在思考 · 3 秒".
         if (typeof event.elapsedMs === 'number') setThinking(event.elapsedMs);
+        return;
+      }
+      if (event.type === 'progress' && event.progress) {
+        setRunProgress(event.progress);
         return;
       }
       flushDeltas();
@@ -1192,7 +1229,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         });
         presentReceipt(receipt, true);
       }
-    }, (error) => setErrorBanner(friendlyRunError(error.message)));
+    }, (error) => setErrorBanner(friendlyRunError(error.message)), setRunConnection);
   });
 
   // When returning from another app, re-check the thread's latest run if no SSE subscription is active
@@ -1240,6 +1277,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const rawPrompt = (retryPrompt ?? input).trim();
     const prompt = rawPrompt || (isComposerSend && hasYoutubeAttachment ? '请深度解读这个 YouTube 视频的核心内容' : '');
     if (!prompt || isStreaming || sendingRef.current) return false;
+    if (isCompacting) { setErrorBanner('正在整理较早上下文，完成后即可发送'); return false; }
     if (isComposerSend && (attachmentsBusy || extractingYoutubeUrl)) {
       setErrorBanner(extractingYoutubeUrl ? '正在提取 YouTube 原文，请稍候' : '附件还在上传或解析，请稍等几秒再发送');
       return false;
@@ -1420,6 +1458,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           m.id === messageId
             ? {
                 ...m,
+                ...(res.message ? { content: res.message.content } : {}),
                 toolReceipts: (m.toolReceipts || []).map((r) =>
                   r.opId === receipt.opId ? res.receipt : r
                 ),
@@ -1445,14 +1484,20 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   };
 
   const handleCompact = async () => {
-    if (!activeThreadId || messages.length <= 2) return;
+    if (!activeThreadId || messages.length <= 2 || isCompacting || isStreaming) return;
+    setIsCompacting(true);
+    compactingStartedAt.current = new Date().toISOString();
+    const token = Symbol(); compactingToken.current = token;
+    const epoch = threadEpochRef.current;
     try {
       const compacted = await api.compactThread(activeThreadId);
       threadCache.replaceExact(compacted);
-      setMessages(compacted.messages);
-      onNotify('已压缩上下文，原始记录仍可展开查看');
+      if (epoch === threadEpochRef.current) setMessages(compacted.messages);
+      onNotify('已整理较早上下文，原聊天和最近原文均已保留');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '压缩失败');
+    } finally {
+      if (compactingToken.current === token) { compactingToken.current = null; setIsCompacting(false); }
     }
   };
 
@@ -1814,6 +1859,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     activeToolName={isMsgStreaming ? activeToolName : null}
                     elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
                     thinkingElapsedMs={isMsgStreaming ? thinkingMs : undefined}
+                    progress={isMsgStreaming ? runProgress : undefined}
+                    connection={isMsgStreaming ? runConnection : undefined}
+                    runStartedAt={isMsgStreaming && latestRun?.assistantMessageId === msg.id ? latestRun.startedAt : msg.createdAt}
                     hasBoundPages={hasBoundPages}
                     canInsert={canInsert}
                     choicesInteractive={!isStreaming && idx === visibleMessages.length - 1}
@@ -1833,6 +1881,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 </div>
               );
             })}
+            {isCompacting && (
+              <div data-ai-manual-compaction="">
+                <AiThinkingActivity section="trace" isStreaming hasContent={false} activeToolName={null} receipts={[]}
+                  progress={{ phase: 'compacting', since: compactingStartedAt.current }} runStartedAt={compactingStartedAt.current}
+                  hasBoundPages={hasBoundPages} onOpenPage={onOpenPageStable} onUndoReceipt={() => {}} onConfirmTool={() => {}} />
+              </div>
+            )}
           </div>
         )}
       </main>
@@ -2302,6 +2357,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           {messages.length > 2 && activeThreadId && (
             <button
               type="button"
+              disabled={isStreaming || isCompacting}
               onClick={() => {
                 setShowChatMenu(false);
                 void handleCompact();
@@ -2309,7 +2365,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
             >
               <Layers className="w-[18px] h-[18px] text-[#787774]" />
-              <span>压缩对话上下文</span>
+              <span>{isCompacting ? '正在整理上下文' : '整理较早上下文'}</span>
             </button>
           )}
           <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.07]" />
@@ -2406,6 +2462,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onClose={() => setShowModelSheet(false)}
         onOpenSettings={onOpenSettings ? () => { setShowModelSheet(false); onOpenSettings(); } : undefined}
         onModel={(id) => {
+          if (id !== modelRef && messages.length > 8) onNotify('已切换模型。已有摘要会继续复用，新模型的缓存和单价可能不同。');
           setModelRef(id); setReasoningEffort('auto'); setShowModelSheet(false);
           if (activeThreadId) void api.updateThread(activeThreadId, { modelRef: id, reasoningEffort: 'auto' }).catch((error) => onNotify(error instanceof Error ? error.message : '模型设置未保存'));
         }}

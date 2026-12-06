@@ -14,6 +14,7 @@ import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, aut
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
 import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
 import { buildYoutubeAttachmentFileName } from '../../src/lib/youtube';
+import { describePageChanges } from './toolOutcomes';
 
 /** Pending confirmation cards expire after this long (or once a newer run starts in the thread). */
 export const CONFIRMATION_TTL_MS = 30 * 60_000;
@@ -134,6 +135,7 @@ export const workspaceTools = [
   declare('delete_agent', '删除用户指定的自定义 AI 助手。', object({ agent_id: id }, ['agent_id']), 'delete_agent'),
   declare('list_attachments', '查询用户在工作区上传的原始附件与解析状态。', object({ query: string('文件名关键字'), offset, limit })),
   declare('read_attachment', '按字符分段读取已解析的实际附件正文。检查状态、total 和 next_offset。', object({ attachment_id: id, offset, limit }, ['attachment_id'])),
+  declare('read_conversation', '回查当前对话的原始记录，包含已整理成摘要的较早内容。query 搜索原文；指定 message_id 时 offset/limit 按字符分页，否则按消息分页并返回短预览。只能读取当前对话。', object({ query: string('可选的原文搜索词'), message_id: id, offset, limit })),
   declare('attachment_references', '查询附件被哪些页面内容块或对话引用。', object({ attachment_id: id }, ['attachment_id'])),
   declare('insert_attachment', '将已上传附件作为正确类型的块插到指定页面。', object({ attachment_id: id, page_id: id, base_revision: revision, after_block_id: id }, ['attachment_id', 'page_id', 'base_revision']), 'write'),
   declare('delete_attachment', '移除未被引用的指定附件。', object({ attachment_id: id }, ['attachment_id']), 'delete_attachment'),
@@ -674,6 +676,8 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         opId,
       });
       const result = pageResult('已创建页面', created);
+      result.receipt.changes = describePageChanges(undefined, created);
+      result.modelOutput.changes = result.receipt.changes;
       result.modelOutput.created_blocks = describeBlocks(created.blocks);
       if (ctx.idMap.size) result.modelOutput.id_map = Object.fromEntries(ctx.idMap);
       if (note) result.modelOutput.note = note;
@@ -702,6 +706,8 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         baseRevision: revisionOf(args), actor: 'ai',
       });
       const result = pageResult('已更新「' + (updated.title || '无标题') + '」', updated, previous.revision);
+      result.receipt.changes = describePageChanges(previous, updated);
+      result.modelOutput.changes = result.receipt.changes;
       result.modelOutput.undo_metadata = { title: previous.title, parentId: previous.parentId, icon: previous.icon, coverKey: previous.coverKey, favorite: previous.favorite };
       return result;
     }
@@ -743,6 +749,8 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       }
       const applied = store.applyPageOps(pageId, { baseRevision, operations: parsedOps, opId, actor: 'ai', summary: typeof args.summary === 'string' ? args.summary : undefined });
       const result = pageResult('已修改「' + (applied.page.title || '无标题') + '」', applied.page, applied.previousRevision);
+      result.receipt.changes = describePageChanges(current, applied.page);
+      result.modelOutput.changes = result.receipt.changes;
       if (inserted.length) {
         result.modelOutput.inserted_blocks = describeBlocks(inserted);
         result.receipt.createdBlockIds = inserted.map((item) => item.id!).slice(0, 500);
@@ -902,6 +910,29 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         attachment_id: attachment.id, file_name: attachment.fileName, text: text.slice(start, start + count),
         offset: start, total: text.length, next_offset: start + count < text.length ? start + count : null,
       });
+    }
+    case 'read_conversation': {
+      const thread = context.threadId ? store.getThread(context.threadId) : null;
+      if (!thread) throw new Error('当前对话不存在');
+      const flatten = (messages: typeof thread.messages): typeof thread.messages => messages.flatMap(message => message.compactedMessages?.length ? flatten(message.compactedMessages) : [message]);
+      const all = flatten(thread.messages).filter(message => !message.supersededBy && (message.content.trim() || message.attachments?.length));
+      if (typeof args.message_id === 'string') {
+        const message = all.find(item => item.id === args.message_id);
+        if (!message) throw new Error('当前对话中未找到该消息');
+        const start = Math.max(0, Number.isSafeInteger(args.offset) ? Number(args.offset) : 0);
+        const count = Math.min(20_000, Math.max(1, Number(args.limit) || 8000));
+        return success('读取当前对话原文', { message_id: message.id, role: message.role, text: message.content.slice(start, start + count), total: message.content.length, offset: start, next_offset: start + count < message.content.length ? start + count : null });
+      }
+      const query = typeof args.query === 'string' ? args.query.trim().toLocaleLowerCase() : '';
+      const found = query ? all.filter(message => message.content.toLocaleLowerCase().includes(query)) : all;
+      const paged = pagination(found, args, 8, 20);
+      return success('回查当前对话记录', { ...paged, items: paged.items.map(message => {
+        const hit = query ? message.content.toLocaleLowerCase().indexOf(query) : 0;
+        const start = Math.max(0, hit - 300);
+        return { message_id: message.id, role: message.role, created_at: message.createdAt, text: message.content.slice(start, start + 1200), total_chars: message.content.length, char_offset: start,
+          next_char_offset: start + 1200 < message.content.length ? start + 1200 : null,
+          attachments: message.attachments?.map(item => ({ id: item.id, name: item.name })) };
+      }) });
     }
     case 'attachment_references':
       return success('读取附件引用关系', store.attachmentReferences(value(args, 'attachment_id')));
