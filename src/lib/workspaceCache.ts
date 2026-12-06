@@ -28,19 +28,24 @@ function mergeToolReceipts(
   const order: string[] = [];
   const put = (r: ToolReceipt) => {
     if (r.status === 'pending_confirmation' && confirmedOriginals.has(r.opId)) return;
-    const prev = byOp.get(r.opId);
+    const key = r.uiCardId ? 'ui:' + r.uiCardId : r.opId;
+    const prev = byOp.get(key);
     if (!prev) {
-      order.push(r.opId);
-      byOp.set(r.opId, r);
+      order.push(key);
+      byOp.set(key, r);
       return;
     }
     if (prev.status !== 'pending_confirmation' && r.status === 'pending_confirmation') return;
-    byOp.set(r.opId, r);
+    if (r.uiCardId && prev.status === 'cancelled' && r.status !== 'cancelled') return;
+    byOp.set(key, r);
   };
   for (const r of localReceipts || []) put(r);
   for (const r of incomingReceipts || []) put(r);
   return order.map((id) => byOp.get(id)!);
 }
+
+const copyMessages = (messages: readonly ChatMessage[]) => messages.map(message => message.toolReceipts?.some(r => r.uiCardId)
+  ? { ...message, toolReceipts: mergeToolReceipts(undefined, message.toolReceipts) } : message);
 
 /**
  * Pure message reconciliation for stale-while-revalidate chat history:
@@ -52,13 +57,13 @@ export function mergeThreadMessages(
   local: readonly ChatMessage[],
   incoming: readonly ChatMessage[],
 ): ChatMessage[] {
-  if (!local.length) return incoming.slice();
-  if (!incoming.length) return local.slice();
+  if (!local.length) return copyMessages(incoming);
+  if (!incoming.length) return copyMessages(local);
 
   // If incoming contains a newer compacted summary message that local doesn't have, trust the compacted timeline.
   const incomingCompacted = incoming.find((m) => m.role === 'system' && Array.isArray(m.compactedMessages));
   if (incomingCompacted && !local.some((m) => m.id === incomingCompacted.id)) {
-    return incoming.slice();
+    return copyMessages(incoming);
   }
 
   const byId = new Map<string, ChatMessage>();
