@@ -18,6 +18,7 @@ import { AI_AVATAR_IDS } from '../../src/lib/aiAvatar';
 import { parseMarkdownToBlocks } from '../../src/lib/workspaceLogic';
 import type { WorkspaceStore } from '../db/store';
 import { renderPageForContext } from './context';
+import { PAGE_ICON_DESCRIPTION } from './pageIcons';
 import type { ToolExecutionResult } from './tools';
 
 type Arguments = Record<string, unknown>;
@@ -79,13 +80,13 @@ export const COMPACT_TOOLS: readonly CompactToolSpec[] = [
     description: '新建页面（支持 Markdown 正文和递归 subpages 一次建完整个页面树，写入成功即落地无需核验）。',
     schema: obj({
       title: str('页面标题'),
-      icon: str('图标'),
+      icon: str(PAGE_ICON_DESCRIPTION),
       parent_id: str('父页面 ID，省略表示根目录'),
       markdown: str('推荐：直接传标准 Markdown 正文（标题用 ##/###，列表/待办/引用/代码块/表格自动转块）'),
       blocks: arr({ type: 'object' }, '可选：结构化块数组（仅需自定义 props/嵌套时使用）'),
       subpages: arr(obj({
         title: str('子页面标题'),
-        icon: str('图标'),
+        icon: str('页面图标，目录见 create_page.icon'),
         markdown: str('子页面 Markdown 正文'),
         blocks: arr({ type: 'object' }),
       }, ['title']), '可选：同一次调用原子创建子页面树'),
@@ -99,7 +100,7 @@ export const COMPACT_TOOLS: readonly CompactToolSpec[] = [
       base_revision: int('读取时的 revision'),
       summary: str('修改摘要'),
       title: str('新标题'),
-      icon: str('新图标，空字符串清除'),
+      icon: str('symbol:ID，矢量目录见 create_page.icon；空字符串清除'),
       favorite: bool('是否收藏'),
       parent_id: str('新父页面 ID，空字符串移到根目录'),
       cover_key: str('封面 ID，空字符串清除'),
@@ -171,7 +172,8 @@ export const COMPACT_TOOLS: readonly CompactToolSpec[] = [
       page_ids: arr(str('页面 ID')),
       agent_id: str('助手 ID'),
       name: str('助手名'),
-      icon: str('图标'),
+      icon: str('助手图标（emoji 或已有助手图标标识）'),
+      enable_youtube: bool('启用 YouTube 搜索和字幕提取'),
       description: str('简短说明'),
       instructions: str('助手指令'),
       scope: { type: 'string', enum: ['workspace', 'page'] },
@@ -406,7 +408,7 @@ export async function executeHighLevelTool(
   }
 
   // All mutating high-level tools are strictly blocked for dialogue_notes
-  if (allowedTools) {
+  if (allowedTools && !allowedTools.has('patch_blocks')) {
     return errResult('当前 AI 助手未开放此操作权限（自由聊天只能读取内容和新建笔记）');
   }
 
@@ -483,6 +485,17 @@ export async function executeHighLevelTool(
     }
 
     let lastResult: ToolExecutionResult | null = null;
+    if (ops.length) {
+      lastResult = await execLegacy('patch_blocks', {
+        page_id: pageId,
+        base_revision: baseRev,
+        summary: typeof args.summary === 'string' ? args.summary : '编辑页面内容',
+        operations: ops,
+      }, 'patch');
+      if (lastResult.receipt.status !== 'success') return lastResult;
+      if (typeof lastResult.receipt.revision === 'number') baseRev = lastResult.receipt.revision;
+    }
+
     if (hasMeta) {
       lastResult = await execLegacy('update_page', {
         page_id: pageId,
@@ -493,17 +506,6 @@ export async function executeHighLevelTool(
         ...(args.parent_id !== undefined ? { parent_id: args.parent_id } : {}),
         ...(args.cover_key !== undefined ? { cover_key: args.cover_key } : {}),
       }, 'meta');
-      if (lastResult.receipt.status !== 'success') return lastResult;
-      if (typeof lastResult.receipt.revision === 'number') baseRev = lastResult.receipt.revision;
-    }
-
-    if (ops.length) {
-      lastResult = await execLegacy('patch_blocks', {
-        page_id: pageId,
-        base_revision: baseRev,
-        summary: typeof args.summary === 'string' ? args.summary : '编辑页面内容',
-        operations: ops,
-      }, 'patch');
       if (lastResult.receipt.status !== 'success') return lastResult;
       if (typeof lastResult.receipt.revision === 'number') baseRev = lastResult.receipt.revision;
     }
@@ -590,7 +592,7 @@ export async function executeHighLevelTool(
         pageId: lastReceipt?.pageId,
         pageTitle: lastReceipt?.pageTitle,
         revision: lastReceipt?.revision,
-        workspaceChanged: true,
+        workspaceChanged: outputs.some(out => Boolean(out.page_id || out.workspace_changed)),
       },
       modelOutput: { ok: true, completed: steps.length, results: outputs },
     };

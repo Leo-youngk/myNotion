@@ -178,6 +178,8 @@ export interface ChatMessage {
     outlineHash?: string;
     attachmentIds?: string[];
     sentAt?: string;
+    /** First full frame required by subsequent deltas. */
+    baseMessageId?: string;
   };
   createdAt: string;
 }

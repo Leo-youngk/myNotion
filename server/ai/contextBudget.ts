@@ -41,8 +41,8 @@ export function resolveContextLimits(contextWindow = 64_000, maxOutput?: number)
 
 export function mergeUsage(left: AiUsage | undefined, right: AiUsage | undefined): AiUsage | undefined {
   if (!left && !right) return undefined;
-  const total: AiUsage = {};
-  for (const key of ['inputTokens', 'outputTokens', 'cachedTokens'] as const) {
+  const total: AiUsage = { ...left, ...right };
+  for (const key of ['inputTokens', 'outputTokens', 'cachedTokens', 'cacheWriteTokens', 'reasoningTokens', 'modelCalls', 'toolCalls', 'callsAvoided', 'costUsd'] as const) {
     if (left?.[key] !== undefined || right?.[key] !== undefined) total[key] = (left?.[key] ?? 0) + (right?.[key] ?? 0);
   }
   return total;

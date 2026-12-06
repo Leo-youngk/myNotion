@@ -282,7 +282,7 @@ export async function tryFastPath(req: FastPathRequest): Promise<FastPathMatch |
   }
 
   // 4. Deterministic UI Navigation (only for workspace_admin)
-  if (!allowedTools) {
+  if (!allowedTools || allowedTools.has('navigate_workspace')) {
     if (/^(?:请)?(?:打开|进入|跳转到?)设置(?:页面)?$|^open settings$/i.test(clean)) {
       const res = await execTool('navigate_workspace', { action: 'open_settings' }, 'nav');
       if (res.receipt.status === 'success') {
