@@ -8,6 +8,7 @@ import type {
   ProviderMetadata,
   ProviderProtocol,
   ToolReceipt,
+  AiRunProgress,
 } from '../../src/types/workspace';
 import { reasoningProfile, supportsReasoningEffort } from '../../src/lib/modelReasoning';
 import { reasoningParameters } from './reasoning';
@@ -21,6 +22,8 @@ import type { WorkspaceStore } from '../db/store';
 import { GEMINI_FIRST_RESPONSE_MS, headerWaitMs, remainingFirstEventMs } from './providerTiming';
 import { ProviderRequestTrace, safeProviderEndpoint, safeUpstreamError, type ProviderTraceContext } from './providerTrace';
 import { CACHEABLE_READ_TOOLS, PARALLEL_READ_LIMIT, ToolReadCache, ToolResultReferences, canonicalArguments, type ToolEfficiencyMetrics } from './toolEfficiency';
+import { buildToolOutcomeReply } from './toolOutcomes';
+import type { AiRequestBudget } from './contextBudget';
 import {
   executeWorkspaceTool,
   getToolSchemasForAllowed,
@@ -305,7 +308,8 @@ function geminiThinking(ep: Endpoint, fast = false): { thinkingConfig?: { thinki
   return reasoningParameters(ep.model, ep.def.protocol, level);
 }
 
-async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace): Promise<Response> {
+async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace, onHeaders?: () => void, budget?: AiRequestBudget): Promise<Response> {
+  if (body !== undefined) budget?.reserve(body);
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal]);
   try {
@@ -327,6 +331,7 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
         : '模型接口返回 HTTP ' + response.status + hint;
       throw Object.assign(new Error(message + (detail.code ? '（' + detail.code + '）' : '')), { status: response.status, retryAfter, ...detail });
     }
+    onHeaders?.();
     return response;
   } catch (error) {
     controller.abort();
@@ -514,6 +519,8 @@ export interface StreamCompletionParams {
   onDelta: (chunk: string) => void;
   maxTokens?: number;
   temperature?: number;
+  budget?: AiRequestBudget;
+  onUsage?: (usage: AiUsage) => void;
 }
 
 interface AgentRunCallbacks {
@@ -523,10 +530,12 @@ interface AgentRunCallbacks {
   onUsage?: (usage: AiUsage) => void;
   /** Heartbeat (~1.5 s) while the model streams hidden reasoning; elapsed ms since the round started. */
   onThinking?: (elapsedMs: number) => void;
+  onProgress?: (phase: AiRunProgress['phase'], round?: number) => void;
 }
 
 export interface RunAgentTurnParams {
   reasoningEffort?: ReasoningEffort;
+  budget?: AiRequestBudget;
   store: WorkspaceStore;
   runId: string;
   modelRef: string;
@@ -575,6 +584,8 @@ interface ProtocolOptions {
   /** Called as soon as a tool call's name is known, before its (possibly long) arguments finish streaming. */
   onToolStart?: (name: string) => void;
   onThinking?: (elapsedMs: number) => void;
+  onProgress?: (phase: AiRunProgress['phase'], round?: number) => void;
+  budget?: AiRequestBudget;
 }
 
 const THINKING_BEAT_MS = 1_500;
@@ -595,6 +606,8 @@ export async function streamCompletion(params: StreamCompletionParams): Promise<
   const ep = endpoint(params.modelRef, params.overrides, params.reasoningEffort);
   const send = protocol(ep, { ...params, history: params.messages, tools: false });
   const round = await send(0);
+  params.budget?.observe(round.usage);
+  if (round.usage) params.onUsage?.(round.usage);
   if (!round.text.trim()) throw new ProviderStreamError('模型返回了空白回复');
   return round.text;
 }
@@ -618,6 +631,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
     ...params, trace: { id: params.runId, kind: 'app' }, system: params.systemInstruction, tools: ep.setup?.tools !== false, onDelta: params.callbacks.onDelta,
     onToolStart: (name) => { announced += 1; params.callbacks.onToolStart(name); },
     onThinking: params.callbacks.onThinking,
+    onProgress: params.callbacks.onProgress,
   });
   const receipts: ToolReceipt[] = [];
   const attempts = new Map<string, number>();
@@ -631,12 +645,20 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
     announced = 0;
     efficiency.modelRequests++;
     const result = await send(round);
+    params.budget?.observe(result.usage);
     fullText += result.text;
     if (result.usage) {
       usage = addUsage(usage, result.usage);
       params.callbacks.onUsage?.(usage);
     }
     if (!result.calls.length) {
+      // Some providers end with an empty text turn after a successful edit. Never leave only an action card.
+      if (!result.text.trim() && receipts.some(receipt => receipt.status === 'success' && (receipt.workspaceChanged || receipt.clientAction))) {
+        const outcome = buildToolOutcomeReply(receipts);
+        const suffix = (fullText.trim() ? '\n\n' : '') + outcome;
+        fullText += suffix;
+        params.callbacks.onDelta(suffix);
+      }
       const hasInteractiveOrActionCard = receipts.some(
         (r) => Boolean(r.choices?.options?.length) || r.status === 'pending_confirmation' || r.workspaceChanged || Boolean(r.clientAction),
       );
@@ -693,7 +715,15 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       index = end;
     }
     // The card itself is the response: no second model round to ask the same question again.
-    if (receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length)) return { fullText: fullText.trimEnd(), receipts, usage, efficiency };
+    if (receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length)) {
+      const outcome = buildToolOutcomeReply(receipts);
+      if (outcome) {
+        const suffix = (fullText.trim() ? '\n\n' : '') + outcome;
+        fullText += suffix;
+        params.callbacks.onDelta(suffix);
+      }
+      return { fullText: fullText.trimEnd(), receipts, usage, efficiency };
+    }
     result.appendResults(results);
   }
   throw new ProviderStreamError('工具轮次预算用完，已记录执行进度，可继续任务', true);
@@ -759,7 +789,10 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       ...(opts.fast && !ep.setup?.reasoning && !/kimi.*k3/i.test(ep.model) && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
     };
     const roundStartedAt = Date.now();
-    const response = await retryConnect(() => connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId), opts.signal, 2);
+    const response = await retryConnect(() => {
+      opts.onProgress?.('connecting', round + 1);
+      return connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId, undefined, () => opts.onProgress?.('waiting', round + 1), opts.budget);
+    }, opts.signal, 2);
     const beat = thinkingBeat(opts, roundStartedAt);
     const calls = new Map<number, { id: string; name: string; raw: string; announced?: boolean }>();
     const idToIdx = new Map<string, number>();
@@ -840,7 +873,9 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse');
     const trace = new ProviderRequestTrace(opts.trace || { id: 'gemini-' + crypto.randomUUID(), kind: 'provider-test' }, ep.def.id, ep.model, safeProviderEndpoint(url));
     try {
-    const response = await retryConnect(() => connect(ep, url, {
+    const response = await retryConnect(() => {
+    opts.onProgress?.('connecting', round + 1);
+    return connect(ep, url, {
       systemInstruction: { parts: [{ text: opts.system }] }, contents,
       ...(schemas?.gemini.length ? { tools: [{ functionDeclarations: schemas.gemini }] } : {}),
       generationConfig: {
@@ -848,7 +883,8 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
         ...geminiThinking(ep, opts.fast),
       },
-    }, opts.signal, opts.sessionId, trace), opts.signal, 2);
+    }, opts.signal, opts.sessionId, trace, () => opts.onProgress?.('waiting', round + 1), opts.budget);
+    }, opts.signal, 2);
     let text = '', stop = '';
     let usage: AiUsage | undefined;
     const beat = thinkingBeat(opts, roundStartedAt);
@@ -914,14 +950,17 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
   const nativeCaching = new URL(ep.base).hostname === 'api.anthropic.com';
   return async (round: number): Promise<Round> => {
     const roundStartedAt = Date.now();
-    const response = await retryConnect(() => connect(ep, anthropicPath(ep.base, '/messages'), {
+    const response = await retryConnect(() => {
+    opts.onProgress?.('connecting', round + 1);
+    return connect(ep, anthropicPath(ep.base, '/messages'), {
       model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192,
       system: nativeCaching ? [{ type: 'text', text: opts.system, cache_control: { type: 'ephemeral' } }] : opts.system,
       messages, stream: true, ...(nativeCaching ? { cache_control: { type: 'ephemeral' } } : {}),
       ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
       ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
       ...(opts.temperature !== undefined && !ep.setup?.reasoning ? { temperature: opts.temperature } : {}),
-    }, opts.signal, opts.sessionId), opts.signal, 2);
+    }, opts.signal, opts.sessionId, undefined, () => opts.onProgress?.('waiting', round + 1), opts.budget);
+    }, opts.signal, 2);
     const blocks: AnthropicPart[] = [];
     const partial = new Map<number, string>();
     let text = '', stop = '', done = false;

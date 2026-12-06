@@ -1000,7 +1000,7 @@ export class WorkspaceStore {
 
   listThreads(): ChatThread[] {
     return this.db.threads
-      .slice()
+      .map(({ contextCheckpoint: _checkpoint, ...thread }) => thread)
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
   }
 
@@ -1042,7 +1042,7 @@ export class WorkspaceStore {
 
   updateThread(
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'contextCheckpoint'>>
   ): ChatThread {
     const thread = this.db.threads.find((t) => t.id === threadId);
     if (!thread) throw new Error('对话不存在');
@@ -1053,6 +1053,7 @@ export class WorkspaceStore {
     if (patch.scope !== undefined) thread.scope = patch.scope;
     if (patch.pinned !== undefined) thread.pinned = patch.pinned;
     if (patch.draft !== undefined) thread.draft = patch.draft;
+    if (patch.contextCheckpoint !== undefined) thread.contextCheckpoint = structuredClone(patch.contextCheckpoint);
     if (patch.state !== undefined) thread.state = patch.state;
     if (patch.linkedPageId !== undefined) thread.linkedPageId = patch.linkedPageId;
     thread.updatedAt = new Date().toISOString();

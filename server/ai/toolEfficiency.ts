@@ -7,7 +7,7 @@ export const CACHEABLE_READ_TOOLS: ReadonlySet<string> = new Set([
   'search_workspace', 'list_pages', 'get_page', 'batch_get_pages', 'list_children',
   'find_duplicate_pages', 'find_broken_references', 'list_trash', 'list_recent',
   'list_page_revisions', 'read_page_revision', 'list_tool_operations', 'list_threads',
-  'get_thread', 'list_agents', 'list_attachments', 'read_attachment',
+  'get_thread', 'list_agents', 'list_attachments', 'read_attachment', 'read_conversation',
   'attachment_references', 'get_settings', 'search_youtube_videos',
 ]);
 export const PARALLEL_READ_LIMIT = 4;

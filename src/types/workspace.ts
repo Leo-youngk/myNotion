@@ -131,6 +131,8 @@ export interface ToolReceipt {
   revision?: number;
   previousRevision?: number;
   summary: string;
+  /** Factual changes computed from the saved before/after state. */
+  changes?: string[];
   error?: string;
   pendingArgs?: Record<string, unknown>;
   clientAction?: ClientAction;
@@ -164,6 +166,7 @@ export interface ChatMessage {
   modelRef?: string;
   toolReceipts?: ToolReceipt[];
   usage?: AiUsage;
+  contextInfo?: AiContextInfo;
   attachments?: MessageAttachment[];
   compactedMessages?: ChatMessage[];
   /** Set on an assistant reply that was replaced by "重新生成"; hidden in the UI and excluded from model history. */
@@ -184,6 +187,28 @@ export interface ChatThread {
   linkedPageId: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Model-independent checkpoint; original messages remain untouched. */
+  contextCheckpoint?: ConversationCheckpoint;
+}
+
+export interface ConversationCheckpoint {
+  version: 1;
+  throughMessageId: string;
+  sourceFingerprint: string;
+  sourceCount: number;
+  summary: string;
+  modelRef: string;
+  generatedAt: string;
+}
+
+export interface AiContextInfo {
+  estimatedInputTokens: number;
+  inputLimit: number;
+  runTokenLimit: number;
+  summarizedMessages: number;
+  modelChanged: boolean;
+  summaryUsage?: AiUsage;
+  summaryCreated?: boolean;
 }
 
 export interface ChatThreadWithMessages extends ChatThread {
@@ -325,7 +350,7 @@ export interface AgentRunEvent {
    * 'thinking' is a transient heartbeat (≈1.5 s while the model streams reasoning) carrying `elapsedMs`.
    * It is not replayed on reconnect; clients that don't know it simply ignore it.
    */
-  type: 'start' | 'delta' | 'tool_start' | 'tool_result' | 'confirmation_required' | 'usage' | 'finish' | 'error' | 'snapshot' | 'status' | 'thinking';
+  type: 'start' | 'delta' | 'tool_start' | 'tool_result' | 'confirmation_required' | 'usage' | 'finish' | 'error' | 'snapshot' | 'status' | 'thinking' | 'progress';
   runId: string;
   threadId: string;
   timestamp: string;
@@ -340,6 +365,14 @@ export interface AgentRunEvent {
   state?: AiRunSnapshot['state'];
   /** For 'thinking' heartbeats: ms since the current model round started. */
   elapsedMs?: number;
+  progress?: AiRunProgress;
+}
+
+export interface AiRunProgress {
+  phase: 'queued' | 'preparing' | 'attachments' | 'context' | 'compacting' | 'connecting' | 'waiting' | 'thinking' | 'tools' | 'responding' | 'finishing';
+  since: string;
+  /** Model turn, starting at one. This is not a completion percentage. */
+  round?: number;
 }
 
 /** Where a run's prompt came from. A choice-card reply never authorizes destructive tools by itself. */
@@ -392,6 +425,7 @@ export interface AiRunSnapshot {
   text: string;
   receipts: ToolReceipt[];
   usage?: AiUsage;
+  contextInfo?: AiContextInfo;
   error?: string;
   startedAt: string;
   updatedAt: string;
@@ -406,6 +440,7 @@ export interface AiRunSnapshot {
   origin?: AiRunOrigin;
   /** Destructive tools always need a confirmation card in this run (e.g. it was started by a choice-card reply). */
   confirmDestructive?: boolean;
+  progress?: AiRunProgress;
 }
 
 export interface ToolOperationRecord {

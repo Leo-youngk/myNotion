@@ -319,14 +319,16 @@ test('background conversation activity follows each thread state across selectio
   } finally { await fixture.close(); }
 });
 
-test('waiting animation is text-free, keeps the trace container, and stops on completion', async () => {
+test('waiting status shows a real stage beside the animation, keeps the trace container, and stops on completion', async () => {
   const fixture = await renderSheets(React.createElement(AiThinkingActivity, traceProps));
   try {
     const trace = fixture.host.querySelector('[data-ai-trace]');
     const indicator = fixture.host.querySelector('[data-ai-activity]')!;
     assert.ok(indicator);
     assert.equal(indicator.textContent, '');
-    assert.equal(indicator.getAttribute('aria-label'), '正在思考');
+    assert.equal(indicator.getAttribute('aria-label'), '任务已收到，等待开始');
+    assert.equal(fixture.host.querySelector('[data-ai-progress-label]')?.textContent, '任务已收到，等待开始');
+    assert.ok(fixture.host.querySelector('[data-ai-wait-detail]'));
     await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, activeToolName: 'get_page', thinkingElapsedMs: 5000 })));
     assert.equal(fixture.host.querySelector('[data-ai-activity]'), indicator);
     assert.equal(indicator.getAttribute('aria-label'), '正在读取页面');

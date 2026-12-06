@@ -19,7 +19,8 @@
     "test:properties": "node --import tsx --test src/lib/invariants.property.test.ts server/invariants.property.test.ts src/lib/markdownCjk.test.ts src/lib/pwaUpdates.test.ts src/lib/interactions.test.ts",
     "verify:invariants": "node --import tsx scripts/check-invariants.ts",
     "benchmark:core": "node --import tsx scripts/benchmark-core.ts",
-    "benchmark:ai": "node --import tsx scripts/benchmark-ai.ts"
+    "benchmark:ai": "node --import tsx scripts/benchmark-ai.ts",
+    "benchmark:context": "node --import tsx scripts/benchmark-context.ts"
   },
   "dependencies": {
     "@blocknote/core": "^0.57.0",

@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import type { ToolReceipt } from '../types/workspace';
 import { NOTION_SPRINGS } from '../lib/motion';
+import type { AiRunProgress } from '../types/workspace';
+import { describeRunProgress, type RunConnection } from '../lib/aiProgress';
 
 interface AiThinkingActivityProps {
   isStreaming: boolean;
@@ -25,6 +27,9 @@ interface AiThinkingActivityProps {
   choicesInteractive?: boolean;
   /** Elapsed ms from the latest 'thinking' heartbeat while the model reasons; undefined when not reasoning. */
   thinkingElapsedMs?: number;
+  progress?: AiRunProgress;
+  connection?: RunConnection;
+  runStartedAt?: string;
   /** Pending confirmation cards on this reply can no longer be confirmed (older than 30 min or a newer reply exists). */
   confirmationsExpired?: boolean;
   /** 'trace' renders thinking + step timeline above text; 'cards' renders created/edited page & choice cards below text (Video 01:01) */
@@ -134,6 +139,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   onSelectChoice,
   choicesInteractive = false,
   thinkingElapsedMs,
+  progress, connection, runStartedAt,
   confirmationsExpired = false,
   section = 'all',
 }) => {
@@ -142,6 +148,16 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   const traceId = useId();
   const [pickedChoices, setPickedChoices] = useState<Record<string, string>>({});
   const [confirmBusyOpId, setConfirmBusyOpId] = useState<string | null>(null);
+  const [clock, setClock] = useState(Date.now);
+
+  useEffect(() => {
+    if (!isStreaming || section === 'cards') return;
+    const tick = () => { if (document.visibilityState !== 'hidden') setClock(Date.now()); };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
+  }, [isStreaming, section]);
 
   useEffect(() => {
     if (isStreaming || receipts.length > 0 || (elapsedMs ?? 0) >= 900) setTraceSeen(true);
@@ -187,17 +203,11 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
       });
   };
 
-  const isThinking = isStreaming && !activeToolName && thinkingElapsedMs !== undefined;
-  const thinkingLabel = isThinking && thinkingElapsedMs! >= 1000
-    ? `正在思考 · ${Math.round(thinkingElapsedMs! / 1000)} 秒`
-    : '正在思考';
-  const activeLabel = activeToolName
-    ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务'
-    : isThinking
-      ? thinkingLabel
-      : !hasContent
-        ? '正在思考'
-        : '正在回答';
+  const liveProgress = describeRunProgress({ progress, connection, startedAt: runStartedAt, now: clock,
+    activeToolLabel: activeToolName ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务' : undefined,
+    completedSteps: receipts.filter(receipt => receipt.status === 'success').length,
+    hasContent, thinking: thinkingElapsedMs !== undefined });
+  const activeLabel = liveProgress.label;
 
   // Post-reply action cards: actual mutations, interactive choice prompts, pending/cancelled confirmations,
   // or UNRECOVERED failed WRITE operations. Read-only misses and transient retries that later succeeded
@@ -247,7 +257,13 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
             className="h-6 max-w-full min-w-0 inline-flex items-center gap-1 text-[14px] leading-6 text-[#8F8E8A] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
           >
             {showLiveTrace ? (
-              <AiActivityIndicator label={activeLabel} />
+              <>
+                <span role="status" aria-live="polite" className="min-w-0 inline-flex items-center gap-1.5">
+                  <AiActivityIndicator label={activeLabel} />
+                  <span aria-hidden="true" data-ai-progress-label="" className="truncate">{activeLabel}</span>
+                </span>
+                <span aria-hidden="true" className="shrink-0 pl-1 text-[12px] tabular-nums text-[#A5A4A0]">{liveProgress.elapsedSeconds} 秒</span>
+              </>
             ) : (
               <span className="truncate tabular-nums">
                 {elapsedMs !== undefined && elapsedMs >= 900
@@ -265,6 +281,12 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
               />
             )}
           </button>
+
+          {showLiveTrace && (
+            <div data-ai-wait-detail="" className="h-5 max-w-full truncate text-[12px] leading-5 text-[#A5A4A0] dark:text-[#8E8C87]">
+              {liveProgress.detail}
+            </div>
+          )}
 
           <AnimatePresence initial={false}>
             {traceExpanded && (traceSteps.length > 0 || activeToolName) && (
