@@ -343,7 +343,7 @@ export async function runWorkloadSuite(
 ): Promise<BenchmarkReport> {
   const { store, keyPages } = buildRealisticWorkspace();
   const blobs = { put: async () => {}, get: async () => null, delete: async () => {} };
-  const attachments = new AttachmentService(store, blobs);
+  const attachments = new AttachmentService(store, blobs, async bytes => new TextDecoder().decode(bytes));
   const overrides = {
     [provider.id]: { endpoint: provider.endpoint, apiKey: 'bench-key', models: [provider.modelRef.split(':')[1]] },
   };

@@ -81,9 +81,10 @@ export const CostObservabilityPage: React.FC<CostObservabilityPageProps> = ({ ba
         </button>
       }
     >
+      <p className="px-4 pb-3 text-xs text-[#787774]">Token 优先取供应商回传；费用与节省按内置参考价估算，实际以供应商账单为准。</p>
       {!loading && (!totals || totals.requests === 0) ? (
         <SettingsEmpty icon={<BarChart3 className="w-10 h-10" strokeWidth={1.6} />} title="暂无 AI 用量记录">
-          发起对话、编辑器 AI 改写或本地快捷指令后，这里会实时统计真实 Token、KV 缓存命中率、模型调用次数与实际 API 费用。
+          发起对话、编辑器 AI 改写或本地快捷指令后，这里会统计 Token、缓存命中率、模型调用次数与预估费用。
         </SettingsEmpty>
       ) : totals ? (
         <>
@@ -91,11 +92,11 @@ export const CostObservabilityPage: React.FC<CostObservabilityPageProps> = ({ ba
             header="实时费用与效率"
             footer={
               totals.costReductionFactor > 1
-                ? `对比未优化基线估算节省 ${formatUsd(totals.savingsUsd)}（成本下降 ${totals.costReductionFactor.toFixed(1)}×）。所有 Token 与缓存读数直接来自模型接口回执。`
+                ? `对比未优化基线估算节省 ${formatUsd(totals.savingsUsd)}（成本下降 ${totals.costReductionFactor.toFixed(1)}×）。Token 优先使用供应商回执，缺失时标为估算。`
                 : '所有 Token、缓存读取与推理计数均优先记录上游模型接口真实回执。'
             }
           >
-            <SettingsRow label="累计实际 API 费用" detail={<span className="tabular-nums font-medium">{formatUsd(totals.costUsd)}</span>} />
+            <SettingsRow label="累计预估 API 费用" detail={<span className="tabular-nums font-medium">{formatUsd(totals.costUsd)}</span>} />
             <SettingsRow
               label="按 100 万次/天折算"
               sublabel={totals.projectedBaselineDailyAt1MUsd > 0 ? `基线估算 ${formatUsd(totals.projectedBaselineDailyAt1MUsd)}/天` : undefined}

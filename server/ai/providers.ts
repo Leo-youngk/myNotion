@@ -1,39 +1,41 @@
 
 import type {
   AiUsage,
+  ReasoningEffort,
   AgentCapabilityProfile,
   ContextScope,
   ModelOption,
   ProviderMetadata,
   ProviderProtocol,
   ToolReceipt,
+  AiRunProgress,
 } from '../../src/types/workspace';
+import { reasoningProfile, supportsReasoningEffort } from '../../src/lib/modelReasoning';
+import { reasoningParameters } from './reasoning';
+import { createHash } from 'node:crypto';
 import { validateSafeExternalUrl } from '../../src/lib/workspaceLogic';
 import type { AttachmentService } from '../files/attachments';
+import type { YoutubeService } from '../youtube/service';
 import type { ProviderSetup } from '../db/seed';
 import { iterateSse, parseSseJson, parseToolArguments, ProviderStreamError, requestWithTimeout } from './sse';
 import type { WorkspaceStore } from '../db/store';
+import { GEMINI_FIRST_RESPONSE_MS, headerWaitMs, remainingFirstEventMs } from './providerTiming';
+import { ProviderRequestTrace, safeProviderEndpoint, safeUpstreamError, type ProviderTraceContext } from './providerTrace';
+import { getCompactSchemasForAllowed } from './tools';
+import { COMPACT_TOOLS } from './highLevelTools';
+import { enrichUsageWithCost } from './telemetry';
+import { CACHEABLE_READ_TOOLS, PARALLEL_READ_LIMIT, ToolReadCache, ToolResultReferences, canonicalArguments, type ToolEfficiencyMetrics } from './toolEfficiency';
+import { buildToolOutcomeReply } from './toolOutcomes';
+import { estimateRequestTokens, estimateTextTokens, type AiRequestBudget } from './contextBudget';
 import {
   executeWorkspaceTool,
-  getCompactToolSchemasForProfile,
   getToolSchemasForAllowed,
   workspaceTools,
 } from './tools';
-import { COMPACT_TOOLS } from './highLevelTools';
-import { enrichUsageWithCost, estimateJsonTokens } from './telemetry';
 
 // Lazy: tools.ts and providers.ts import each other, so workspaceTools may not be initialized at module load.
 let knownToolNames: Set<string> | null = null;
-const isKnownToolName = (name: string) =>
-  (knownToolNames ??= new Set([...workspaceTools.map((tool) => tool.name), ...COMPACT_TOOLS.map((t) => t.name)])).has(name);
-
-/** Deterministic canonical JSON stringifier (sorted object keys) for loop detection & deduplication. */
-export function canonicalStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(canonicalStringify).join(',') + ']';
-  const keys = Object.keys(value as Record<string, unknown>).sort();
-  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalStringify((value as Record<string, unknown>)[k])).join(',') + '}';
-}
+const isKnownToolName = (name: string) => (knownToolNames ??= new Set([...workspaceTools.map((tool) => tool.name), ...COMPACT_TOOLS.map(t => t.name)])).has(name);
 
 export interface RunGuardrails {
   maxToolOutputBytes: number;
@@ -48,6 +50,8 @@ export const DEFAULT_RUN_GUARDRAILS: RunGuardrails = {
   maxRunCostUsd: 2.5,
   maxIdenticalCalls: 3,
 };
+
+export const canonicalStringify = canonicalArguments;
 
 export interface ProviderTestResult {
   ok: boolean;
@@ -212,11 +216,16 @@ const PROVIDERS: ProviderDef[] = [
 ];
 
 export type ProviderOverrides = Record<string, ProviderSetup>;
+let metadataSignature = '';
+let cachedMetadata: ProviderMetadata[] = [];
+const discoveryCache = new Map<string, { expires: number; promise: Promise<string[]> }>();
 const processSessionId = 'mynotion-' + Math.random().toString(36).slice(2);
 const getProviderDef = (id: string) => PROVIDERS.find((provider) => provider.id === id);
 
 export function getProvidersMetadata(overrides: ProviderOverrides = {}): ProviderMetadata[] {
-  return PROVIDERS.map((provider) => {
+  const signature = JSON.stringify([overrides, PROVIDERS.map((provider) => [Boolean(provider.apiKey()), provider.baseUrl(), provider.models()])]);
+  if (signature === metadataSignature) return cachedMetadata;
+  const metadata = PROVIDERS.map((provider) => {
     const setup = overrides[provider.id];
     const endpoint = setup?.endpoint || provider.baseUrl();
     const names = setup?.models?.length ? setup.models : provider.models();
@@ -229,11 +238,15 @@ export function getProvidersMetadata(overrides: ProviderOverrides = {}): Provide
         const options = { ...setup, ...setup?.modelSettings?.[modelName] };
         return ({
         id: provider.id + ':' + modelName, providerId: provider.id, protocol: provider.protocol, modelName, label: modelName,
+        reasoning: { levels: reasoningProfile(modelName, provider.protocol).levels, defaultEffort: options.reasoning && supportsReasoningEffort(modelName, provider.protocol, options.reasoning) ? options.reasoning : undefined },
         capabilities: { streaming: true, tools: options.tools !== false, structuredOutput: true,
           vision: options.vision ?? provider.vision, contextWindow: options.contextWindow || provider.contextWindow },
       }); }),
     };
   });
+  metadataSignature = signature;
+  cachedMetadata = metadata;
+  return metadata;
 }
 
 export function resolveModelRef(modelRef: string) {
@@ -275,11 +288,15 @@ interface Endpoint {
   setup?: ProviderSetup;
 }
 
-function endpoint(modelRef: string, overrides: ProviderOverrides = {}): Endpoint {
+function endpoint(modelRef: string, overrides: ProviderOverrides = {}, effort?: ReasoningEffort): Endpoint {
   const resolved = resolveModelRef(modelRef);
   if (!resolved) throw new Error('请先选择一个有效的 AI 模型');
   const def = getProviderDef(resolved.providerId)!;
   const setup = { ...overrides[def.id], ...overrides[def.id]?.modelSettings?.[resolved.modelName] };
+  if (effort && effort !== 'auto') {
+    if (!supportsReasoningEffort(resolved.modelName, def.protocol, effort)) throw new Error('当前模型不支持所选思考强度');
+    setup.reasoning = effort;
+  }
   const key = setup?.apiKey || def.apiKey();
   if (!key) throw new Error('「' + def.name + '」还没填 API Key');
   const config = validateSafeExternalUrl(setup?.endpoint || def.baseUrl());
@@ -304,7 +321,14 @@ function headers(ep: Endpoint, sessionId: string | undefined, isStream: boolean)
 const anthropicPath = (base: string, path: string) => (base.endsWith('/v1') ? base : base + '/v1') + path;
 const geminiPath = (base: string, path: string) => (/\/v1(?:beta)?$/.test(base) ? base : base + '/v1beta') + path;
 
-async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string): Promise<Response> {
+// Gemini 3+ uses levels; sending these to older models is an INVALID_ARGUMENT error.
+function geminiThinking(ep: Endpoint, fast = false): { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } } {
+  const level = fast ? 'low' : ep.setup?.reasoning;
+  return reasoningParameters(ep.model, ep.def.protocol, level);
+}
+
+async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace, onHeaders?: () => void, budget?: AiRequestBudget): Promise<Response> {
+  if (body !== undefined) budget?.reserve(body);
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal]);
   try {
@@ -313,22 +337,93 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
       method: isStream ? 'POST' : 'GET',
       body: isStream ? JSON.stringify(body) : undefined,
       headers: headers(ep, sessionId, isStream), redirect: 'manual', signal: linked,
-    }), signal, 30_000, '模型接口连接超时');
+    }), signal, headerWaitMs(ep.def.protocol, isStream), ep.def.protocol === 'gemini' && isStream ? '等待 Gemini 首次响应超时（尚未收到响应头）' : '模型接口连接超时');
+    trace?.headers(response.status);
     if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
+      if (trace) trace.stage = 'http_error';
+      const detail = await readUpstreamError(response, signal);
       const retry = response.headers.get('Retry-After');
       const retryAfter = retry ? (/^\d+(?:\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : undefined;
       const hint = response.status === 429 ? '，请求频率已达到上游限制' : '';
       const message = response.status === 401 || response.status === 403
         ? 'API Key 无效或没有权限（HTTP ' + response.status + '）'
         : '模型接口返回 HTTP ' + response.status + hint;
-      throw Object.assign(new Error(message), { status: response.status, retryAfter });
+      throw Object.assign(new Error(message + (detail.code ? '（' + detail.code + '）' : '')), { status: response.status, retryAfter, ...detail });
     }
+    onHeaders?.();
     return response;
   } catch (error) {
     controller.abort();
+    if (error instanceof ProviderStreamError) Object.assign(error, { code: 'LOCAL_HEADER_TIMEOUT', category: 'local_header_timeout' });
     throw error;
   }
+}
+
+async function readUpstreamError(response: Response, signal: AbortSignal) {
+  if (!response.body) return {};
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (text.length < 16_384) {
+      const part = await requestWithTimeout(reader.read(), signal, 3000, '读取模型错误响应超时');
+      if (part.done) break;
+      text += decoder.decode(part.value.subarray(0, 16_384 - text.length), { stream: true });
+    }
+    text += decoder.decode();
+    return safeUpstreamError(JSON.parse(text));
+  } catch { return {}; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
+/** Authenticated diagnostic only: fixed minimal payload, no history/tools, same saved key and endpoint. */
+export async function diagnoseGemini(modelRef: string, overrides: ProviderOverrides, signal: AbortSignal,
+  options: { thinkingLevel?: 'low' | 'medium' | 'high'; transport?: 'stream' | 'json' } = {}) {
+  const ep = endpoint(modelRef, overrides);
+  if (ep.def.protocol !== 'gemini') throw new Error('此诊断仅用于 Gemini 原生协议');
+  const streaming = options.transport !== 'json';
+  const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + (streaming ? ':streamGenerateContent?alt=sse' : ':generateContent'));
+  const trace = new ProviderRequestTrace({ id: 'probe-' + crypto.randomUUID(), kind: 'direct' }, ep.def.id, ep.model, safeProviderEndpoint(url));
+  const controller = new AbortController();
+  const linked = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(110_000)]);
+  let stop = '', outputChars = 0, code: string | undefined, category: string | undefined, upstreamStatus: number | undefined;
+  let ok = false, failureKind: string | null = null;
+  const thinking = options.thinkingLevel ? geminiThinking({ ...ep, setup: { ...ep.setup, reasoning: options.thinkingLevel } }) : geminiThinking(ep);
+  try {
+    const response = await requestWithTimeout(providerFetch(ep.def, url, {
+      method: 'POST', headers: { ...headers(ep, undefined, true), Accept: streaming ? 'text/event-stream' : 'application/json' }, signal: linked, redirect: 'manual',
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply only OK.' }] }], generationConfig: { maxOutputTokens: 2048, ...thinking } }),
+    }), linked, 90_000, '等待 Gemini 响应头超时');
+    trace.headers(response.status);
+    if (!response.ok) {
+      trace.stage = 'http_error';
+      ({ code, category, upstreamStatus } = await readUpstreamError(response, linked));
+      throw new Error('upstream_http');
+    }
+    async function* payloads() {
+      if (streaming) yield* iterateSse(response, linked);
+      else yield await requestWithTimeout(response.text(), linked, 15_000, '读取 Gemini 响应超时');
+    }
+    for await (const payload of payloads()) {
+      trace.event();
+      const event = parseSseJson<GeminiEvent>(payload);
+      if (event.error) { ({ code, category, upstreamStatus } = safeUpstreamError(event)); throw new Error('upstream_stream'); }
+      const candidate = event.candidates?.[0];
+      stop = candidate?.finishReason || stop;
+      for (const part of candidate?.content?.parts || []) if (part.text && !part.thought) { trace.text(); outputChars += part.text.length; }
+    }
+    ok = stop === 'STOP' && outputChars > 0;
+    trace.emit(ok ? 'done' : 'incomplete');
+  } catch (error) {
+    failureKind = code || upstreamStatus || trace.stage === 'http_error' ? 'upstream_error'
+      : signal.aborted ? 'cancelled' : error instanceof ProviderStreamError || linked.aborted ? 'local_deadline' : 'transport_error';
+    trace.error(code, category, upstreamStatus);
+  }
+  finally { controller.abort(); }
+  return { ok, modelRef, endpoint: trace.endpoint, traceId: trace.context.id, httpStatus: trace.status ?? null,
+    transport: streaming ? 'stream' : 'json', thinkingLevel: thinking.thinkingConfig?.thinkingLevel ?? 'model-default', failureKind,
+    headersMs: trace.headersMs ?? null, firstEventMs: trace.firstEventMs ?? null, firstTextMs: trace.firstTextMs ?? null,
+    totalMs: Date.now() - trace.started, failureStage: ok ? null : trace.stage, code: code ?? null, category: category ?? null, upstreamStatus: upstreamStatus ?? null, finishReason: stop || null, outputChars };
 }
 
 async function retryConnect(request: () => Promise<Response>, signal: AbortSignal, retries: number): Promise<Response> {
@@ -346,6 +441,16 @@ async function retryConnect(request: () => Promise<Response>, signal: AbortSigna
 
 export async function listProviderModels(providerId: string, overrides: ProviderOverrides = {}): Promise<string[]> {
   const ep = endpoint(providerId + ':discovery', overrides);
+  const key = createHash('sha256').update(JSON.stringify([ep.def.id, ep.base, ep.key])).digest('hex');
+  const cached = discoveryCache.get(key);
+  if (cached && cached.expires > Date.now()) return (await cached.promise).slice();
+  const promise = discoverProviderModels(ep).catch((error) => { if (discoveryCache.get(key)?.promise === promise) discoveryCache.delete(key); throw error; });
+  if (discoveryCache.size >= 24) discoveryCache.clear();
+  discoveryCache.set(key, { expires: Date.now() + 60_000, promise });
+  return (await promise).slice();
+}
+
+async function discoverProviderModels(ep: Endpoint): Promise<string[]> {
   const url = ep.def.protocol === 'gemini' ? geminiPath(ep.base, '/models?pageSize=100')
     : ep.def.protocol === 'anthropic' ? anthropicPath(ep.base, '/models?limit=100') : ep.base + '/models';
   const signal = AbortSignal.timeout(20_000);
@@ -368,8 +473,8 @@ export async function testProviderConnection(providerId: string, overrides: Prov
     if (resolveModelRef(selected)?.providerId !== providerId) throw new Error('请选择要验证的服务商模型');
     await streamCompletion({
       modelRef: selected, overrides, system: 'Reply with OK.',
-      messages: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(35_000),
-      maxTokens: 16, onDelta: () => {}, fast: true,
+      messages: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(protocol === 'gemini' ? GEMINI_FIRST_RESPONSE_MS + 5000 : 35_000),
+      maxTokens: protocol === 'gemini' ? 2048 : 512, onDelta: () => {}, fast: true,
     });
     return { ok: true, protocol, latencyMs: Date.now() - start, message: '已收到所选模型的完整流式回复', detectedModels };
   } catch (error) {
@@ -393,6 +498,13 @@ export async function quickTestProvider(providerId: string, overrides: ProviderO
   try {
     if (!def || !model) throw new Error('没有可测试的模型');
     const ep = endpoint(modelRef, overrides);
+    if (def.protocol === 'gemini') {
+      // Key-save checks validate authentication and model availability, without starting a billed generation.
+      // A slow first inference must not be reported as an invalid key or failed network connection.
+      const response = await connect(ep, geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model)), undefined, AbortSignal.timeout(timeoutMs));
+      await response.body?.cancel();
+      return { ok: true, latencyMs: Date.now() - start, message: 'Key 与模型已验证', modelRef };
+    }
     const send = protocol(ep, {
       system: 'Reply with OK.', history: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(timeoutMs),
       maxTokens: 32, fast: true, tools: false, onDelta: () => {},
@@ -416,6 +528,7 @@ export interface ModelImage { mimeType: string; base64: string }
 interface ModelMessage { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }
 export interface StreamCompletionParams {
   modelRef: string;
+  reasoningEffort?: ReasoningEffort;
   overrides?: ProviderOverrides;
   system: string;
   messages: ModelMessage[];
@@ -425,6 +538,8 @@ export interface StreamCompletionParams {
   onDelta: (chunk: string) => void;
   maxTokens?: number;
   temperature?: number;
+  budget?: AiRequestBudget;
+  onUsage?: (usage: AiUsage) => void;
 }
 
 interface AgentRunCallbacks {
@@ -434,9 +549,12 @@ interface AgentRunCallbacks {
   onUsage?: (usage: AiUsage) => void;
   /** Heartbeat (~1.5 s) while the model streams hidden reasoning; elapsed ms since the round started. */
   onThinking?: (elapsedMs: number) => void;
+  onProgress?: (phase: AiRunProgress['phase'], round?: number) => void;
 }
 
 export interface RunAgentTurnParams {
+  reasoningEffort?: ReasoningEffort;
+  budget?: AiRequestBudget;
   store: WorkspaceStore;
   runId: string;
   modelRef: string;
@@ -452,19 +570,18 @@ export interface RunAgentTurnParams {
   toolRoundBudget?: number;
   resumeFrom?: string;
   attachments?: AttachmentService;
+  youtube?: YoutubeService;
   timeZone?: string;
   allowedTools?: ReadonlySet<string> | null;
   cancelThread?: (threadId: string) => void;
   /** Destructive tools always ask for confirmation in this run. */
   forceConfirm?: boolean;
   capabilityProfile?: AgentCapabilityProfile;
-  /** Optimization flags (enabled by default; toggleable for ablation experiments). */
   useCompactTools?: boolean;
   enableProtocolCaching?: boolean;
   enableRunReadDedup?: boolean;
   enableTerminalCardShortCircuit?: boolean;
   guardrails?: Partial<RunGuardrails>;
-  /** Pages already present at exact revision in the warm prompt context (for read dedup). */
   knownContextPageRevisions?: Record<string, number>;
 }
 
@@ -478,6 +595,9 @@ interface Round {
 }
 
 interface ProtocolOptions {
+  useCompactTools?: boolean;
+  enableProtocolCaching?: boolean;
+  trace?: ProviderTraceContext;
   system: string;
   history: ModelMessage[];
   signal: AbortSignal;
@@ -487,14 +607,12 @@ interface ProtocolOptions {
   fast?: boolean;
   tools: boolean;
   allowedTools?: ReadonlySet<string> | null;
-  capabilityProfile?: AgentCapabilityProfile;
-  scope?: ContextScope;
-  useCompactTools?: boolean;
-  enableProtocolCaching?: boolean;
   onDelta: (text: string) => void;
   /** Called as soon as a tool call's name is known, before its (possibly long) arguments finish streaming. */
   onToolStart?: (name: string) => void;
   onThinking?: (elapsedMs: number) => void;
+  onProgress?: (phase: AiRunProgress['phase'], round?: number) => void;
+  budget?: AiRequestBudget;
 }
 
 const THINKING_BEAT_MS = 1_500;
@@ -511,31 +629,19 @@ function thinkingBeat(opts: Pick<ProtocolOptions, 'onThinking'>, startedAt: numb
   };
 }
 
-export async function streamCompletionWithUsage(params: StreamCompletionParams): Promise<{ text: string; usage?: AiUsage }> {
-  const ep = endpoint(params.modelRef, params.overrides);
-  const send = protocol(ep, { ...params, history: params.messages, tools: false, enableProtocolCaching: true });
-  const round = await send(0);
+export async function streamCompletionWithUsage(params: StreamCompletionParams): Promise<{text: string; usage?: AiUsage}> {
+  const ep = endpoint(params.modelRef, params.overrides, params.reasoningEffort);
+  const round = await protocol(ep, { ...params, history: params.messages, tools: false })(0);
+  params.budget?.observe(round.usage);
+  const usage = round.usage ? enrichUsageWithCost(params.modelRef, { ...round.usage, modelCalls: 1, toolCalls: 0, usageSource: round.usage.usageSource || 'provider' }) : undefined;
+  if (usage) params.onUsage?.(usage);
   if (!round.text.trim()) throw new ProviderStreamError('模型返回了空白回复');
-  const enriched = round.usage
-    ? enrichUsageWithCost(params.modelRef, { ...round.usage, modelCalls: 1, toolCalls: 0, callsAvoided: 0, usageSource: 'provider' })
-    : undefined;
-  return { text: round.text, usage: enriched };
+  return {text: round.text, usage};
 }
-
 export async function streamCompletion(params: StreamCompletionParams): Promise<string> {
-  const { text } = await streamCompletionWithUsage(params);
-  return text;
+  return (await streamCompletionWithUsage(params)).text;
 }
 
-function addUsage(total: AiUsage | undefined, usage: AiUsage): AiUsage {
-  const merged: AiUsage = { ...total };
-  for (const key of ['inputTokens', 'outputTokens', 'cachedTokens', 'cacheWriteTokens', 'reasoningTokens'] as const) {
-    if (usage[key] !== undefined) merged[key] = (merged[key] ?? 0) + usage[key]!;
-  }
-  return merged;
-}
-
-/** Build a deduplication key for pure read tool calls so identical unchanged reads within a run cost ~0 tokens. */
 export function computeReadDedupKey(store: WorkspaceStore, name: string, args: Record<string, unknown>): string | null {
   if (name === 'get_page' && typeof args.page_id === 'string') {
     const page = store.getPage(args.page_id);
@@ -575,170 +681,132 @@ export function computeReadDedupKey(store: WorkspaceStore, name: string, args: R
   return null;
 }
 
-/** Bound any single tool output payload to prevent accidental megabyte context blowups. */
-function clipToolOutput(output: Json, maxBytes = 64_000): { payload: Json; byteLength: number } {
-  const serialized = JSON.stringify(output);
-  const byteLength = new TextEncoder().encode(serialized).byteLength;
-  if (byteLength <= maxBytes) return { payload: output, byteLength };
-  const preview = serialized.slice(0, Math.floor(maxBytes * 0.6));
-  const clipped: Json = {
-    ok: output.ok ?? true,
-    truncated: true,
-    original_bytes: byteLength,
-    note: '工具返回体积过大，已截断。请使用更小的 limit / offset 分页读取。',
-    preview,
-  };
-  return { payload: clipped, byteLength: new TextEncoder().encode(JSON.stringify(clipped)).byteLength };
+function accountedUsage(usage: AiUsage | undefined, request: unknown, text: string): AiUsage {
+  const estimated = usage?.inputTokens === undefined || usage?.outputTokens === undefined;
+  return { ...usage, inputTokens: usage?.inputTokens ?? estimateRequestTokens(request),
+    outputTokens: usage?.outputTokens ?? estimateTextTokens(text),usageSource:estimated ? 'estimated' : 'provider' };
 }
 
-export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[]; usage?: AiUsage }> {
-  const ep = endpoint(params.modelRef, params.overrides);
-  const guardrails: RunGuardrails = { ...DEFAULT_RUN_GUARDRAILS, ...params.guardrails };
-  const enableRunReadDedup = params.enableRunReadDedup !== false;
-  const enableTerminalCardShortCircuit = params.enableTerminalCardShortCircuit !== false;
+function addUsage(total: AiUsage | undefined, usage: AiUsage): AiUsage {
+  const merged: AiUsage = { ...total, usageSource: total?.usageSource === 'estimated' || usage.usageSource === 'estimated' ? 'estimated' : 'provider' };
+  for (const key of ['inputTokens', 'outputTokens', 'cachedTokens', 'cacheWriteTokens', 'reasoningTokens'] as const) {
+    if (usage[key] !== undefined) merged[key] = (merged[key] ?? 0) + usage[key]!;
+  }
+  return merged;
+}
+
+export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[]; usage?: AiUsage; efficiency: ToolEfficiencyMetrics }> {
+  const ep = endpoint(params.modelRef, params.overrides, params.reasoningEffort);
+  const efficiency: ToolEfficiencyMetrics = { modelRequests: 0, toolCalls: 0, readCacheHits: 0, parallelReadBatches: 0, reusedResultChars: 0 };
+  const guardrails = { ...DEFAULT_RUN_GUARDRAILS, ...params.guardrails };
+  const reads = new ToolReadCache(params.store, efficiency);
+  const references = new ToolResultReferences(efficiency);
   // Tools announced early (name seen in the stream) aren't announced again right before they execute.
   let announced = 0;
   const send = protocol(ep, {
-    ...params,
-    system: params.systemInstruction,
-    tools: ep.setup?.tools !== false,
-    useCompactTools: params.useCompactTools ?? true,
-    enableProtocolCaching: params.enableProtocolCaching ?? true,
-    onDelta: params.callbacks.onDelta,
+    ...params, trace: { id: params.runId, kind: 'app' }, system: params.systemInstruction, tools: ep.setup?.tools !== false, onDelta: params.callbacks.onDelta,
     onToolStart: (name) => { announced += 1; params.callbacks.onToolStart(name); },
     onThinking: params.callbacks.onThinking,
+    onProgress: params.callbacks.onProgress,
   });
   const receipts: ToolReceipt[] = [];
   const attempts = new Map<string, number>();
-  const seenReads = new Set<string>();
   const budget = Math.min(100, Math.max(1, params.toolRoundBudget ?? 36));
   let fullText = '';
   let usage: AiUsage | undefined;
   let calls = 0;
-  let modelCalls = 0;
-  let callsAvoided = 0;
-  let cumulativeToolOutputBytes = 0;
-
+  let outputBytes = 0;
+  const finalUsage = () => enrichUsageWithCost(params.modelRef, { ...usage, modelCalls: efficiency.modelRequests, toolCalls: calls,
+    callsAvoided: receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length) ? 1 : 0, usageSource: usage?.usageSource || (usage?.inputTokens === undefined ? 'estimated' : 'provider') });
+  const interactiveSignatures = new Set<string>();
   for (let round = 0; round < budget; round++) {
     params.signal.throwIfAborted();
     announced = 0;
-    modelCalls += 1;
+    efficiency.modelRequests++;
     const result = await send(round);
+    params.budget?.observe(result.usage);
     fullText += result.text;
     if (result.usage) {
       usage = addUsage(usage, result.usage);
-      const enrichedLive = enrichUsageWithCost(params.modelRef, { ...usage, modelCalls, toolCalls: calls, callsAvoided, usageSource: 'provider' });
-      usage = enrichedLive;
-      params.callbacks.onUsage?.(enrichedLive);
-      // Cost & uncached-token circuit breaker to prevent runaway loops
-      if (round > 0 && ((enrichedLive.uncachedInputTokens ?? 0) > guardrails.maxRunUncachedInputTokens || (enrichedLive.costUsd ?? 0) > guardrails.maxRunCostUsd)) {
-        throw new ProviderStreamError('本次任务 Token/费用已触发安全熔断上限，已保存进度，可点击继续', true);
-      }
+      params.callbacks.onUsage?.(finalUsage());
     }
+    if (result.calls.length && ((finalUsage().uncachedInputTokens ?? 0) > guardrails.maxRunUncachedInputTokens || (finalUsage().costUsd ?? 0) > guardrails.maxRunCostUsd)) throw new ProviderStreamError('本次任务达到 Token/费用熔断上限，已保存进度，可继续任务', true);
     if (!result.calls.length) {
+      // Some providers end with an empty text turn after a successful edit. Never leave only an action card.
+      if (!result.text.trim() && receipts.some(receipt => receipt.status === 'success' && (receipt.workspaceChanged || receipt.clientAction))) {
+        const outcome = buildToolOutcomeReply(receipts);
+        const suffix = (fullText.trim() ? '\n\n' : '') + outcome;
+        fullText += suffix;
+        params.callbacks.onDelta(suffix);
+      }
       const hasInteractiveOrActionCard = receipts.some(
         (r) => Boolean(r.choices?.options?.length) || r.status === 'pending_confirmation' || r.workspaceChanged || Boolean(r.clientAction),
       );
       if (!fullText.trim() && !hasInteractiveOrActionCard) {
         throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
       }
-      const finalUsage = enrichUsageWithCost(params.modelRef, {
-        ...(usage || {}),
-        modelCalls,
-        toolCalls: calls,
-        callsAvoided,
-        usageSource: usage?.inputTokens !== undefined ? 'provider' : 'estimated',
-      });
-      return { fullText: fullText.trimEnd(), receipts, usage: finalUsage };
+      return { fullText: fullText.trimEnd(), receipts, usage: finalUsage(), efficiency };
     }
     if (result.text && !result.text.endsWith('\n')) {
       fullText += '\n\n';
       params.callbacks.onDelta('\n\n');
     }
     const results: Json[] = [];
-    const roundReceipts: ToolReceipt[] = [];
-    for (const [index, call] of result.calls.entries()) {
+    const execute = async (call: ToolCall, index: number) => {
       params.signal.throwIfAborted();
-      const signature = canonicalStringify([call.name, call.args]);
+      const signature = canonicalArguments([call.name, call.args]);
+      if (interactiveSignatures.has(signature)) return null;
       const repeated = (attempts.get(signature) ?? 0) + 1;
       attempts.set(signature, repeated);
       calls += 1;
-      if (repeated > guardrails.maxIdenticalCalls || calls > budget * 5) {
-        throw new ProviderStreamError('任务已保存进度，重复调用或工具预算达到上限', true);
-      }
+      efficiency.toolCalls++;
+      if (repeated > guardrails.maxIdenticalCalls || calls > budget * 5) throw new ProviderStreamError('任务已保存进度，重复调用或工具预算达到上限', true);
       if (index >= announced) params.callbacks.onToolStart(call.name);
-
-      // Run-scoped read deduplication: avoid re-injecting the exact same unchanged page/attachment inside one run.
-      const dedupKey = enableRunReadDedup ? computeReadDedupKey(params.store, call.name, call.args) : null;
-      if (dedupKey && seenReads.has(dedupKey)) {
-        const stub: Json = {
-          ok: true,
-          deduplicated: true,
-          note: '本轮任务中已读取过完全相同版本的内容，请直接使用上文内容，不要重复读取。',
-        };
-        const stubReceipt: ToolReceipt = {
-          opId: `${params.runId}:${round}:${call.id}`,
-          toolName: call.name,
-          status: 'success',
-          summary: '复用本轮已读取内容（免重复传输）',
-        };
-        receipts.push(stubReceipt);
-        roundReceipts.push(stubReceipt);
-        params.callbacks.onToolResult(stubReceipt);
-        results.push(stub);
-        continue;
-      }
-
-      const output = await executeWorkspaceTool(params.store, call.name, call.args, {
+      const invoke = () => executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
-        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal, timeZone: params.timeZone,
+        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, signal: params.signal, timeZone: params.timeZone,
         allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
       });
-      if (dedupKey && output.receipt.status === 'success') seenReads.add(dedupKey);
-      receipts.push(output.receipt);
-      roundReceipts.push(output.receipt);
-      params.callbacks.onToolResult(output.receipt);
-      if (output.receipt.status === 'success' && (call.name === 'delete_threads' || (call.name === 'manage_workspace' && call.args.action === 'delete_threads'))
-        && Array.isArray(output.modelOutput.thread_ids) && output.modelOutput.thread_ids.includes(params.threadId)) {
-        const finalUsage = enrichUsageWithCost(params.modelRef, { ...(usage || {}), modelCalls, toolCalls: calls, callsAvoided });
-        return { fullText, receipts, usage: finalUsage };
+      const opId = params.runId + ':' + round + ':' + call.id;
+      const output = params.enableRunReadDedup !== false && (CACHEABLE_READ_TOOLS.has(call.name) || call.name === 'workspace_query')
+        ? await reads.read(call.name, call.args, opId, invoke) : await invoke();
+      if (output.receipt.status === 'pending_confirmation' || output.receipt.choices?.options.length) interactiveSignatures.add(signature);
+      return { call, output };
+    };
+    for (let index = 0; index < result.calls.length;) {
+      // Consecutive pure reads overlap; every write / card / unknown tool is an ordering barrier.
+      let end = index + 1;
+      if (CACHEABLE_READ_TOOLS.has(result.calls[index].name) || result.calls[index].name === 'workspace_query') {
+        while (end < result.calls.length && end - index < PARALLEL_READ_LIMIT
+          && (CACHEABLE_READ_TOOLS.has(result.calls[end].name) || result.calls[end].name === 'workspace_query')) end++;
       }
-
-      const clipped = clipToolOutput(output.modelOutput);
-      cumulativeToolOutputBytes += clipped.byteLength;
-      if (cumulativeToolOutputBytes > guardrails.maxToolOutputBytes) {
-        throw new ProviderStreamError('工具累计返回内容超出单次任务安全预算，已保存进度，可继续任务', true);
+      if (end - index > 1) efficiency.parallelReadBatches++;
+      const batch = await Promise.all(result.calls.slice(index, end).map((call, offset) => execute(call, index + offset)));
+      // Publish in provider order so IDs, receipts and all three wire protocols stay aligned.
+      for (const item of batch) {
+        if (!item) continue;
+        const { call, output } = item;
+        receipts.push(output.receipt);
+        params.callbacks.onToolResult(output.receipt);
+        if (output.receipt.status === 'success' && call.name === 'delete_threads' && Array.isArray(output.modelOutput.thread_ids)
+          && output.modelOutput.thread_ids.includes(params.threadId)) return { fullText, receipts, usage: finalUsage(), efficiency };
+        const encoded = references.encode(call.name, output.modelOutput);
+        outputBytes += new TextEncoder().encode(JSON.stringify(encoded)).byteLength;
+        if (outputBytes > guardrails.maxToolOutputBytes) throw new ProviderStreamError('工具累计返回内容达到任务预算，已保存进度，可继续任务', true);
+        results.push(encoded);
       }
-      results.push(clipped.payload);
+      index = end;
     }
-
-    // Terminal Card Short-Circuit:
-    // If every tool in this round produced a user-facing choice card or pending confirmation card,
-    // skip the redundant extra full-context LLM narration round!
-    if (enableTerminalCardShortCircuit && roundReceipts.length > 0) {
-      const allChoices = roundReceipts.every((r) => Boolean(r.choices?.options?.length));
-      const allConfirm = roundReceipts.every((r) => r.status === 'pending_confirmation');
-      if (allChoices || allConfirm) {
-        callsAvoided += 1;
-        if (!fullText.trim()) {
-          const fallbackLine = allChoices
-            ? (roundReceipts[0].choices?.question || '请选择以下方案继续：')
-            : '请点击上方卡片中的「确认执行」以继续操作。';
-          fullText = fallbackLine;
-          params.callbacks.onDelta(fallbackLine);
-        }
-        const finalUsage = enrichUsageWithCost(params.modelRef, {
-          ...(usage || {}),
-          modelCalls,
-          toolCalls: calls,
-          callsAvoided,
-          usageSource: usage?.inputTokens !== undefined ? 'provider' : 'estimated',
-        });
-        params.callbacks.onUsage?.(finalUsage);
-        return { fullText: fullText.trimEnd(), receipts, usage: finalUsage };
+    // The card itself is the response: no second model round to ask the same question again.
+    if (receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length)) {
+      const outcome = buildToolOutcomeReply(receipts);
+      if (outcome) {
+        const suffix = (fullText.trim() ? '\n\n' : '') + outcome;
+        fullText += suffix;
+        params.callbacks.onDelta(suffix);
       }
+      return { fullText: fullText.trimEnd(), receipts, usage: finalUsage(), efficiency };
     }
-
     result.appendResults(results);
   }
   throw new ProviderStreamError('工具轮次预算用完，已记录执行进度，可继续任务', true);
@@ -752,13 +820,7 @@ interface OpenAiEvent {
       index: number; id?: string; function?: { name?: string; arguments?: string };
     }> };
   }>;
-  usage?: {
-    prompt_tokens?: number;
-    completion_tokens?: number;
-    prompt_tokens_details?: { cached_tokens?: number };
-    completion_tokens_details?: { reasoning_tokens?: number };
-    prompt_cache_hit_tokens?: number;
-  };
+  usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number }; prompt_cache_hit_tokens?: number };
 }
 interface GeminiPart {
   text?: string; thought?: boolean; thoughtSignature?: string;
@@ -783,15 +845,6 @@ interface AnthropicEvent {
   error?: { message?: string };
 }
 
-function selectProtocolToolSchemas(opts: ProtocolOptions) {
-  if (!opts.tools) return null;
-  if (opts.useCompactTools) {
-    const profile: AgentCapabilityProfile = opts.capabilityProfile ?? (opts.allowedTools ? 'dialogue_notes' : 'workspace_admin');
-    return getCompactToolSchemasForProfile(profile);
-  }
-  return getToolSchemasForAllowed(opts.allowedTools);
-}
-
 function protocol(ep: Endpoint, opts: ProtocolOptions): (round: number) => Promise<Round> {
   if (ep.def.protocol === 'gemini') return geminiProtocol(ep, opts);
   if (ep.def.protocol === 'anthropic') return anthropicProtocol(ep, opts);
@@ -806,22 +859,23 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       ...message.images.map(({ mimeType, base64 }) => ({ type: 'image_url', image_url: { url: 'data:' + mimeType + ';base64,' + base64 } })),
     ] : message.content,
   }))];
-  const schemas = selectProtocolToolSchemas(opts);
-  const supportsIncludeUsage = ep.def.id === 'openai' || ep.def.id === 'openrouter' || ep.def.id === 'deepseek' || ep.def.id === 'opencode_go';
+  const schemas = opts.tools ? (opts.useCompactTools ? getCompactSchemasForAllowed(opts.allowedTools) : getToolSchemasForAllowed(opts.allowedTools)) : null;
   return async (round: number): Promise<Round> => {
     const max = opts.maxTokens ?? ep.setup?.maxOutput;
     const body: Json = {
       model: ep.model, messages, stream: true,
       ...(max ? { [ep.def.protocol === 'openai' ? 'max_completion_tokens' : 'max_tokens']: max } : {}),
-      ...(opts.temperature !== undefined && !/^(gpt-5|o[134])/.test(ep.model) ? { temperature: opts.temperature } : {}),
+      ...(opts.temperature !== undefined && !reasoningProfile(ep.model, ep.def.protocol).mode ? { temperature: opts.temperature } : {}),
       ...(schemas?.openai.length ? { tools: schemas.openai } : {}),
-      ...(supportsIncludeUsage ? { stream_options: { include_usage: true } } : {}),
-      ...(opts.enableProtocolCaching !== false && ep.def.id === 'openai' && opts.sessionId ? { prompt_cache_key: opts.sessionId } : {}),
-      ...(ep.setup?.reasoning && ep.def.id === 'openai' ? { reasoning_effort: ep.setup.reasoning } : {}),
-      ...(opts.fast && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
+      ...(ep.def.id === 'openai' || ep.def.id === 'openrouter' ? { stream_options: { include_usage: true } } : {}),
+      ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
+      ...(opts.fast && !ep.setup?.reasoning && !/kimi.*k3/i.test(ep.model) && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
     };
     const roundStartedAt = Date.now();
-    const response = await retryConnect(() => connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId), opts.signal, 2);
+    const response = await retryConnect(() => {
+      opts.onProgress?.('connecting', round + 1);
+      return connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId, undefined, () => opts.onProgress?.('waiting', round + 1), opts.budget);
+    }, opts.signal, 2);
     const beat = thinkingBeat(opts, roundStartedAt);
     const calls = new Map<number, { id: string; name: string; raw: string; announced?: boolean }>();
     const idToIdx = new Map<string, number>();
@@ -832,10 +886,8 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       const event = parseSseJson<OpenAiEvent>(payload);
       if (event.error) throw new ProviderStreamError('兼容协议模型返回流式错误', Boolean(text));
       if (event.usage) usage = {
-        inputTokens: event.usage.prompt_tokens,
-        outputTokens: event.usage.completion_tokens,
+        inputTokens: event.usage.prompt_tokens, outputTokens: event.usage.completion_tokens,
         cachedTokens: event.usage.prompt_tokens_details?.cached_tokens ?? event.usage.prompt_cache_hit_tokens,
-        reasoningTokens: event.usage.completion_tokens_details?.reasoning_tokens,
       };
       const choice = event.choices?.[0];
       if (choice?.finish_reason) stop = choice.finish_reason;
@@ -882,7 +934,7 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     const toolCalls = [...calls.values()];
     if (toolCalls.some((call) => !call.name.trim())) throw new ProviderStreamError('模型返回了不完整的工具名称', Boolean(text));
     return {
-      text, usage, calls: toolCalls.map((call) => ({ id: call.id, name: call.name.trim(), args: parseToolArguments(call.raw) })),
+      text, usage: accountedUsage(usage, body, text + toolCalls.map(c => c.raw).join('')), calls: toolCalls.map((call) => ({ id: call.id, name: call.name.trim(), args: parseToolArguments(call.raw) })),
       appendResults(outputs) {
         messages.push({ role: 'assistant', content: text || null, ...(reasoning ? { reasoning_content: reasoning } : {}),
           tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name.trim(), arguments: call.raw.trim() || '{}' } })) });
@@ -897,31 +949,43 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     role: message.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: message.content }, ...(message.images || []).map((image) => ({ inlineData: { mimeType: image.mimeType, data: image.base64 } }))],
   }));
-  const schemas = selectProtocolToolSchemas(opts);
+  const schemas = opts.tools ? (opts.useCompactTools ? getCompactSchemasForAllowed(opts.allowedTools) : getToolSchemasForAllowed(opts.allowedTools)) : null;
   return async (round: number): Promise<Round> => {
     const max = opts.maxTokens ?? ep.setup?.maxOutput;
     const roundStartedAt = Date.now();
-    const response = await retryConnect(() => connect(ep, geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse'), {
+    const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse');
+    const trace = new ProviderRequestTrace(opts.trace || { id: 'gemini-' + crypto.randomUUID(), kind: 'provider-test' }, ep.def.id, ep.model, safeProviderEndpoint(url));
+    try {
+    const response = await retryConnect(() => {
+    opts.onProgress?.('connecting', round + 1);
+    return connect(ep, url, {
       systemInstruction: { parts: [{ text: opts.system }] }, contents,
       ...(schemas?.gemini.length ? { tools: [{ functionDeclarations: schemas.gemini }] } : {}),
       generationConfig: {
         ...(max ? { maxOutputTokens: max } : {}),
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        ...geminiThinking(ep, opts.fast),
       },
-    }, opts.signal, opts.sessionId), opts.signal, 2);
+    }, opts.signal, opts.sessionId, trace, () => opts.onProgress?.('waiting', round + 1), opts.budget);
+    }, opts.signal, 2);
     let text = '', stop = '';
     let usage: AiUsage | undefined;
     const beat = thinkingBeat(opts, roundStartedAt);
     const parts: GeminiPart[] = [];
     const toolCalls: { name: string; id?: string; args?: Json }[] = [];
-    for await (const payload of iterateSse(response, opts.signal)) {
+    for await (const payload of iterateSse(response, opts.signal, { firstEventTimeoutMs: remainingFirstEventMs(roundStartedAt) })) {
+      trace.event();
       const event = parseSseJson<GeminiEvent>(payload);
-      if (event.error || event.promptFeedback?.blockReason) throw new ProviderStreamError('Gemini 拒绝或中断了模型请求', Boolean(text));
+      if (event.error) {
+        const detail = safeUpstreamError(event);
+        throw Object.assign(new ProviderStreamError('Gemini 返回流式错误' + (detail.code ? '（' + detail.code + '）' : ''), Boolean(text)), detail);
+      }
+      if (event.promptFeedback?.blockReason) throw new ProviderStreamError('Gemini 拒绝了模型请求', Boolean(text));
       const candidate = event.candidates?.[0];
       if (candidate?.finishReason) stop = candidate.finishReason;
       for (const part of candidate?.content?.parts ?? []) {
         parts.push(part);
-        if (part.text && !part.thought) { text += part.text; opts.onDelta(part.text); }
+        if (part.text && !part.thought) { trace.text(); text += part.text; opts.onDelta(part.text); }
         if (part.thought) beat();
         if (part.functionCall) {
           toolCalls.push(part.functionCall);
@@ -934,39 +998,27 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
           inputTokens: data.promptTokenCount,
           outputTokens: data.candidatesTokenCount === undefined && data.thoughtsTokenCount === undefined ? undefined : (data.candidatesTokenCount || 0) + (data.thoughtsTokenCount || 0),
           cachedTokens: data.cachedContentTokenCount,
-          reasoningTokens: data.thoughtsTokenCount,
         };
       }
     }
     opts.signal.throwIfAborted();
     if (stop === 'MAX_TOKENS') throw new ProviderStreamError('Gemini 已达到输出长度上限，可继续生成', true);
     if (stop !== 'STOP') throw new ProviderStreamError(stop ? 'Gemini 提前结束（' + stop + '）' : 'Gemini 流在收到完成标记前断开', Boolean(text));
+    trace.emit('done');
     return {
-      text, usage,
+      text, usage: accountedUsage(usage, {system:opts.system,contents,tools:schemas?.gemini}, text + JSON.stringify(toolCalls)),
       calls: toolCalls.map((call, index) => ({ id: call.id || String(index), name: call.name, args: parseToolArguments(call.args) })),
       appendResults(outputs) {
         contents.push({ role: 'model', parts });
         contents.push({ role: 'user', parts: outputs.map((output, index) => ({ functionResponse: { id: toolCalls[index].id, name: toolCalls[index].name, response: output } })) });
       },
     };
+    } catch (error) {
+      const detail = error as { code?: string; category?: string; upstreamStatus?: number };
+      trace.error(detail.code, detail.category, detail.upstreamStatus);
+      throw error;
+    }
   };
-}
-
-/** Attach Anthropic ephemeral cache_control to a message's last content block (returns cloned message). */
-function markAnthropicMessageCacheable(msg: Json): Json {
-  const content = msg.content;
-  if (typeof content === 'string') {
-    return { ...msg, content: [{ type: 'text', text: content, cache_control: { type: 'ephemeral' } }] };
-  }
-  if (Array.isArray(content) && content.length > 0) {
-    const cloned = content.map((block, idx) =>
-      idx === content.length - 1 && block && typeof block === 'object'
-        ? { ...(block as Json), cache_control: { type: 'ephemeral' } }
-        : block,
-    );
-    return { ...msg, content: cloned };
-  }
-  return msg;
 }
 
 function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
@@ -976,43 +1028,22 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
       type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.base64 },
     }))] : message.content,
   }));
-  const schemas = selectProtocolToolSchemas(opts);
-  const enableCache = opts.enableProtocolCaching !== false;
+  const schemas = opts.tools ? (opts.useCompactTools ? getCompactSchemasForAllowed(opts.allowedTools) : getToolSchemasForAllowed(opts.allowedTools)) : null;
+  // Native Anthropic opt-in; leave custom gateways' request contracts untouched.
+  const nativeCaching = opts.enableProtocolCaching !== false && new URL(ep.base).hostname === 'api.anthropic.com' && opts.history.length > 1;
   return async (round: number): Promise<Round> => {
     const roundStartedAt = Date.now();
-    // Apply up to 4 Anthropic ephemeral cache breakpoints:
-    // (1) last tool schema, (2) system prompt, (3) penultimate history turn, (4) latest tool_result turn.
-    const rawTools = schemas?.anthropic ?? [];
-    const payloadTools = enableCache && rawTools.length > 0
-      ? rawTools.map((tool, idx) => idx === rawTools.length - 1 ? { ...tool, cache_control: { type: 'ephemeral' } } : tool)
-      : rawTools;
-    const payloadSystem = enableCache && opts.system
-      ? [{ type: 'text', text: opts.system, cache_control: { type: 'ephemeral' } }]
-      : opts.system;
-    // Apply message-level cache breakpoints (respecting Invariant 2 — Cache-Write Overhead Paradox:
-    // on single-turn requests, only pay the 1.25x Anthropic cache-write surcharge on messages[0] when
-    // multi-turn reuse is likely, i.e., page-scoped sessions or large inline contexts >= 1024 tokens).
-    const shouldCacheSingleTurnMsg =
-      (opts.scope?.mode === 'page' || !opts.scope) && estimateJsonTokens(messages[0]) >= 1024;
-    const payloadMessages = enableCache
-      ? messages.length === 1
-        ? (shouldCacheSingleTurnMsg ? [markAnthropicMessageCacheable(messages[0])] : messages)
-        : messages.map((msg, idx) => {
-            const isPenultimateHistory = idx === messages.length - 2 && estimateJsonTokens(messages.slice(0, idx + 1)) >= 120;
-            const isLatestToolResult = round > 0 && idx === messages.length - 1;
-            return (isPenultimateHistory || isLatestToolResult) ? markAnthropicMessageCacheable(msg) : msg;
-          })
-      : messages;
-
-    const response = await retryConnect(() => connect(ep, anthropicPath(ep.base, '/messages'), {
-      model: ep.model,
-      max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192,
-      system: payloadSystem,
-      messages: payloadMessages,
-      stream: true,
-      ...(payloadTools.length ? { tools: payloadTools } : {}),
-      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-    }, opts.signal, opts.sessionId), opts.signal, 2);
+    const response = await retryConnect(() => {
+    opts.onProgress?.('connecting', round + 1);
+    return connect(ep, anthropicPath(ep.base, '/messages'), {
+      model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192,
+      system: nativeCaching ? [{ type: 'text', text: opts.system, cache_control: { type: 'ephemeral' } }] : opts.system,
+      messages, stream: true, ...(nativeCaching ? { cache_control: { type: 'ephemeral' } } : {}),
+      ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
+      ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
+      ...(opts.temperature !== undefined && !ep.setup?.reasoning ? { temperature: opts.temperature } : {}),
+    }, opts.signal, opts.sessionId, undefined, () => opts.onProgress?.('waiting', round + 1), opts.budget);
+    }, opts.signal, 2);
     const blocks: AnthropicPart[] = [];
     const partial = new Map<number, string>();
     let text = '', stop = '', done = false;
@@ -1023,11 +1054,7 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
       if (event.type === 'error') throw new ProviderStreamError('Anthropic 返回流式错误', Boolean(text));
       if (event.type === 'message_start' && event.message?.usage) {
         const data = event.message.usage;
-        usage = {
-          inputTokens: (data.input_tokens || 0) + (data.cache_read_input_tokens || 0) + (data.cache_creation_input_tokens || 0),
-          cachedTokens: data.cache_read_input_tokens,
-          cacheWriteTokens: data.cache_creation_input_tokens,
-        };
+        usage = { inputTokens: (data.input_tokens || 0) + (data.cache_read_input_tokens || 0) + (data.cache_creation_input_tokens || 0), cachedTokens: data.cache_read_input_tokens, cacheWriteTokens: data.cache_creation_input_tokens };
       } else if (event.type === 'content_block_start' && event.index !== undefined && event.content_block) {
         blocks[event.index] = { ...event.content_block };
         if (event.content_block.text) { text += event.content_block.text; opts.onDelta(event.content_block.text); }
@@ -1058,7 +1085,7 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
       return [{ id: block.id, name: block.name, args: block.input }];
     });
     if ((stop === 'tool_use') !== Boolean(calls.length)) throw new ProviderStreamError('Anthropic 工具调用不完整', Boolean(text));
-    return { text, usage, calls, appendResults(outputs) {
+    return { text, usage: accountedUsage(usage, {system:opts.system,messages,tools:schemas?.anthropic}, text + JSON.stringify(calls)), calls, appendResults(outputs) {
       messages.push({ role: 'assistant', content: blocks });
       messages.push({ role: 'user', content: outputs.map((output, index) => ({ type: 'tool_result', tool_use_id: calls[index].id, content: JSON.stringify(output), is_error: output.ok === false })) });
     } };

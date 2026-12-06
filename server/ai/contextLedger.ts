@@ -4,13 +4,13 @@
  *
  * Solves two coupled invariants:
  * 1. Warm KV-Cache Prefix Immutability: earlier turns keep their exact `contextFrame.text`
- *    byte-for-byte while the provider cache is warm (<= cacheTtlMs), guaranteeing 90%+ prefix
- *    cache hits across multi-turn sessions.
+ *    byte-for-byte while the provider cache is warm (<= cacheTtlMs), allowing prefix reuse when the provider supports it; actual cache hits come from provider usage.
  * 2. Cold Cache Superseded-Context Pruning: once the provider KV cache expires (> cacheTtlMs),
  *    stale historical context frames (old page snapshots / old outlines) are stripped while
  *    keeping 100% of user/assistant dialogue intact, avoiding paying full uncached input price
  *    for superseded snapshots.
  */
+import { createHash } from 'node:crypto';
 import type { Block, ChatMessage, ContextScope, MessageAttachment, Page, PageWithBlocks } from '../../src/types/workspace';
 import type { WorkspaceStore } from '../db/store';
 import { buildWorkspaceOutline, renderPageForContext } from './context';
@@ -44,14 +44,8 @@ const clip = (text: string, max: number) => {
 };
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-/** Deterministic FNV-1a 32-bit hex hash (pure JS, Cloudflare Workers safe). */
 export function stableHash(input: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0).toString(16).padStart(8, '0');
+  return createHash('sha256').update(input).digest('hex');
 }
 
 /** Deterministic fingerprint of the active workspace outline (ids, titles, parentIds, revisions). */

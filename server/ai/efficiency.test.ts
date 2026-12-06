@@ -207,7 +207,7 @@ test('native Anthropic caching is opt-in without changing custom gateway contrac
     bodies.push(JSON.parse(String(init.body)));
     return sse([{ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '完成' } }, { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' }]);
   });
-  for (const endpoint of ['https://api.anthropic.com', 'https://gateway.example/v1']) await streamCompletion({ modelRef: 'anthropic:fixture', overrides: { anthropic: { apiKey: 'fixture', endpoint } }, system: 'system', messages: [{ role: 'user', content: '你好' }], signal: new AbortController().signal, onDelta() {} });
+  for (const endpoint of ['https://api.anthropic.com', 'https://gateway.example/v1']) await streamCompletion({ modelRef: 'anthropic:fixture', overrides: { anthropic: { apiKey: 'fixture', endpoint } }, system: 'system', messages: [{ role: 'user', content: '你好' }, { role: 'assistant', content:'你好' }, { role:'user',content:'继续' }], signal: new AbortController().signal, onDelta() {} });
   assert.deepEqual(bodies[0].cache_control, { type: 'ephemeral' });
   assert.equal(bodies[0].system[0].text, 'system');
   assert.equal(bodies[1].cache_control, undefined); assert.equal(bodies[1].system, 'system');
