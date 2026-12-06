@@ -29,6 +29,8 @@ import type { AgentOrchestrator } from './ai/orchestrator';
 import type { ProviderSettings } from './ai/providerSettings';
 import type { AttachmentService } from './files/attachments';
 import { executeWorkspaceTool, CONFIRMATION_TTL_MS } from './ai/tools';
+import { defaultYoutubeService, YoutubeError, type YoutubeService } from './youtube/service';
+import { buildYoutubeAttachmentFileName } from '../src/lib/youtube';
 import { VersionCache } from './cache';
 import { SseTransport } from './sseTransport';
 
@@ -44,6 +46,7 @@ export interface AppDeps {
   blobs: BlobStorage;
   providers: ProviderSettings;
   attachments: AttachmentService;
+  youtube?: YoutubeService;
   scheduleWork: () => Promise<void>;
   /** Shared access code; when set every /api call (except auth) requires a session cookie. */
   accessCode: () => string | undefined;
@@ -920,6 +923,76 @@ export function createApiApp(deps: AppDeps): Hono {
         ...(!inlineSafe ? { 'Content-Disposition': 'attachment' } : {}),
       },
     });
+  });
+
+  // ---- YouTube search & transcript import (used by YouTube-enabled agents like 深度解读) ----
+  const youtube = deps.youtube ?? defaultYoutubeService;
+
+  app.get('/api/youtube/search', async (c) => {
+    if (rateLimited(providerTestTimestamps, 'yt-search:' + clientIp(c), 30)) {
+      return c.json({ error: 'YouTube 搜索过于频繁，请稍后再试' }, 429);
+    }
+    const q = (c.req.query('q') || '').trim();
+    const rawLimit = Number(c.req.query('limit') || 8);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(12, Math.trunc(rawLimit))) : 8;
+    if (!q) return c.json({ error: '请输入搜索关键词' }, 400);
+    try {
+      const result = await youtube.searchVideos(q, { limit, signal: c.req.raw.signal });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof YoutubeError) {
+        const status = error.code === 'INVALID_INPUT' ? 400 : error.code === 'RATE_LIMITED' ? 429 : 502;
+        return c.json({ error: error.message }, status);
+      }
+      return c.json({ error: errMessage(error, 'YouTube 搜索失败') }, 502);
+    }
+  });
+
+  app.post('/api/youtube/transcript', async (c) => {
+    if (rateLimited(providerTestTimestamps, 'yt-transcript:' + clientIp(c), 20)) {
+      return c.json({ error: '提取 YouTube 原文过于频繁，请稍后再试' }, 429);
+    }
+    try {
+      const body = await c.req.json<{ videoIdOrUrl?: string; lang?: string }>().catch(() => null);
+      const target = typeof body?.videoIdOrUrl === 'string' ? body.videoIdOrUrl.trim() : '';
+      const lang = typeof body?.lang === 'string' && body.lang.trim() ? body.lang.trim() : undefined;
+      if (!target) return c.json({ error: '请输入 YouTube 链接或视频 ID' }, 400);
+      const result = await youtube.fetchTranscript(target, { lang, signal: c.req.raw.signal });
+      const fileName = buildYoutubeAttachmentFileName(result.video.title, result.video.videoId);
+      const saved = await attachments.createTextAttachment(fileName, result.formattedText);
+      const attachment: MessageAttachment = {
+        id: saved.id,
+        name: saved.fileName,
+        mimeType: saved.mimeType,
+        size: saved.size,
+        url: saved.url,
+        parseStatus: saved.parseStatus,
+      };
+      return c.json({
+        video: result.video,
+        attachment,
+        language: result.language,
+        availableLanguages: result.availableLanguages,
+        totalChars: result.formattedText.length,
+        segmentCount: result.segments.length,
+        elapsedMs: result.elapsedMs,
+        cached: result.cached,
+      });
+    } catch (error) {
+      if (error instanceof WorkspacePersistenceError) throw error;
+      if (error instanceof YoutubeError) {
+        const status =
+          error.code === 'INVALID_INPUT'
+            ? 400
+            : error.code === 'RATE_LIMITED'
+              ? 429
+              : error.code === 'UNAVAILABLE' || error.code === 'NO_CAPTIONS'
+                ? 422
+                : 502;
+        return c.json({ error: error.message }, status);
+      }
+      return c.json({ error: errMessage(error, '提取 YouTube 原文失败') }, 502);
+    }
   });
 
   // ---- Import / export ----

@@ -8,10 +8,12 @@ import { applyBlockOperations, blocksToMarkdown, buildImportPreview, extractBack
 import { RevisionConflictError, type WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { WorkspaceDatabase } from '../db/seed';
-import { getAllowedToolNames } from './agentProfiles';
+import { getAllowedToolNames, YOUTUBE_TOOL_NAMES } from './agentProfiles';
 import { resolveModelRef } from './providers';
 import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
+import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
+import { buildYoutubeAttachmentFileName } from '../../src/lib/youtube';
 
 /** Pending confirmation cards expire after this long (or once a newer run starts in the thread). */
 export const CONFIRMATION_TTL_MS = 30 * 60_000;
@@ -32,6 +34,7 @@ interface ToolContext {
   threadId?: string;
   resumeFrom?: string;
   attachments?: AttachmentService;
+  youtube?: YoutubeService;
   signal?: AbortSignal;
   timeZone?: string;
   backup?: WorkspaceDatabase;
@@ -127,7 +130,7 @@ export const workspaceTools = [
   declare('update_thread', '重命名、置顶、切换指定模型或更新对话的页面引用范围。', object({ thread_id: id, title, pinned: boolean('置顶状态'), model_ref: string('provider:model'), page_ids: array(id) }, ['thread_id']), 'write'),
   declare('delete_threads', '删除用户指定的对话（不可恢复，总是需要用户确认）。', object({ thread_ids: array(id) }, ['thread_ids']), 'delete_thread'),
   declare('list_agents', '列出已有 AI 助手的配置。', object({})),
-  declare('save_agent', '创建或修改 AI 助手；已有助手仅填写需要修改的字段。修改指令（instructions）需要用户确认。', object({ agent_id: id, name: title, icon: string('助手图标（emoji 或已有助手图标标识），与页面矢量图标目录不同'), description: string('简短说明'), instructions: string('助手指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] } }), 'write'),
+  declare('save_agent', '创建或修改 AI 助手；已有助手仅填写需要修改的字段。修改指令（instructions）需要用户确认。', object({ agent_id: id, name: title, icon: string('助手图标（emoji 或已有助手图标标识），与页面矢量图标目录不同'), description: string('简短说明'), instructions: string('助手指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] }, enable_youtube: boolean('是否开启 YouTube 视频检索与原文提取') }), 'write'),
   declare('delete_agent', '删除用户指定的自定义 AI 助手。', object({ agent_id: id }, ['agent_id']), 'delete_agent'),
   declare('list_attachments', '查询用户在工作区上传的原始附件与解析状态。', object({ query: string('文件名关键字'), offset, limit })),
   declare('read_attachment', '按字符分段读取已解析的实际附件正文。检查状态、total 和 next_offset。', object({ attachment_id: id, offset, limit }, ['attachment_id'])),
@@ -152,16 +155,25 @@ export const workspaceTools = [
       reply: string('用户点击该选项后将发出的明确执行指令'),
     }, ['label', 'reply'])),
   }, ['question', 'options'])),
+  declare('search_youtube_videos', '搜索 YouTube 视频，返回匹配的标题、频道、时长、发布时间与完整链接。适合用户提到播客、演讲或创作者名（如 Jay Shetty 播客）时查找候选视频。', object({
+    query: string('搜索词（如 "jay shetty podcast" 或具体主题）'),
+    limit: integer('返回数量（1~10，默认 6）'),
+  }, ['query'])),
+  declare('get_youtube_transcript', '根据 YouTube 链接或 video_id 快速提取视频的完整字幕原文，并自动存为工作区附件供深度解读与后续追问。', object({
+    video_id_or_url: string('YouTube 视频链接或 11 位 video_id'),
+    lang: string('可选，优先字幕语言代码（如 en、zh-Hans）；省略则自动选择原声语言最优字幕'),
+  }, ['video_id_or_url'])),
 ];
 
 const toolsByName = new Map(workspaceTools.map((tool) => [tool.name, tool]));
+const defaultWorkspaceTools = workspaceTools.filter((tool) => !YOUTUBE_TOOL_NAMES.has(tool.name));
 const toolSchemasByPermissions = new Map<string, { openai: typeof OPENAI_TOOLS_SCHEMA; anthropic: typeof ANTHROPIC_TOOLS_SCHEMA; gemini: typeof GEMINI_TOOL_DECLARATIONS }>();
 
-export const OPENAI_TOOLS_SCHEMA = workspaceTools.map(({ name, description, schema }) => ({
+export const OPENAI_TOOLS_SCHEMA = defaultWorkspaceTools.map(({ name, description, schema }) => ({
   type: 'function', function: { name, description, parameters: schema },
 }));
-export const ANTHROPIC_TOOLS_SCHEMA = workspaceTools.map(({ name, description, schema }) => ({ name, description, input_schema: schema }));
-export const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = workspaceTools.map(({ name, description, schema }) => ({
+export const ANTHROPIC_TOOLS_SCHEMA = defaultWorkspaceTools.map(({ name, description, schema }) => ({ name, description, input_schema: schema }));
+export const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = defaultWorkspaceTools.map(({ name, description, schema }) => ({
   name, description, parametersJsonSchema: schema,
 }));
 
@@ -841,6 +853,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         instructions: typeof args.instructions === 'string' ? args.instructions : prior?.instructions || '',
         defaultScope: args.scope === 'page' ? 'page' : args.scope === 'workspace' ? 'workspace' : prior?.defaultScope || 'workspace',
         capabilityProfile,
+        enableYoutube: typeof args.enable_youtube === 'boolean' ? args.enable_youtube : prior?.enableYoutube,
       });
       return success('已保存 AI 助手', { agent_id: agent.id });
     }
@@ -1009,6 +1022,80 @@ function freezePendingArgs(store: WorkspaceStore, name: string, args: Arguments)
   return args;
 }
 
+async function runYoutubeTool(
+  name: 'search_youtube_videos' | 'get_youtube_transcript',
+  args: Arguments,
+  context: ToolContext,
+  opId: string,
+): Promise<ToolExecutionResult> {
+  const youtube = context.youtube ?? defaultYoutubeService;
+  if (name === 'search_youtube_videos') {
+    const query = value(args, 'query');
+    const limit = Number.isSafeInteger(args.limit) ? Math.max(1, Math.min(10, Number(args.limit))) : 6;
+    const result = await youtube.searchVideos(query, { limit, signal: context.signal });
+    return {
+      receipt: {
+        opId,
+        toolName: name,
+        status: 'success',
+        summary: `已搜索 YouTube「${query}」，找到 ${result.videos.length} 个视频`,
+      },
+      modelOutput: {
+        ok: true,
+        query,
+        count: result.videos.length,
+        elapsed_ms: result.elapsedMs,
+        videos: result.videos.map((v) => ({
+          video_id: v.videoId,
+          title: v.title,
+          channel: v.channel,
+          duration: v.duration,
+          published: v.publishedText,
+          views: v.viewCountText,
+          url: v.url,
+        })),
+      },
+    };
+  }
+
+  const target = value(args, 'video_id_or_url');
+  const lang = typeof args.lang === 'string' && args.lang.trim() ? args.lang.trim() : undefined;
+  const result = await youtube.fetchTranscript(target, { lang, signal: context.signal });
+  let attachmentId: string | undefined;
+  if (context.attachments) {
+    const fileName = buildYoutubeAttachmentFileName(result.video.title, result.video.videoId);
+    const saved = await context.attachments.createTextAttachment(fileName, result.formattedText);
+    attachmentId = saved.id;
+  }
+  const maxInline = 50_000;
+  const fullText = result.formattedText;
+  const truncated = fullText.length > maxInline;
+  return {
+    receipt: {
+      opId,
+      toolName: name,
+      status: 'success',
+      summary: `已提取 YouTube 原文「${result.video.title}」（${fullText.length} 字）`,
+    },
+    modelOutput: {
+      ok: true,
+      video_id: result.video.videoId,
+      title: result.video.title,
+      channel: result.video.channel,
+      duration: result.video.duration,
+      url: result.video.url,
+      language: result.language,
+      available_languages: result.availableLanguages.slice(0, 12),
+      attachment_id: attachmentId,
+      total: fullText.length,
+      offset: 0,
+      next_offset: truncated ? maxInline : null,
+      elapsed_ms: result.elapsedMs,
+      transcript: fullText.slice(0, maxInline),
+    },
+  };
+}
+
 export async function executeWorkspaceTool(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): Promise<ToolExecutionResult> {
   const opId = context.runId + ':' + context.toolCallId;
   const tool = toolsByName.get(name);
@@ -1031,6 +1118,9 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
   try {
     if (existing) throw new Error('操作 ID 已用于不同的参数');
     if (!tool) throw new Error('未知工具 ' + name);
+    if (YOUTUBE_TOOL_NAMES.has(name) && (!context.allowedTools || !context.allowedTools.has(name))) {
+      throw new Error('当前 AI 助手未开放 YouTube 视频提取权限，请切换到「深度解读」助手');
+    }
     if (context.allowedTools && !context.allowedTools.has(name)) {
       throw new Error('当前 AI 助手未开放此操作权限（自由聊天只能读取内容和新建笔记）');
     }
@@ -1041,6 +1131,9 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
         throw new NeedsConfirmationError(buildConfirmationSummary(store, name, pendingArgs), pendingArgs);
       }
       throw new Error('本次用户指令未授权此写入或界面操作');
+    }
+    if (name === 'search_youtube_videos' || name === 'get_youtube_transcript') {
+      return await runYoutubeTool(name, args, context, opId);
     }
     if (!tool.write) return runTool(store, name, args, context, opId);
     if (!context.confirmed) {

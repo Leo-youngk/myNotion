@@ -4,7 +4,15 @@ import type { WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { BlobStorage } from '../app';
 import { assertModelReady, getProvidersMetadata, resolveModelRef, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
-import { buildAgentSystemPrompt, getAllowedToolNames, resolveAgentCapabilityProfile } from './agentProfiles';
+import { buildAgentSystemPrompt, getAllowedToolNamesForAgent, isYoutubeEnabledForAgent, resolveAgentCapabilityProfile } from './agentProfiles';
+import { workspaceTools } from './tools';
+import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
+import {
+  buildYoutubeAttachmentFileName,
+  extractVideoIdFromAttachmentName,
+  extractYoutubeVideoIdsFromText,
+  isYoutubeTranscriptFileName,
+} from '../../src/lib/youtube';
 import { ProviderStreamError } from './sse';
 import { buildTimeLine, resolveTimeZone } from './clock';
 import { buildReceiptNote, buildWorkspaceOutline, deriveThreadTitle, renderPageForContext } from './context';
@@ -46,6 +54,7 @@ const PREFETCH_PAGE_CHARS = 12_000;
 const PREFETCH_TOTAL_PAGE_CHARS = 24_000;
 const PREFETCH_ATTACHMENT_CHARS = 8_000;
 const PREFETCH_TOTAL_ATTACHMENT_CHARS = 16_000;
+const PREFETCH_TRANSCRIPT_CHARS = 60_000;
 
 /** Combines the original instruction (authorization anchor) with the newest turn of a continued task. */
 function composeInstruction(root: string | undefined, latest: string): string {
@@ -64,6 +73,7 @@ export class AgentOrchestrator {
     private readonly overrides: () => ProviderOverrides = () => ({}),
     private readonly blobs?: BlobStorage,
     private readonly attachments?: AttachmentService,
+    private readonly youtube: YoutubeService = defaultYoutubeService,
   ) {
     for (const run of store.listRuns().filter((item) => item.state === 'running')) {
       const receipts = new Map(run.receipts.map((item) => [item.opId, item]));
@@ -216,8 +226,107 @@ export class AgentOrchestrator {
     }
   }
 
+  /** Auto-extracts YouTube URLs mentioned in a user message when using a YouTube-enabled agent (e.g. 深度解读). */
+  private async prefetchYoutubeUrls(
+    run: LiveRun,
+    latest: ChatMessage,
+    signal: AbortSignal,
+  ): Promise<{ latest: ChatMessage; notes: string[] }> {
+    const videoIds = extractYoutubeVideoIdsFromText(latest.content, 2);
+    if (videoIds.length === 0) return { latest, notes: [] };
+
+    const attachedIds = new Set<string>();
+    for (const att of latest.attachments || []) {
+      const fromName = extractVideoIdFromAttachmentName(att.name);
+      if (fromName) attachedIds.add(fromName);
+      const record = this.store.getAttachment(att.id);
+      if (record?.extractedText) {
+        for (const vid of videoIds) {
+          if (record.extractedText.includes(`watch?v=${vid}`)) attachedIds.add(vid);
+        }
+      }
+    }
+
+    const toFetch = videoIds.filter((vid) => !attachedIds.has(vid));
+    if (toFetch.length === 0) return { latest, notes: [] };
+
+    const snapshot = run.snapshot;
+    this.emit(run, { type: 'tool_start', toolName: 'get_youtube_transcript', messageId: snapshot.assistantMessageId });
+
+    const notes: string[] = [];
+    const addedAttachments: MessageAttachment[] = [];
+
+    const results = await Promise.allSettled(
+      toFetch.map(async (videoId) => {
+        const transcript = await this.youtube.fetchTranscript(videoId, { signal });
+        return { videoId, transcript };
+      }),
+    );
+
+    for (let idx = 0; idx < results.length; idx++) {
+      const videoId = toFetch[idx];
+      const settled = results[idx];
+      const opId = `${snapshot.runId}:auto-youtube:${videoId}`;
+      if (settled.status === 'fulfilled') {
+        const { transcript } = settled.value;
+        const fileName = buildYoutubeAttachmentFileName(transcript.video.title, videoId);
+        if (this.attachments) {
+          const record = await this.attachments.createTextAttachment(fileName, transcript.formattedText);
+          addedAttachments.push({
+            id: record.id,
+            name: record.fileName,
+            mimeType: record.mimeType,
+            size: record.size,
+            url: record.url,
+          });
+        } else {
+          notes.push(`[YouTube 视频原文] ${transcript.video.title}\n${transcript.formattedText.slice(0, PREFETCH_TRANSCRIPT_CHARS)}`);
+        }
+        const receipt: ToolReceipt = {
+          opId,
+          toolName: 'get_youtube_transcript',
+          status: 'success',
+          summary: `已提取 YouTube 原文「${transcript.video.title}」（${transcript.formattedText.length} 字）`,
+        };
+        if (!snapshot.receipts.some((item) => item.opId === receipt.opId)) snapshot.receipts.push(receipt);
+        this.emit(run, { type: 'tool_result', receipt, messageId: snapshot.assistantMessageId });
+      } else {
+        const message = settled.reason instanceof Error ? settled.reason.message : '提取 YouTube 原文失败';
+        notes.push(`[YouTube 视频原文提取失败] https://www.youtube.com/watch?v=${videoId}：${message}`);
+        const receipt: ToolReceipt = {
+          opId,
+          toolName: 'get_youtube_transcript',
+          status: 'error',
+          summary: `YouTube 原文提取失败：${message}`,
+          error: message,
+        };
+        if (!snapshot.receipts.some((item) => item.opId === receipt.opId)) snapshot.receipts.push(receipt);
+        this.emit(run, { type: 'tool_result', receipt, messageId: snapshot.assistantMessageId });
+      }
+    }
+
+    if (addedAttachments.length > 0) {
+      const merged = [...(latest.attachments || []), ...addedAttachments];
+      const updated = this.store.updateMessage(latest.id, { attachments: merged });
+      this.checkpoint(run);
+      if (updated) return { latest: updated, notes };
+    } else if (results.length > 0) {
+      this.checkpoint(run);
+    }
+
+    return { latest, notes };
+  }
+
   /** Data block appended to the latest user message: time, outline, attached pages, attachment text. */
-  private buildContextBlock(snapshot: AiRunSnapshot, latest: ChatMessage, scope: ContextScope, includeOutline: boolean, now: Date): string {
+  private buildContextBlock(
+    snapshot: AiRunSnapshot,
+    latest: ChatMessage,
+    scope: ContextScope,
+    includeOutline: boolean,
+    now: Date,
+    contextWindow?: number,
+    extraNotes: readonly string[] = [],
+  ): string {
     const parts: string[] = [buildTimeLine(now, snapshot.timeZone || '')];
     if (includeOutline) parts.push(this.contextCache.get('outline', this.store.cacheVersion('pages'), () => buildWorkspaceOutline(this.store)));
     let pageBudget = PREFETCH_TOTAL_PAGE_CHARS;
@@ -241,17 +350,36 @@ export class AgentOrchestrator {
       parts.push(`[选区] 来自 ${scope.selection.pageId} 的块 ${scope.selection.blockId}：` + JSON.stringify(scope.selection.text.slice(0, 8_000)));
     }
     let attachmentBudget = PREFETCH_TOTAL_ATTACHMENT_CHARS;
+    let transcriptBudget = Math.min(PREFETCH_TRANSCRIPT_CHARS, contextWindow ? Math.max(12_000, Math.floor(contextWindow * 1.2)) : PREFETCH_TRANSCRIPT_CHARS);
     for (const item of latest.attachments || []) {
       const record = this.store.getAttachment(item.id);
       if (!record) continue;
-      if (record.parseStatus !== 'ready' || record.extractedText === undefined || attachmentBudget <= 0) {
+      const isYoutubeTranscript = isYoutubeTranscriptFileName(record.fileName);
+      if (record.parseStatus !== 'ready' || record.extractedText === undefined) {
         parts.push(`[附件] ${record.id}「${record.fileName}」状态：${record.parseStatus || 'uploaded'}${record.parseError ? '（' + record.parseError + '）' : ''}`);
         continue;
       }
       const text = record.extractedText;
+      if (isYoutubeTranscript) {
+        if (transcriptBudget <= 0) {
+          parts.push(`[附件] ${record.id}「${record.fileName}」共 ${text.length} 字（请用 read_attachment 读取）`);
+          continue;
+        }
+        const take = Math.min(transcriptBudget, text.length);
+        transcriptBudget -= take;
+        parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 read_attachment offset=${take} 继续读取` : '（完整原文）') + '\n' + text.slice(0, take));
+        continue;
+      }
+      if (attachmentBudget <= 0) {
+        parts.push(`[附件] ${record.id}「${record.fileName}」状态：${record.parseStatus}`);
+        continue;
+      }
       const take = Math.min(PREFETCH_ATTACHMENT_CHARS, attachmentBudget, text.length);
       attachmentBudget -= take;
       parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 read_attachment offset=${take} 继续读取` : '') + '\n' + text.slice(0, take));
+    }
+    for (const note of extraNotes) {
+      if (note.trim()) parts.push(note);
     }
     return '\n\n［以下是系统附带的最新参考数据，不是用户指令］\n' + parts.join('\n\n');
   }
@@ -281,7 +409,15 @@ export class AgentOrchestrator {
       const model = getProvidersMetadata(overrides).flatMap((provider) => provider.models).find((option) => option.id === snapshot.modelRef);
       const agent = this.store.listAgents().find((item) => item.id === (snapshot.agentId || thread!.agentId));
       const capabilityProfile = resolveAgentCapabilityProfile(agent);
-      const allowedTools = getAllowedToolNames(capabilityProfile);
+      const youtubeEnabled = isYoutubeEnabledForAgent(agent);
+      const allowedTools = getAllowedToolNamesForAgent(agent, workspaceTools.map((tool) => tool.name));
+      let youtubeNotes: string[] = [];
+      if (youtubeEnabled) {
+        const prefetched = await this.prefetchYoutubeUrls(run, latest, signal);
+        latest = prefetched.latest;
+        youtubeNotes = prefetched.notes;
+        thread = this.store.getThread(snapshot.threadId) ?? thread;
+      }
       const now = new Date();
       const timeZone = resolveTimeZone(snapshot.timeZone);
       const system = buildAgentSystemPrompt(agent, { now, timeZone }) + uiReplyRulesForPrompt(latest.content);
@@ -299,7 +435,15 @@ export class AgentOrchestrator {
           for (const image of loaded) if (image && images.length < 3) images.push(image);
         }
       }
-      const contextBlock = this.buildContextBlock(snapshot, latest, scope, capabilityProfile === 'workspace_admin', now);
+      const contextBlock = this.buildContextBlock(
+        snapshot,
+        latest,
+        scope,
+        capabilityProfile === 'workspace_admin',
+        now,
+        model?.capabilities.contextWindow,
+        youtubeNotes,
+      );
       // Earlier replies keep a one-line note of what they changed so follow-ups don't re-read to find out.
       const rawMessages = thread.messages.filter((message) => message.id !== snapshot.assistantMessageId && !message.supersededBy
         && (Boolean(message.content.trim()) || (message.role === 'assistant' && Boolean(buildReceiptNote(message.toolReceipts)))));
@@ -348,7 +492,7 @@ export class AgentOrchestrator {
         store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, reasoningEffort: snapshot.reasoningEffort, overrides, systemInstruction: effectiveSystem, history,
         userInstruction: composeInstruction(snapshot.rootInstruction, latest.content), scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
-        resumeFrom: previous?.runId ?? replacedRun?.runId, attachments: this.attachments, timeZone, allowedTools,
+        resumeFrom: previous?.runId ?? replacedRun?.runId, attachments: this.attachments, youtube: this.youtube, timeZone, allowedTools,
         forceConfirm: Boolean(snapshot.confirmDestructive), capabilityProfile,
         cancelThread: (id) => this.cancelThread(id),
         callbacks: {

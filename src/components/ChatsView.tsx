@@ -20,6 +20,7 @@ import {
 } from '../lib/aiAvatar';
 import { AiActivityIndicator } from './AiActivityIndicator';
 import { ActionSheet } from './ActionSheet';
+import { isYoutubeEnabledForAgent } from '../lib/youtube';
 
 interface ChatsViewProps {
   threads: ChatThread[];
@@ -39,6 +40,7 @@ interface ChatsViewProps {
     instructions: string;
     defaultScope: 'workspace' | 'page';
     capabilityProfile?: AgentCapabilityProfile;
+    enableYoutube?: boolean;
   }) => Promise<void>;
   onDeleteAgent: (agentId: string) => Promise<void>;
 }
@@ -130,6 +132,11 @@ export const ChatsView = memo(function ChatsView({
         defaultScope: editingAgent.defaultScope || 'workspace',
         capabilityProfile:
           editingAgent.capabilityProfile || (editingAgent.id === 'agent-deep-chat' ? 'dialogue_notes' : 'workspace_admin'),
+        enableYoutube: isYoutubeEnabledForAgent({
+          id: editingAgent.id || '',
+          name: editingAgent.name.trim(),
+          enableYoutube: editingAgent.enableYoutube,
+        }),
       });
       setEditingAgent(null);
     } catch {
@@ -498,6 +505,30 @@ export const ChatsView = memo(function ChatsView({
                   <option value="page">当前页面</option>
                 </select>
               </div>
+
+              <label className="flex items-center justify-between gap-3 pt-0.5 cursor-pointer select-none">
+                <span className="min-w-0">
+                  <span className="block text-[14px] text-[#272725] dark:text-[#EBEBEB]">YouTube 视频原文解读</span>
+                  <span className="block text-[12px] text-[#8A8985] dark:text-[#8E8C87]">
+                    对话中可搜索视频或粘贴链接，自动提取字幕原文
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={isYoutubeEnabledForAgent({
+                    id: editingAgent.id || '',
+                    name: editingAgent.name || '',
+                    enableYoutube: editingAgent.enableYoutube,
+                  })}
+                  onChange={(e) =>
+                    setEditingAgent({
+                      ...editingAgent,
+                      enableYoutube: e.target.checked,
+                    })
+                  }
+                  className="w-5 h-5 accent-[#2383E2] shrink-0 rounded"
+                />
+              </label>
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
@@ -522,6 +553,7 @@ export const ChatsView = memo(function ChatsView({
           <div className="p-1 space-y-1">
             {agents.map((agent) => {
               const isDialogue = agent.capabilityProfile === 'dialogue_notes' || agent.id === 'agent-deep-chat';
+              const hasYoutube = isYoutubeEnabledForAgent(agent);
               return (
                 <div
                   key={agent.id}
@@ -539,8 +571,15 @@ export const ChatsView = memo(function ChatsView({
                       <AgentAvatarBadge icon={agent.icon} size={28} />
                     </span>
                     <div className="min-w-0">
-                      <div className="text-[15.5px] font-medium text-[#272725] dark:text-[#EBEBEB] truncate">
-                        {agent.name}
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[15.5px] font-medium text-[#272725] dark:text-[#EBEBEB] truncate">
+                          {agent.name}
+                        </span>
+                        {hasYoutube && (
+                          <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-[#FF0033]/10 text-[#D91B1B] dark:text-[#FF6B63] text-[10.5px] font-medium leading-none">
+                            YouTube
+                          </span>
+                        )}
                       </div>
                       <div className="text-[12.5px] text-[#777773] dark:text-[#ABA9A4] truncate">
                         {agent.description || (isDialogue ? '只能新建笔记' : '可以修改所有页面')}
@@ -590,6 +629,7 @@ export const ChatsView = memo(function ChatsView({
                   instructions: '',
                   defaultScope: 'workspace',
                   capabilityProfile: 'dialogue_notes',
+                  enableYoutube: false,
                 })
               }
               className="mt-2 w-full min-h-[46px] px-3 rounded-xl flex items-center justify-center gap-2 text-[15px] font-medium bg-[#F4F4F3] dark:bg-[#333331] text-[#272725] dark:text-[#EBEBEB] hover:bg-[#E8E8E6] dark:hover:bg-[#3D3D3A]"

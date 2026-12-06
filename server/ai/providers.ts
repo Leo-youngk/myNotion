@@ -14,6 +14,7 @@ import { reasoningParameters } from './reasoning';
 import { createHash } from 'node:crypto';
 import { validateSafeExternalUrl } from '../../src/lib/workspaceLogic';
 import type { AttachmentService } from '../files/attachments';
+import type { YoutubeService } from '../youtube/service';
 import type { ProviderSetup } from '../db/seed';
 import { iterateSse, parseSseJson, parseToolArguments, ProviderStreamError, requestWithTimeout } from './sse';
 import type { WorkspaceStore } from '../db/store';
@@ -540,6 +541,7 @@ export interface RunAgentTurnParams {
   toolRoundBudget?: number;
   resumeFrom?: string;
   attachments?: AttachmentService;
+  youtube?: YoutubeService;
   timeZone?: string;
   allowedTools?: ReadonlySet<string> | null;
   cancelThread?: (threadId: string) => void;
@@ -654,7 +656,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       if (index >= announced) params.callbacks.onToolStart(call.name);
       const output = await executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
-        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, signal: params.signal, timeZone: params.timeZone,
+        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, signal: params.signal, timeZone: params.timeZone,
         allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
       });
       if (output.receipt.status === 'pending_confirmation' || output.receipt.choices?.options.length) interactiveSignatures.add(signature);

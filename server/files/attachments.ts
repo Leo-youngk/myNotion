@@ -69,6 +69,54 @@ export class AttachmentService {
     }
   }
 
+  /** Persists already-extracted UTF-8 text (e.g. a YouTube transcript) as a ready .txt attachment with matching blob & hash. */
+  async createTextAttachment(fileName: string, text: string): Promise<AttachmentRecord> {
+    const cleanText = requireReadableAttachmentText(text, 'text/plain');
+    const safeBase = fileName.split(/[\\/]/).pop()?.replace(/[\x00-\x1f]/g, '').slice(0, 116) || 'transcript';
+    const name = /\.txt$/i.test(safeBase) ? safeBase : safeBase + '.txt';
+    const bytes = Buffer.from(cleanText, 'utf8');
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) throw new Error('文本内容超过 10 MB');
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    const existing = this.store.listAttachments().find((item) => item.hash === hash && item.fileName === name && item.mimeType === 'text/plain');
+    if (existing) {
+      if (existing.parseStatus === 'ready' && existing.extractedText === cleanText) return existing;
+      return this.store.saveAttachmentRecord({ ...existing, extractedText: cleanText, parseStatus: 'ready', parseError: undefined });
+    }
+    const dedupeKey = `text:${hash}:${name}`;
+    const inflight = this.inFlightUploads.get(dedupeKey);
+    if (inflight) return inflight;
+
+    const work = (async () => {
+      const id = 'att-' + crypto.randomUUID();
+      const path = id + '.txt';
+      await this.blobs.put(path, bytes);
+      try {
+        return this.store.saveAttachmentRecord({
+          id,
+          fileName: name,
+          mimeType: 'text/plain',
+          size: bytes.byteLength,
+          hash,
+          storagePath: path,
+          url: '/api/attachments/' + id,
+          extractedText: cleanText,
+          parseStatus: 'ready',
+          createdAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        await this.blobs.delete(path).catch(() => {});
+        throw err;
+      }
+    })();
+
+    this.inFlightUploads.set(dedupeKey, work);
+    try {
+      return await work;
+    } finally {
+      this.inFlightUploads.delete(dedupeKey);
+    }
+  }
+
   hasPending(): boolean {
     return this.store.listAttachments().some((item) => this.isPending(item) && !this.active.has(item.id))
       || this.store.pendingBlobDeletes().some((path) => !this.active.has(path));

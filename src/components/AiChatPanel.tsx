@@ -10,6 +10,7 @@ import {
   FileInput,
   FileText,
   Layers,
+  Loader2,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   Square,
   X,
+  Youtube,
 } from 'lucide-react';
 import type {
   AiRunOrigin,
@@ -33,6 +35,7 @@ import type {
   PersonalAgent,
   ProviderMetadata,
   ToolReceipt,
+  YoutubeTranscriptImportResult,
 } from '../types/workspace';
 import { api, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
@@ -66,6 +69,14 @@ import { ModelIcon } from './ModelIcon';
 import { EFFORT_LABELS, supportsReasoningEffort } from '../lib/modelReasoning';
 import type { ModalPullHandlers } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
+import { YoutubePickerSheet } from './YoutubePickerSheet';
+import {
+  displayYoutubeAttachmentName,
+  extractVideoIdFromAttachmentName,
+  extractYoutubeVideoIdsFromText,
+  isYoutubeEnabledForAgent,
+  isYoutubeTranscriptFileName,
+} from '../lib/youtube';
 
 const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMessage }) {
   const [expanded, setExpanded] = useState(false);
@@ -101,12 +112,21 @@ const UserMessage = memo(function UserMessage({ msg }: { msg: ChatMessage }) {
       <div className="notion-chat-text max-w-[82%] rounded-[18px] px-3.5 py-2 bg-[#EEEDE9] dark:bg-[#2B2B29] text-[#191919] dark:text-[#EBEBEB] whitespace-pre-wrap break-words">
         {msg.attachments && msg.attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mb-1.5">
-            {msg.attachments.map((att) => (
-              <span key={att.id} className="inline-flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]">
-                <Paperclip className="w-3 h-3" />
-                {att.name}
-              </span>
-            ))}
+            {msg.attachments.map((att) => {
+              const isYoutube = isYoutubeTranscriptFileName(att.name);
+              return (
+                <span key={att.id} className="inline-flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]">
+                  {isYoutube ? (
+                    <Youtube className="w-3.5 h-3.5 shrink-0 text-[#E62117] dark:text-[#FF5A52]" />
+                  ) : (
+                    <Paperclip className="w-3 h-3 shrink-0" />
+                  )}
+                  <span className="truncate max-w-[220px]">
+                    {isYoutube ? displayYoutubeAttachmentName(att.name) : att.name}
+                  </span>
+                </span>
+              );
+            })}
           </div>
         )}
         {msg.content}
@@ -385,6 +405,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [showAvatarSheet, setShowAvatarSheet] = useState(false);
   const [showModelSheet, setShowModelSheet] = useState(false);
   const [showPagePicker, setShowPagePicker] = useState(false);
+  const [showYoutubePicker, setShowYoutubePicker] = useState(false);
+  const [extractingYoutubeUrl, setExtractingYoutubeUrl] = useState(false);
   const [showChatMenu, setShowChatMenu] = useState(false);
   const [composerFocused, setComposerFocused] = useState(() => !threadId);
 
@@ -491,6 +513,27 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const activeAgent = agents.find((a) => a.id === agentId) || agents[0];
   const isDialogueAgent =
     activeAgent?.capabilityProfile === 'dialogue_notes' || activeAgent?.id === 'agent-deep-chat';
+  const youtubeEnabled = isYoutubeEnabledForAgent(activeAgent);
+  const attachedYoutubeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const att of attachments) {
+      const vid = extractVideoIdFromAttachmentName(att.name);
+      if (vid) ids.add(vid);
+    }
+    return ids;
+  }, [attachments]);
+  const hasYoutubeAttachment = useMemo(
+    () => attachments.some((att) => isYoutubeTranscriptFileName(att.name)),
+    [attachments],
+  );
+  const pendingDraftYoutubeId = useMemo(() => {
+    if (!youtubeEnabled) return null;
+    const ids = extractYoutubeVideoIdsFromText(input, 2);
+    return ids.find((id) => !attachedYoutubeIds.has(id)) ?? null;
+  }, [youtubeEnabled, input, attachedYoutubeIds]);
+  useEffect(() => {
+    if (!youtubeEnabled && showYoutubePicker) setShowYoutubePicker(false);
+  }, [youtubeEnabled, showYoutubePicker]);
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
   messagesRef.current = messages;
 
@@ -934,6 +977,44 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     reader.readAsDataURL(file);
   };
 
+  const handleYoutubeImported = useCallback(
+    (result: YoutubeTranscriptImportResult) => {
+      draftTouched.current = true;
+      setAttachments((prev) =>
+        prev.some((item) => item.id === result.attachment.id)
+          ? prev
+          : [...prev, result.attachment],
+      );
+      const charLabel =
+        result.totalChars >= 10_000
+          ? `${(result.totalChars / 10_000).toFixed(1)} 万字`
+          : `${result.totalChars} 字`;
+      const secLabel = result.elapsedMs < 1000 ? `${Math.max(1, result.elapsedMs)}ms` : `${(result.elapsedMs / 1000).toFixed(1)}秒`;
+      onNotify(`已提取「${result.video.title}」原文（${charLabel} · ${secLabel}）`);
+    },
+    [onNotify],
+  );
+
+  const handleQuickExtractYoutubeUrl = useCallback(
+    async (videoId: string) => {
+      if (extractingYoutubeUrl) return;
+      const originEpoch = threadEpochRef.current;
+      setExtractingYoutubeUrl(true);
+      try {
+        const result = await api.importYoutubeTranscript({ videoIdOrUrl: videoId });
+        if (!mounted.current || threadEpochRef.current !== originEpoch) return;
+        handleYoutubeImported(result);
+      } catch (err) {
+        if (mounted.current && threadEpochRef.current === originEpoch) {
+          onNotify(err instanceof Error ? err.message : '提取 YouTube 原文失败');
+        }
+      } finally {
+        if (mounted.current) setExtractingYoutubeUrl(false);
+      }
+    },
+    [extractingYoutubeUrl, handleYoutubeImported, onNotify],
+  );
+
   const onUiReceipt = useStableCallback((messageId: string, receipt: ToolReceipt) => {
     setMessages(items => { const target = items.find(m => m.id === messageId); if (!target) return items; const next = items.map(m => m.id === messageId ? { ...m, toolReceipts: [...(m.toolReceipts || []).filter(r => r.opId !== receipt.opId && (!receipt.uiCardId || r.uiCardId !== receipt.uiCardId)), receipt] } : m); persistLiveThread(target.threadId, next); return next; });
     onWorkspaceMutated();
@@ -1042,11 +1123,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     continuationOf?: string,
     options: { regenerateOf?: string; origin?: AiRunOrigin } = {},
   ): Promise<boolean> => {
-    const prompt = (retryPrompt ?? input).trim();
-    if (!prompt || isStreaming || sendingRef.current) return false;
     const isComposerSend = retryPrompt === undefined;
-    if (isComposerSend && attachmentsBusy) {
-      setErrorBanner('附件还在上传或解析，请稍等几秒再发送');
+    const rawPrompt = (retryPrompt ?? input).trim();
+    const prompt = rawPrompt || (isComposerSend && hasYoutubeAttachment ? '请深度解读这个 YouTube 视频的核心内容' : '');
+    if (!prompt || isStreaming || sendingRef.current) return false;
+    if (isComposerSend && (attachmentsBusy || extractingYoutubeUrl)) {
+      setErrorBanner(extractingYoutubeUrl ? '正在提取 YouTube 原文，请稍候' : '附件还在上传或解析，请稍等几秒再发送');
       return false;
     }
     if (!modelRef) {
@@ -1691,7 +1773,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }`}
         >
           {/* Removable Context Scope & Attachments Row */}
-          {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0 || uploadingCount > 0) && (
+          {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0 || uploadingCount > 0 || Boolean(pendingDraftYoutubeId)) && (
             <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
               {scope.pageIds.map((pid) => {
                 const p = pageMap.get(pid);
@@ -1727,47 +1809,76 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 </span>
               )}
 
-              {attachments.map((att) => (
-                <span
-                  key={att.id}
-                  className="inline-flex items-center gap-1 max-w-[180px] h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px]"
-                >
-                  <Paperclip className="w-3 h-3 shrink-0" />
-                  <span className="truncate">{att.name}</span>
-                  {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && (
-                    <span aria-label="附件解析中" title="解析中，完成后才能发送">解析中…</span>
-                  )}
-                  {att.parseStatus === 'failed' && <>
-                    <button type="button" className="shrink-0 text-amber-700 dark:text-amber-300" aria-label={`查看 ${att.name} 解析失败原因`}
-                      onClick={() => onNotify(att.parseError || '没有提取到正文，请换用带文字的文件')}>解析失败</button>
+              {attachments.map((att) => {
+                const isYoutube = isYoutubeTranscriptFileName(att.name);
+                const label = isYoutube ? displayYoutubeAttachmentName(att.name) : att.name;
+                return (
+                  <span
+                    key={att.id}
+                    className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[12.5px] ${
+                      isYoutube
+                        ? 'max-w-[240px] bg-[#FF0033]/[0.08] dark:bg-[#FF4E45]/[0.14] text-[#191919] dark:text-[#EBEBEB]'
+                        : 'max-w-[180px] bg-[#F4F4F3] dark:bg-[#323230]'
+                    }`}
+                  >
+                    {isYoutube ? (
+                      <Youtube className="w-3.5 h-3.5 shrink-0 text-[#E62117] dark:text-[#FF5A52]" />
+                    ) : (
+                      <Paperclip className="w-3 h-3 shrink-0" />
+                    )}
+                    <span className="truncate">{label}</span>
+                    {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && (
+                      <span aria-label="附件解析中" title="解析中，完成后才能发送">解析中…</span>
+                    )}
+                    {att.parseStatus === 'failed' && <>
+                      <button type="button" className="shrink-0 text-amber-700 dark:text-amber-300" aria-label={`查看 ${label} 解析失败原因`}
+                        onClick={() => onNotify(att.parseError || '没有提取到正文，请换用带文字的文件')}>解析失败</button>
+                      <button
+                        type="button"
+                        aria-label="重试附件解析"
+                        title={att.parseError}
+                        className="shrink-0 text-amber-700 dark:text-amber-300"
+                        onClick={async () => {
+                          try {
+                            await api.retryAttachment(att.id);
+                            setAttachments((items) =>
+                              items.map((item) => (item.id === att.id ? { ...item, parseStatus: 'uploaded' } : item))
+                            );
+                          } catch (error) {
+                            onNotify(error instanceof Error ? error.message : '解析重试失败');
+                          }
+                        }}
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                      </button>
+                    </>}
                     <button
                       type="button"
-                      aria-label="重试附件解析"
-                      title={att.parseError}
-                      className="shrink-0 text-amber-700 dark:text-amber-300"
-                      onClick={async () => {
-                        try {
-                          await api.retryAttachment(att.id);
-                          setAttachments((items) =>
-                            items.map((item) => (item.id === att.id ? { ...item, parseStatus: 'uploaded' } : item))
-                          );
-                        } catch (error) {
-                          onNotify(error instanceof Error ? error.message : '解析重试失败');
-                        }
-                      }}
+                      onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                      aria-label={`移除附件 ${label}`}
                     >
-                      <RefreshCw className="w-3 h-3" />
+                      <X className="w-3 h-3" />
                     </button>
-                  </>}
-                  <button
-                    type="button"
-                    onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
-                    aria-label={`移除附件 ${att.name}`}
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </span>
-              ))}
+                  </span>
+                );
+              })}
+
+              {pendingDraftYoutubeId && (
+                <button
+                  type="button"
+                  disabled={extractingYoutubeUrl}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleQuickExtractYoutubeUrl(pendingDraftYoutubeId)}
+                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#FF0033]/10 hover:bg-[#FF0033]/15 text-[12.5px] font-medium text-[#D91B1B] dark:text-[#FF6B63] transition-colors disabled:opacity-60"
+                >
+                  {extractingYoutubeUrl ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <Youtube className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{extractingYoutubeUrl ? '正在提取 YouTube 原文…' : '立即提取 YouTube 原文'}</span>
+                </button>
+              )}
 
               {uploadingCount > 0 && (
                 <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#787774] dark:text-[#ABA9A4]">
@@ -1792,7 +1903,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             }
             placeholder={
               isBlank
-                ? ''
+                ? youtubeEnabled
+                  ? '输入视频关键词、粘贴 YouTube 链接，或直接提问'
+                  : ''
+                : youtubeEnabled
+                ? composerExpanded
+                  ? '探讨视频内容、粘贴 YouTube 链接，或点视频图标搜索'
+                  : '继续探讨或粘贴 YouTube 链接…'
                 : isDialogueAgent
                 ? composerExpanded
                   ? '自由探讨、一起读书，或让我存成笔记'
@@ -1841,7 +1958,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             }`}
           />
 
-          {/* Row 2: Left (+, @, Expand/Collapse when long) & Right (Model Selector, Notion Blue Send/Stop) */}
+          {/* Row 2: Left (+, @, YouTube for deep-read agent, Expand/Collapse when long) & Right (Model Selector, Notion Blue Send/Stop) */}
           <div className="notion-composer-add flex items-center gap-0.5">
             <button
               type="button"
@@ -1861,6 +1978,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             >
               <AtSign className="w-[17px] h-[17px]" />
             </button>
+            {youtubeEnabled && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setShowYoutubePicker(true)}
+                aria-label="搜索或导入 YouTube 视频原文"
+                title="搜索或导入 YouTube 视频原文"
+                className="notion-composer-reference w-8 h-8 rounded-full flex items-center justify-center text-[#D91B1B] dark:text-[#FF5A52] hover:bg-[#FF0033]/10 transition-colors"
+              >
+                <Youtube className="w-[18px] h-[18px]" />
+              </button>
+            )}
             {canExpandComposer && (
               <button
                 type="button"
@@ -1905,8 +2034,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               type="button"
               onMouseDown={(event) => event.preventDefault()}
               onClick={isStreaming ? handleStop : () => void handleSend()}
-              disabled={!isStreaming && (!input.trim() || attachmentsBusy)}
-              aria-label={isStreaming ? '停止生成' : attachmentsBusy ? '附件处理中，稍后发送' : '发送消息'}
+              disabled={!isStreaming && ((!input.trim() && !hasYoutubeAttachment) || attachmentsBusy || extractingYoutubeUrl)}
+              aria-label={isStreaming ? '停止生成' : attachmentsBusy || extractingYoutubeUrl ? '处理中，稍后发送' : '发送消息'}
               data-running={isStreaming ? '' : undefined}
               className="notion-composer-submit notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2] text-white disabled:bg-black/[0.09] dark:disabled:bg-white/[0.11] disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
             >
@@ -2016,6 +2145,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         <div className="space-y-1 p-1">
           {agents.map((ag) => {
             const agIsDialogue = ag.capabilityProfile === 'dialogue_notes' || ag.id === 'agent-deep-chat';
+            const agHasYoutube = isYoutubeEnabledForAgent(ag);
             return (
               <button
                 key={ag.id}
@@ -2033,7 +2163,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   <AgentAvatarBadge icon={ag.icon} size={28} />
                 </span>
                 <div className="flex-1 min-w-0">
-                  <div className="text-[15px] font-medium truncate">{ag.name}</div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[15px] font-medium truncate">{ag.name}</span>
+                    {agHasYoutube && (
+                      <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-[#FF0033]/10 text-[#D91B1B] dark:text-[#FF6B63] text-[10.5px] font-medium leading-none">
+                        YouTube
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">
                     {ag.description || (agIsDialogue ? '只聊天；需要时把内容存成新笔记，不会改已有页面' : '可以搜索、新建、修改和整理你的所有页面')}
                   </div>
@@ -2113,6 +2250,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           })}
         </div>
       </ActionSheet>
+
+      {youtubeEnabled && (
+        <YoutubePickerSheet
+          open={showYoutubePicker}
+          onClose={() => setShowYoutubePicker(false)}
+          attachedVideoIds={attachedYoutubeIds}
+          onImported={handleYoutubeImported}
+        />
+      )}
     </div>
   );
 };

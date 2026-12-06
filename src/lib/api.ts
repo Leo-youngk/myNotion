@@ -271,6 +271,7 @@ export const api = {
     instructions: string;
     defaultScope: 'workspace' | 'page';
     capabilityProfile?: AgentCapabilityProfile;
+    enableYoutube?: boolean;
   }) =>
     requestJson<{ agent: PersonalAgent; agents: PersonalAgent[] }>('/api/agents', {
       method: 'POST',
@@ -368,6 +369,34 @@ export const api = {
       body: JSON.stringify(payload),
       timeoutMs: 60_000,
     }),
+
+  searchYoutube: (q: string, limit = 8, signal?: AbortSignal) =>
+    requestJson<{
+      videos: import('../types/workspace').YoutubeVideoSummary[];
+      elapsedMs: number;
+      cached: boolean;
+    }>(`/api/youtube/search?q=${encodeURIComponent(q)}&limit=${limit}`, { signal, timeoutMs: 15_000 }),
+
+  importYoutubeTranscript: async (payload: { videoIdOrUrl: string; lang?: string }, signal?: AbortSignal) => {
+    const run = () =>
+      requestJson<import('../types/workspace').YoutubeTranscriptImportResult>('/api/youtube/transcript', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+        timeoutMs: 25_000,
+      });
+    try {
+      return await run();
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (err instanceof ApiError && (err.status === 429 || err.status === 502 || err.status === 503)) {
+        await new Promise((r) => window.setTimeout(r, 180));
+        if (signal?.aborted) throw err;
+        return await run();
+      }
+      throw err;
+    }
+  },
 
   restoreBackup: (body: string) => requestJson<{ ok: boolean }>('/api/restore-backup', { method: 'POST', body, timeoutMs: 120_000 }),
   previewImport: (files: { name: string; content: string }[]) =>

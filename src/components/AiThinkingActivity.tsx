@@ -78,6 +78,8 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
   restore_backup: '正在恢复工作区备份',
   navigate_workspace: '正在跳转页面',
   ask_user_choices: '正在生成选项',
+  search_youtube_videos: '正在搜索 YouTube 视频',
+  get_youtube_transcript: '正在提取 YouTube 原文',
 };
 
 const WRITE_TOOL_NAMES = new Set([

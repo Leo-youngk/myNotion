@@ -37,7 +37,15 @@ import {
 import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { WorkspaceEvents, type WorkspaceField } from './events';
-import { BUILT_IN_AGENTS, DEEP_CHAT_AGENT_ID, DEFAULT_ADMIN_AGENT_ID, LEGACY_BUILT_IN_AGENT_TEXT, resolveAgentCapabilityProfile } from '../ai/agentProfiles';
+import {
+  BUILT_IN_AGENTS,
+  DEEP_CHAT_AGENT_ID,
+  DEEP_READ_AGENT_ID,
+  DEFAULT_ADMIN_AGENT_ID,
+  LEGACY_BUILT_IN_AGENT_TEXT,
+  isYoutubeEnabledForAgent,
+  resolveAgentCapabilityProfile,
+} from '../ai/agentProfiles';
 
 export class WorkspacePersistenceError extends Error {
   constructor(cause: unknown) { super('保存工作区失败，请重试。', { cause }); }
@@ -144,6 +152,14 @@ export class WorkspaceStore {
       const defaultIdx = this.db.agents.findIndex((a) => a.id === DEFAULT_ADMIN_AGENT_ID);
       const insertAt = defaultIdx >= 0 ? defaultIdx + 1 : 0;
       this.db.agents.splice(insertAt, 0, { ...deepChatBuiltIn });
+      changed = true;
+    }
+
+    const deepReadBuiltIn = BUILT_IN_AGENTS.find((a) => a.id === DEEP_READ_AGENT_ID);
+    if (deepReadBuiltIn && !this.db.agents.some((a) => a.id === DEEP_READ_AGENT_ID || isYoutubeEnabledForAgent(a))) {
+      const chatIdx = this.db.agents.findIndex((a) => a.id === DEEP_CHAT_AGENT_ID);
+      const insertAt = chatIdx >= 0 ? chatIdx + 1 : this.db.agents.length;
+      this.db.agents.splice(insertAt, 0, { ...deepReadBuiltIn });
       changed = true;
     }
 
@@ -1132,11 +1148,13 @@ export class WorkspaceStore {
     instructions: string;
     defaultScope: 'workspace' | 'page';
     capabilityProfile?: AgentCapabilityProfile;
+    enableYoutube?: boolean;
   }): PersonalAgent {
     const normalizedProfile: AgentCapabilityProfile | undefined =
       input.capabilityProfile === 'dialogue_notes' || input.capabilityProfile === 'workspace_admin'
         ? input.capabilityProfile
         : undefined;
+    const enableYoutube = typeof input.enableYoutube === 'boolean' ? input.enableYoutube : undefined;
 
     if (input.id) {
       const existing = this.db.agents.find((a) => a.id === input.id);
@@ -1148,6 +1166,9 @@ export class WorkspaceStore {
         existing.defaultScope = input.defaultScope;
         if (normalizedProfile) {
           existing.capabilityProfile = existing.isDefault ? 'workspace_admin' : normalizedProfile;
+        }
+        if (enableYoutube !== undefined) {
+          existing.enableYoutube = enableYoutube;
         }
         this.persist('agents');
         return existing;
@@ -1161,6 +1182,7 @@ export class WorkspaceStore {
       instructions: input.instructions,
       defaultScope: input.defaultScope,
       capabilityProfile: normalizedProfile ?? 'workspace_admin',
+      ...(enableYoutube !== undefined ? { enableYoutube } : {}),
       createdAt: new Date().toISOString(),
     };
     this.db.agents.push(agent);
