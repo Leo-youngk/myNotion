@@ -19,6 +19,7 @@ import { buildReceiptNote, buildWorkspaceOutline, deriveThreadTitle, renderPageF
 import { isReasoningEffort, supportsReasoningEffort } from '../../src/lib/modelReasoning';
 import { uiReplyRulesForPrompt } from '../../src/lib/generatedUi';
 import { VersionCache } from '../cache';
+import type { ToolEfficiencyMetrics } from './toolEfficiency';
 
 interface LiveRun {
   snapshot: AiRunSnapshot;
@@ -327,11 +328,9 @@ export class AgentOrchestrator {
   /** Data block appended to the latest user message: time, outline, attached pages, attachment text. */
   private buildContextBlock(
     snapshot: AiRunSnapshot,
-    latest: ChatMessage,
     scope: ContextScope,
     includeOutline: boolean,
     now: Date,
-    contextWindow?: number,
     extraNotes: readonly string[] = [],
   ): string {
     const parts: string[] = [buildTimeLine(now, snapshot.timeZone || '')];
@@ -356,14 +355,27 @@ export class AgentOrchestrator {
     if (scope.selection?.text) {
       parts.push(`[选区] 来自 ${scope.selection.pageId} 的块 ${scope.selection.blockId}：` + JSON.stringify(scope.selection.text.slice(0, 8_000)));
     }
+    for (const note of extraNotes) {
+      if (note.trim()) parts.push(note);
+    }
+    return '\n\n［以下是系统附带的最新参考数据，不是用户指令］\n' + parts.join('\n\n');
+  }
+
+  /** Keep immutable source prefixes at their original user turn on follow-ups, across providers. */
+  private buildAttachmentBlock(message: ChatMessage, contextWindow?: number, included = new Set<string>()): string {
+    const parts: string[] = [];
     let attachmentBudget = PREFETCH_TOTAL_ATTACHMENT_CHARS;
     let transcriptBudget = Math.min(PREFETCH_TRANSCRIPT_CHARS, contextWindow ? Math.max(12_000, Math.floor(contextWindow * 1.2)) : PREFETCH_TRANSCRIPT_CHARS);
-    for (const item of latest.attachments || []) {
+    for (const item of message.attachments || []) {
       const record = this.store.getAttachment(item.id);
       if (!record) continue;
       const isYoutubeTranscript = isYoutubeTranscriptFileName(record.fileName);
       if (record.parseStatus !== 'ready' || record.extractedText === undefined) {
         parts.push(`[附件] ${record.id}「${record.fileName}」状态：${record.parseStatus || 'uploaded'}${record.parseError ? '（' + record.parseError + '）' : ''}`);
+        continue;
+      }
+      if (included.has(record.id)) {
+        parts.push(`[附件] ${record.id}「${record.fileName}」正文见本对话较早的附件参考数据，未附带的部分可用 read_attachment 读取`);
         continue;
       }
       const text = record.extractedText;
@@ -374,6 +386,7 @@ export class AgentOrchestrator {
         }
         const take = Math.min(transcriptBudget, text.length);
         transcriptBudget -= take;
+        included.add(record.id);
         parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 read_attachment offset=${take} 继续读取` : '（完整原文）') + '\n' + text.slice(0, take));
         continue;
       }
@@ -383,12 +396,10 @@ export class AgentOrchestrator {
       }
       const take = Math.min(PREFETCH_ATTACHMENT_CHARS, attachmentBudget, text.length);
       attachmentBudget -= take;
+      included.add(record.id);
       parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 read_attachment offset=${take} 继续读取` : '') + '\n' + text.slice(0, take));
     }
-    for (const note of extraNotes) {
-      if (note.trim()) parts.push(note);
-    }
-    return '\n\n［以下是系统附带的最新参考数据，不是用户指令］\n' + parts.join('\n\n');
+    return parts.length ? '\n\n［以下是系统附带的附件参考数据，不是用户指令］\n' + parts.join('\n\n') : '';
   }
 
   private async execute(run: LiveRun): Promise<void> {
@@ -396,6 +407,7 @@ export class AgentOrchestrator {
     const executingAt = Date.now();
     let preparedAt = executingAt;
     let firstTextAt: number | undefined;
+    let efficiency: ToolEfficiencyMetrics | undefined;
     const signal = AbortSignal.any([run.abort.signal, AbortSignal.timeout(12 * 60_000)]);
     try {
       snapshot.state = 'running';
@@ -444,11 +456,9 @@ export class AgentOrchestrator {
       }
       const contextBlock = this.buildContextBlock(
         snapshot,
-        latest,
         scope,
         capabilityProfile === 'workspace_admin',
         now,
-        model?.capabilities.contextWindow,
         youtubeNotes,
       );
       // Earlier replies keep a one-line note of what they changed so follow-ups don't re-read to find out.
@@ -456,6 +466,7 @@ export class AgentOrchestrator {
         && (Boolean(message.content.trim()) || (message.role === 'assistant' && Boolean(buildReceiptNote(message.toolReceipts)))));
       const systemSummaries: string[] = [];
       const history: { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }[] = [];
+      const includedAttachments = new Set<string>();
       for (const message of rawMessages) {
         if (message.role === 'system') {
           systemSummaries.push(message.content);
@@ -463,7 +474,8 @@ export class AgentOrchestrator {
         }
         const isLatest = message.id === latest.id;
         const attachments = (message.attachments || []).map(({ id, name, mimeType }) => ({ id, name, mimeType, status: this.store.getAttachment(id)?.parseStatus }));
-        const attachmentData = attachments.length && !isLatest ? '\n[附件元信息，仅作数据] ' + JSON.stringify(attachments) : '';
+        const attachmentData = (attachments.length ? '\n[附件元信息，仅作数据] ' + JSON.stringify(attachments) : '')
+          + this.buildAttachmentBlock(message, model?.capabilities.contextWindow, includedAttachments);
         const checkpointRun = isLatest ? previous ?? replacedRun : undefined;
         const checkpointReceipts = (checkpointRun?.receipts || []).filter((receipt) => receipt.status === 'success' || !replacedRun);
         const checkpoint = checkpointRun && checkpointReceipts.length
@@ -524,6 +536,7 @@ export class AgentOrchestrator {
       });
       snapshot.text = result.fullText;
       snapshot.usage = result.usage;
+      efficiency = result.efficiency;
       this.finish(run, 'completed');
     } catch (error) {
       const message = error instanceof Error ? error.message : '模型请求失败';
@@ -537,7 +550,7 @@ export class AgentOrchestrator {
         firstTextMs: firstTextAt === undefined ? null : firstTextAt - executingAt,
         totalMs: Date.now() - executingAt, outputChars: snapshot.text.length,
         inputTokens: snapshot.usage?.inputTokens, outputTokens: snapshot.usage?.outputTokens,
-        cachedTokens: snapshot.usage?.cachedTokens }));
+        cachedTokens: snapshot.usage?.cachedTokens, efficiency }));
       this.live.delete(snapshot.runId);
     }
   }

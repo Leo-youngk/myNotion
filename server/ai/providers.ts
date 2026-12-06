@@ -20,6 +20,7 @@ import { iterateSse, parseSseJson, parseToolArguments, ProviderStreamError, requ
 import type { WorkspaceStore } from '../db/store';
 import { GEMINI_FIRST_RESPONSE_MS, headerWaitMs, remainingFirstEventMs } from './providerTiming';
 import { ProviderRequestTrace, safeProviderEndpoint, safeUpstreamError, type ProviderTraceContext } from './providerTrace';
+import { CACHEABLE_READ_TOOLS, PARALLEL_READ_LIMIT, ToolReadCache, ToolResultReferences, canonicalArguments, type ToolEfficiencyMetrics } from './toolEfficiency';
 import {
   executeWorkspaceTool,
   getToolSchemasForAllowed,
@@ -606,8 +607,11 @@ function addUsage(total: AiUsage | undefined, usage: AiUsage): AiUsage {
   return merged;
 }
 
-export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[]; usage?: AiUsage }> {
+export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullText: string; receipts: ToolReceipt[]; usage?: AiUsage; efficiency: ToolEfficiencyMetrics }> {
   const ep = endpoint(params.modelRef, params.overrides, params.reasoningEffort);
+  const efficiency: ToolEfficiencyMetrics = { modelRequests: 0, toolCalls: 0, readCacheHits: 0, parallelReadBatches: 0, reusedResultChars: 0 };
+  const reads = new ToolReadCache(params.store, efficiency);
+  const references = new ToolResultReferences(efficiency);
   // Tools announced early (name seen in the stream) aren't announced again right before they execute.
   let announced = 0;
   const send = protocol(ep, {
@@ -625,6 +629,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
   for (let round = 0; round < budget; round++) {
     params.signal.throwIfAborted();
     announced = 0;
+    efficiency.modelRequests++;
     const result = await send(round);
     fullText += result.text;
     if (result.usage) {
@@ -638,36 +643,57 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       if (!fullText.trim() && !hasInteractiveOrActionCard) {
         throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
       }
-      return { fullText: fullText.trimEnd(), receipts, usage };
+      return { fullText: fullText.trimEnd(), receipts, usage, efficiency };
     }
     if (result.text && !result.text.endsWith('\n')) {
       fullText += '\n\n';
       params.callbacks.onDelta('\n\n');
     }
     const results: Json[] = [];
-    for (const [index, call] of result.calls.entries()) {
+    const execute = async (call: ToolCall, index: number) => {
       params.signal.throwIfAborted();
-      const signature = JSON.stringify([call.name, call.args]);
-      if (interactiveSignatures.has(signature)) continue;
+      const signature = canonicalArguments([call.name, call.args]);
+      if (interactiveSignatures.has(signature)) return null;
       const repeated = (attempts.get(signature) ?? 0) + 1;
       attempts.set(signature, repeated);
       calls += 1;
+      efficiency.toolCalls++;
       if (repeated > 3 || calls > budget * 5) throw new ProviderStreamError('任务已保存进度，重复调用或工具预算达到上限', true);
       if (index >= announced) params.callbacks.onToolStart(call.name);
-      const output = await executeWorkspaceTool(params.store, call.name, call.args, {
+      const invoke = () => executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, signal: params.signal, timeZone: params.timeZone,
         allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
       });
+      const opId = params.runId + ':' + round + ':' + call.id;
+      const output = CACHEABLE_READ_TOOLS.has(call.name)
+        ? await reads.read(call.name, call.args, opId, invoke) : await invoke();
       if (output.receipt.status === 'pending_confirmation' || output.receipt.choices?.options.length) interactiveSignatures.add(signature);
-      receipts.push(output.receipt);
-      params.callbacks.onToolResult(output.receipt);
-      if (output.receipt.status === 'success' && call.name === 'delete_threads' && Array.isArray(output.modelOutput.thread_ids)
-        && output.modelOutput.thread_ids.includes(params.threadId)) return { fullText, receipts, usage };
-      results.push(output.modelOutput);
+      return { call, output };
+    };
+    for (let index = 0; index < result.calls.length;) {
+      // Consecutive pure reads overlap; every write / card / unknown tool is an ordering barrier.
+      let end = index + 1;
+      if (CACHEABLE_READ_TOOLS.has(result.calls[index].name)) {
+        while (end < result.calls.length && end - index < PARALLEL_READ_LIMIT
+          && CACHEABLE_READ_TOOLS.has(result.calls[end].name)) end++;
+      }
+      if (end - index > 1) efficiency.parallelReadBatches++;
+      const batch = await Promise.all(result.calls.slice(index, end).map((call, offset) => execute(call, index + offset)));
+      // Publish in provider order so IDs, receipts and all three wire protocols stay aligned.
+      for (const item of batch) {
+        if (!item) continue;
+        const { call, output } = item;
+        receipts.push(output.receipt);
+        params.callbacks.onToolResult(output.receipt);
+        if (output.receipt.status === 'success' && call.name === 'delete_threads' && Array.isArray(output.modelOutput.thread_ids)
+          && output.modelOutput.thread_ids.includes(params.threadId)) return { fullText, receipts, usage, efficiency };
+        results.push(references.encode(call.name, output.modelOutput));
+      }
+      index = end;
     }
     // The card itself is the response: no second model round to ask the same question again.
-    if (receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length)) return { fullText: fullText.trimEnd(), receipts, usage };
+    if (receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length)) return { fullText: fullText.trimEnd(), receipts, usage, efficiency };
     result.appendResults(results);
   }
   throw new ProviderStreamError('工具轮次预算用完，已记录执行进度，可继续任务', true);
@@ -884,11 +910,15 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
     }))] : message.content,
   }));
   const schemas = opts.tools ? getToolSchemasForAllowed(opts.allowedTools) : null;
+  // Native Anthropic opt-in; leave custom gateways' request contracts untouched.
+  const nativeCaching = new URL(ep.base).hostname === 'api.anthropic.com';
   return async (round: number): Promise<Round> => {
     const roundStartedAt = Date.now();
     const response = await retryConnect(() => connect(ep, anthropicPath(ep.base, '/messages'), {
-      model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192, system: opts.system,
-      messages, stream: true, ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
+      model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192,
+      system: nativeCaching ? [{ type: 'text', text: opts.system, cache_control: { type: 'ephemeral' } }] : opts.system,
+      messages, stream: true, ...(nativeCaching ? { cache_control: { type: 'ephemeral' } } : {}),
+      ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
       ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
       ...(opts.temperature !== undefined && !ep.setup?.reasoning ? { temperature: opts.temperature } : {}),
     }, opts.signal, opts.sessionId), opts.signal, 2);
