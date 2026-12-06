@@ -34,6 +34,7 @@ import {
   normalizeSearchText,
   wouldCreateCycle,
 } from '../../src/lib/workspaceLogic';
+import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { WorkspaceEvents, type WorkspaceField } from './events';
 import { BUILT_IN_AGENTS, DEEP_CHAT_AGENT_ID, DEFAULT_ADMIN_AGENT_ID, LEGACY_BUILT_IN_AGENT_TEXT, resolveAgentCapabilityProfile } from '../ai/agentProfiles';
@@ -84,6 +85,7 @@ export class WorkspaceStore {
   private messagesByThreadIndex: Map<string, ChatMessage[]> | null = null;
   private searchBlocks: Map<string, { block: Block; text: string; normalized: string }[]> | null = null;
   private searchMessages: Map<string, { message: ChatMessage; normalized: string }[]> | null = null;
+  private searchResults = new VersionCache<{ titleMatches: SearchResultItem[]; contentMatches: SearchResultItem[] }>(32);
   private fieldVersions = new Map<WorkspaceField, number>();
 
   /** Dependency versions also cover children/backlinks; a page revision alone does not. */
@@ -1182,6 +1184,15 @@ export class WorkspaceStore {
     kinds: ('page' | 'thread')[] = ['page', 'thread'],
     limit = 30
   ): { titleMatches: SearchResultItem[]; contentMatches: SearchResultItem[] } {
+    limit = Number.isFinite(limit) ? Math.max(0, Math.min(80, Math.trunc(limit))) : 30;
+    const version = this.cacheVersion('pages', 'blocks', 'threads', 'messages');
+    const result = this.searchResults.get(JSON.stringify([query, kinds.includes('page'), kinds.includes('thread'), limit]), version,
+      () => this.computeSearch(query, kinds, limit));
+    // Callers own their results. Editing a returned snippet must never poison a later cache hit.
+    return { titleMatches: result.titleMatches.map(item => ({ ...item })), contentMatches: result.contentMatches.map(item => ({ ...item })) };
+  }
+
+  private computeSearch(query: string, kinds: ('page' | 'thread')[], limit: number) {
     const normQ = normalizeSearchText(query).trim();
     if (!normQ) {
       return { titleMatches: [], contentMatches: [] };

@@ -16,6 +16,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      - run: npm run verify:invariants
       - run: npm run smoke:workers
       - name: Package verified Worker for deployment
         run: |

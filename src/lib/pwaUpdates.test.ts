@@ -100,3 +100,14 @@ test('migration activates only legacy installs without the prompt capability mar
     assert.equal(activations, expected);
   }
 });
+
+test('P31 arbitrary update-click bursts wait for local persistence and reload at most once', async () => {
+  const { fc, options } = await import('../../tests/property');
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 20 }), fc.integer({ min: 1, max: 20 }), async (clicks, activations) => {
+    const f = fixture(); f.connect(); f.install();
+    await Promise.all(Array.from({ length: clicks }, () => f.controller.apply()));
+    assert.equal(f.saved(), true); assert.equal(f.messages.length, 1); assert.equal(f.reloads(), 0);
+    for (let i = 0; i < activations; i++) f.container.dispatchEvent(new Event('controllerchange'));
+    assert.equal(f.reloads(), 1);
+  }), options);
+});

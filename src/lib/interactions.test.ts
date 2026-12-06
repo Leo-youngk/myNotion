@@ -409,3 +409,17 @@ test('leaving an unsaved UI plan flushes edits locally without any API write', a
     assert.deepEqual(writes[0].value.items.map((i: any) => i.id), ['b']);
   } finally { offlineStore.read = oldRead; offlineStore.write = oldWrite; }
 });
+
+test('P33 activity markers follow arbitrary conversation states and selection changes without changing message text', async () => {
+  const { fc, options } = await import('../../tests/property');
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom('streaming', 'idle', 'error', 'interrupted'), { minLength: 1, maxLength: 8 }), async states => {
+    const base: import('../types/workspace').ChatThread = { id: 't', title: '对话', modelRef: '', agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] }, state: 'idle', pinned: false, draft: '', linkedPageId: null, createdAt: '2026-12-06', updatedAt: '2026-12-06' };
+    const props = { threads: states.map((state, i) => ({ ...base, id: 't' + i, state })), agents: [], activeThreadId: 't0', onOpenThread() {}, onStartNewChat() {}, onOpenLinkedPage() {}, onRenameThread() {}, onTogglePinThread() {}, onDeleteThread() {}, onSaveAgent: async () => {}, onDeleteAgent: async () => {} };
+    const fixture = await renderSheets(React.createElement(ChatsView, props));
+    try { assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, states.filter(s => s === 'streaming').length);
+      await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, activeThreadId: 't' + (states.length - 1) })));
+      assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, states.filter(s => s === 'streaming').length);
+      fixture.host.querySelectorAll('[data-ai-activity]').forEach(n => assert.equal(n.textContent, ''));
+    } finally { await fixture.close(); }
+  }), { ...options, numRuns: Math.min(options.numRuns, 30) });
+});

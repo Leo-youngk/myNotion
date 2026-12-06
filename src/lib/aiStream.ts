@@ -1,3 +1,4 @@
+import { SseDataDecoder } from './sse';
 export interface InlineAiPayload {
   mode: 'edit' | 'write';
   instruction: string;
@@ -60,14 +61,12 @@ export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandl
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = '';
+    const frames = new SseDataDecoder();
     const processChunk = (chunk: string) => {
       if (controller.signal.aborted) return;
-      const line = chunk.split(/\r?\n/).find((l) => l.startsWith('data:'));
-      if (!line) return;
       let ev: { type: string; delta?: string; text?: string; error?: string; modelRef?: string; elapsedMs?: number };
       try {
-        ev = JSON.parse(line.slice(5).trim());
+        ev = JSON.parse(chunk);
       } catch {
         return;
       }
@@ -88,26 +87,15 @@ export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandl
       while (true) {
         const { value, done } = await reader.read();
         if (controller.signal.aborted) break;
-        if (done) {
-          buffer += decoder.decode();
-          break;
+        for (const payload of frames.push(decoder.decode(value, { stream: !done }), done)) {
+          if (!finished) processChunk(payload);
         }
-        buffer += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buffer.search(/\r?\n\r?\n/)) >= 0) {
-          const sepLen = buffer.startsWith('\r\n\r\n', idx) ? 4 : 2;
-          const chunk = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + sepLen);
-          processChunk(chunk);
-        }
-      }
-      if (buffer.trim() && !controller.signal.aborted) {
-        processChunk(buffer);
+        if (done || finished) break;
       }
       if (!finished && !controller.signal.aborted) handlers.onError('模型流提前中断，已保留收到的文本');
     } catch (err) {
       if (!controller.signal.aborted) handlers.onError(err instanceof Error ? err.message : '流式连接中断');
-    }
+    } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
   };
 
   void run();

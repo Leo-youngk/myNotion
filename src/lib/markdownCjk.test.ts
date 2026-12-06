@@ -30,3 +30,10 @@ test('streaming holds bare openers and repairs a half closing marker without fla
   assert.equal(stabilizeStreamingMarkdown('\\*'), '\\*');
   assert.equal(render(stabilizeStreamingMarkdown('**粗体和 *斜体*')), '<p><strong>粗体和 <em>斜体</em></strong></p>');
 });
+
+test('P28 Chinese emphasis preserves generated content at every supported quote/punctuation boundary', async () => {
+  const { fc, options } = await import('../../tests/property');
+  fc.assert(fc.property(fc.array(fc.constantFrom('中', '文', 'a', '😀', '１２'), { minLength: 1, maxLength: 20 }).map(xs => xs.join('')), fc.constantFrom(['“', '”'], ['「', '」'], ['（', '）'], ['《', '》']), (text, [left, right]) => {
+    assert.equal(render('中**' + left + text + right + '**文'), '<p>中<strong>' + left + text + right + '</strong>文</p>');
+  }), options);
+});
