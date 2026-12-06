@@ -1,6 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown,
   ArrowUp,
   AtSign,
   Check,
@@ -11,7 +10,6 @@ import {
   FileInput,
   FileText,
   Layers,
-  Loader2,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -20,31 +18,24 @@ import {
   RefreshCw,
   Square,
   X,
-  Youtube,
 } from 'lucide-react';
 import type {
   AiRunOrigin,
   AiRunSnapshot,
-  AiRunProgress,
   ChatMessage,
   ChatThread,
   ChatThreadWithMessages,
   ContextScope,
   MessageAttachment,
   ModelOption,
-  ReasoningEffort,
   Page,
   PersonalAgent,
   ProviderMetadata,
   ToolReceipt,
-  YoutubeTranscriptImportResult,
 } from '../types/workspace';
-import { api, ApiError, subscribeRunEvents } from '../lib/api';
+import { api, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
-import type { RunConnection } from '../lib/aiProgress';
 import { offlineStore } from '../lib/offlineStore';
-import { registerUpdatePreparation } from '../lib/pwaUpdates';
-import { PageIcon } from './PageIcon';
 import { computeVisibleMessageWindow, mergeThreadMessages, threadCache } from '../lib/workspaceCache';
 import {
   AgentAvatarBadge,
@@ -56,30 +47,16 @@ import {
 import { getAiAvatarMeta, setGlobalAiAvatar, type AiAvatarId } from '../lib/aiAvatar';
 import { AiAvatarPickerSheet } from './AiAvatarPicker';
 import { AiThinkingActivity } from './AiThinkingActivity';
-import { UiMessageContext } from '../lib/generatedUiContext';
-import { uiMessageAsMarkdown } from '../lib/generatedUi';
 import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
 import { useKeyboardOpen } from '../lib/viewport';
-import { useComposerPlacement } from '../hooks/useComposerPlacement';
 import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
-import { ModelMenu } from './ModelMenu';
-import { ModelIcon } from './ModelIcon';
-import { EFFORT_LABELS, supportsReasoningEffort } from '../lib/modelReasoning';
 import type { ModalPullHandlers } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
-import { YoutubePickerSheet } from './YoutubePickerSheet';
-import {
-  displayYoutubeAttachmentName,
-  extractVideoIdFromAttachmentName,
-  extractYoutubeVideoIdsFromText,
-  isYoutubeEnabledForAgent,
-  isYoutubeTranscriptFileName,
-} from '../lib/youtube';
 
 const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMessage }) {
   const [expanded, setExpanded] = useState(false);
@@ -115,21 +92,12 @@ const UserMessage = memo(function UserMessage({ msg }: { msg: ChatMessage }) {
       <div className="notion-chat-text max-w-[82%] rounded-[18px] px-3.5 py-2 bg-[#EEEDE9] dark:bg-[#2B2B29] text-[#191919] dark:text-[#EBEBEB] whitespace-pre-wrap break-words">
         {msg.attachments && msg.attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mb-1.5">
-            {msg.attachments.map((att) => {
-              const isYoutube = isYoutubeTranscriptFileName(att.name);
-              return (
-                <span key={att.id} className="inline-flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]">
-                  {isYoutube ? (
-                    <Youtube className="w-3.5 h-3.5 shrink-0 text-[#E62117] dark:text-[#FF5A52]" />
-                  ) : (
-                    <Paperclip className="w-3 h-3 shrink-0" />
-                  )}
-                  <span className="truncate max-w-[220px]">
-                    {isYoutube ? displayYoutubeAttachmentName(att.name) : att.name}
-                  </span>
-                </span>
-              );
-            })}
+            {msg.attachments.map((att) => (
+              <span key={att.id} className="inline-flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]">
+                <Paperclip className="w-3 h-3" />
+                {att.name}
+              </span>
+            ))}
           </div>
         )}
         {msg.content}
@@ -139,15 +107,10 @@ const UserMessage = memo(function UserMessage({ msg }: { msg: ChatMessage }) {
 });
 
 interface AssistantMessageProps {
-  pages: Page[];
-  onUiReceipt: (messageId: string, receipt: ToolReceipt) => void;
   msg: ChatMessage;
   activeToolName: string | null;
   elapsedMs?: number;
   thinkingElapsedMs?: number;
-  progress?: AiRunProgress;
-  connection?: RunConnection;
-  runStartedAt?: string;
   hasBoundPages: boolean;
   canInsert: boolean;
   choicesInteractive: boolean;
@@ -171,12 +134,10 @@ const isSettingsError = (message?: string | null) =>
 
 /** Memoized: while one reply streams, earlier replies (and their markdown) don't re-render. */
 const AssistantMessage = memo(function AssistantMessage({
-  pages, onUiReceipt,
   msg,
   activeToolName,
   elapsedMs,
   thinkingElapsedMs,
-  progress, connection, runStartedAt,
   hasBoundPages,
   canInsert,
   choicesInteractive,
@@ -192,7 +153,6 @@ const AssistantMessage = memo(function AssistantMessage({
   onInsert,
   onOpenSettings,
 }: AssistantMessageProps) {
-  const uiHost = useMemo(() => ({ messageId: msg.id, streaming: msg.status !== 'complete', pages, receipts: msg.toolReceipts || [], onReceipt: (receipt: ToolReceipt) => onUiReceipt(msg.id, receipt), onOpenPage }), [msg.id, msg.status, pages, msg.toolReceipts, onUiReceipt, onOpenPage]);
   const isMsgStreaming = msg.status === 'streaming';
   const confirm = (rec: ToolReceipt, approve: boolean) => onConfirmTool(msg.id, rec, approve);
   return (
@@ -203,9 +163,6 @@ const AssistantMessage = memo(function AssistantMessage({
         hasContent={Boolean(msg.content)}
         activeToolName={isMsgStreaming ? activeToolName : null}
         thinkingElapsedMs={isMsgStreaming ? thinkingElapsedMs : undefined}
-        progress={isMsgStreaming ? progress : undefined}
-        connection={isMsgStreaming ? connection : undefined}
-        runStartedAt={runStartedAt || msg.createdAt}
         receipts={msg.toolReceipts || []}
         elapsedMs={elapsedMs}
         hasBoundPages={hasBoundPages}
@@ -214,14 +171,15 @@ const AssistantMessage = memo(function AssistantMessage({
         onConfirmTool={confirm}
       />
 
-      {(msg.content || isMsgStreaming) && (
+      {msg.content && (
         <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
-          <UiMessageContext.Provider value={uiHost}><StreamingMarkdown
+          <StreamingMarkdown
             streaming={isMsgStreaming}
             text={msg.content}
+            className={isMsgStreaming && !activeToolName ? 'notion-md-streaming' : undefined}
             onOpenPage={onOpenPage}
             onInsert={canInsert ? onInsert : undefined}
-          /></UiMessageContext.Provider>
+          />
         </div>
       )}
 
@@ -245,7 +203,7 @@ const AssistantMessage = memo(function AssistantMessage({
         <div className="flex items-center gap-1 -ml-1.5 text-[#9B9A97]">
           <button
             type="button"
-            onClick={() => onCopy(uiMessageAsMarkdown(msg.content))}
+            onClick={() => onCopy(msg.content)}
             aria-label="复制回复"
             title="复制"
             className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
@@ -266,7 +224,7 @@ const AssistantMessage = memo(function AssistantMessage({
           {canInsert && (
             <button
               type="button"
-              onClick={() => onInsert(uiMessageAsMarkdown(msg.content))}
+              onClick={() => onInsert(msg.content)}
               className="h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[12.5px] hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
             >
               <FileInput className="w-3.5 h-3.5" />
@@ -277,19 +235,20 @@ const AssistantMessage = memo(function AssistantMessage({
       )}
 
       {showUsage && msg.usage && msg.status !== 'streaming' && (
-        <div className="text-[11px] text-[#787774] dark:text-[#ABA9A4] tabular-nums">
-        <p>
-          输入 {msg.usage.inputTokens ?? '—'} · 输出 {msg.usage.outputTokens ?? '—'} · 缓存 {msg.usage.cachedTokens ?? '—'}
-        </p>
-        {msg.contextInfo && <p>初始上下文约 {msg.contextInfo.estimatedInputTokens.toLocaleString()} / {msg.contextInfo.inputLimit.toLocaleString()} token
-          {msg.contextInfo.summaryUsage ? ` · 整理输入 ${msg.contextInfo.summaryUsage.inputTokens ?? '—'}，输出 ${msg.contextInfo.summaryUsage.outputTokens ?? '—'}（已计入上方）` : ''}</p>}
-        </div>
-      )}
-
-      {msg.status !== 'streaming' && (msg.contextInfo?.summaryCreated || msg.contextInfo?.modelChanged) && (
-        <p data-ai-context-note="" className="text-[11px] leading-5 text-[#9B9A97]">
-          {msg.contextInfo.summaryCreated ? `已整理较早 ${msg.contextInfo.summarizedMessages} 条记录，原聊天仍完整保留。` : ''}
-          {msg.contextInfo.modelChanged ? ' 已切换模型，缓存可能未命中；仍按同一上下文预算处理。' : ''}
+        <p className="text-[11px] text-[#787774] dark:text-[#ABA9A4] tabular-nums">
+          {msg.usage.fastPath
+            ? '0 次模型调用 · 本地直达 · $0.0000'
+            : msg.usage.responseCacheHit
+              ? '0 次模型调用 · 命中缓存 · $0.0000'
+              : [
+                  `输入 ${msg.usage.inputTokens ?? '—'}`,
+                  `缓存 ${msg.usage.cachedTokens ?? 0}${msg.usage.cacheHitRate !== undefined ? ` (${Math.round(msg.usage.cacheHitRate * 100)}%)` : ''}`,
+                  `输出 ${msg.usage.outputTokens ?? '—'}`,
+                  msg.usage.modelCalls !== undefined ? `${msg.usage.modelCalls} 次调用` : null,
+                  msg.usage.costUsd !== undefined ? `$${msg.usage.costUsd.toFixed(4)}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
         </p>
       )}
 
@@ -406,8 +365,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [input, setInput] = useState(() => initialCachedThread?.draft || '');
   const [agentId, setAgentId] = useState(() => initialCachedThread?.agentId || initialAgentId);
   const [modelRef, setModelRef] = useState(() => initialCachedThread?.modelRef || defaultModelRef);
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => initialCachedThread?.reasoningEffort ?? 'auto');
-  const modelButtonRef = useRef<HTMLButtonElement>(null);
   const [scope, setScope] = useState<ContextScope>(() => initialCachedThread?.scope || initialScope);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -415,11 +372,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
   /** Latest reasoning heartbeat (ms) for the streaming reply; undefined when the model isn't reasoning. */
   const [thinkingMs, setThinkingMs] = useState<number | undefined>(undefined);
-  const [runProgress, setRunProgress] = useState<AiRunProgress | undefined>(initialCachedThread?.latestRun?.progress);
-  const [runConnection, setRunConnection] = useState<RunConnection>('connecting');
-  const [isCompacting, setIsCompacting] = useState(false);
-  const compactingStartedAt = useRef<string>('');
-  const compactingToken = useRef<symbol | null>(null);
   const thinkingRef = useRef(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [showUsage] = useState(readShowUsage);
@@ -431,8 +383,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [showAvatarSheet, setShowAvatarSheet] = useState(false);
   const [showModelSheet, setShowModelSheet] = useState(false);
   const [showPagePicker, setShowPagePicker] = useState(false);
-  const [showYoutubePicker, setShowYoutubePicker] = useState(false);
-  const [extractingYoutubeUrl, setExtractingYoutubeUrl] = useState(false);
   const [showChatMenu, setShowChatMenu] = useState(false);
   const [composerFocused, setComposerFocused] = useState(() => !threadId);
 
@@ -452,7 +402,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const isComposingRef = useRef(false);
   const sendingRef = useRef(false);
   const unsubscribeRef = useRef<(() => void) | null>(null);
-  const activeRunIdRef = useRef<string | null>(null);
   const activeThreadIdRef = useRef<string | null>(threadId);
   /** Thread + reloadNonce the sync effect last loaded (or handleSend minted); null so the first run always loads. */
   const syncedThreadIdRef = useRef<string | null>(null);
@@ -460,8 +409,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const threadEpochRef = useRef<number>(0);
   const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef });
   initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef };
-  const liveMetaRef = useRef({ agentId, modelRef, reasoningEffort, scope });
-  liveMetaRef.current = { agentId, modelRef, reasoningEffort, scope };
+  const liveMetaRef = useRef({ agentId, modelRef, scope });
+  liveMetaRef.current = { agentId, modelRef, scope };
   const [latestRun, setLatestRun] = useState<AiRunSnapshot | null>(null);
   const mounted = useRef(true);
   const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
@@ -471,46 +420,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const draftTouched = useRef(false);
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
-  const composerSurfaceRef = useRef<HTMLDivElement | null>(null);
-  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
-  const jumpingToLatest = useRef(false);
-  const needsInitialBottomScrollRef = useRef<boolean>(Boolean(threadId));
-  const initialFetchSettledRef = useRef<boolean>(!threadId);
-  const userInteractedScrollRef = useRef(false);
-  const scrollToBottomOnSendRef = useRef(false);
-  const initialScrollRafRef = useRef<number | null>(null);
   const messageScrollRef = useRef<HTMLElement | null>(null);
-  const messageListRef = useRef<HTMLDivElement | null>(null);
-  const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number; anchor?: { id: string; offset: number } } | null>(null);
+  const messageContentRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const modalPullActiveRef = useRef(false);
-
-  const syncScrollState = useCallback((el: HTMLElement | null) => {
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom <= 24) {
-      jumpingToLatest.current = false;
-      setIsAwayFromBottom(false);
-      return;
-    }
-    if (!jumpingToLatest.current && distanceFromBottom > 64) {
-      setIsAwayFromBottom(true);
-    }
-  }, []);
-
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'instant') => {
-    const el = messageScrollRef.current;
-    if (!el) return;
-    if (behavior === 'smooth') {
-      const reducedMotion =
-        typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      jumpingToLatest.current = !reducedMotion;
-      el.scrollTo({ top: el.scrollHeight, behavior: reducedMotion ? 'instant' : 'smooth' });
-    } else {
-      jumpingToLatest.current = false;
-      el.scrollTop = el.scrollHeight;
-    }
-    setIsAwayFromBottom(false);
-  }, []);
+  const scrollRafRef = useRef<number | null>(null);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const headerTouchStartY = useRef<number | null>(null);
@@ -518,42 +435,47 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [composerTall, setComposerTall] = useState(false);
   const [canExpandComposer, setCanExpandComposer] = useState(false);
   const [isDraftTall, setIsDraftTall] = useState(false);
-  // Coalesce received tokens once per frame; visual interpolation is local to the reply renderer.
+  // Streaming tokens are buffered and committed at most ~30×/s instead of one render per token.
   const deltaBufferRef = useRef<{ id: string; text: string } | null>(null);
   const deltaRafRef = useRef<number | null>(null);
+  const deltaTimerRef = useRef<number | null>(null);
+  const lastDeltaFlushRef = useRef(0);
   const messagesRef = useRef<ChatMessage[]>([]);
-  const presentedLiveIds = useRef(new Set<string>());
 
   const flushDeltas = () => {
     if (deltaRafRef.current !== null) {
       window.cancelAnimationFrame(deltaRafRef.current);
       deltaRafRef.current = null;
     }
+    if (deltaTimerRef.current !== null) {
+      window.clearTimeout(deltaTimerRef.current);
+      deltaTimerRef.current = null;
+    }
     const buf = deltaBufferRef.current;
     deltaBufferRef.current = null;
     if (!buf || !buf.text) return;
+    lastDeltaFlushRef.current = performance.now();
     setMessages((prev) =>
       prev.map((m) => (m.id === buf.id ? { ...m, content: m.content + buf.text, status: 'streaming' } : m))
     );
   };
 
-  const flushOnHide = useStableCallback(() => { if (document.hidden) flushDeltas(); });
-  useEffect(() => { document.addEventListener('visibilitychange', flushOnHide); return () => document.removeEventListener('visibilitychange', flushOnHide); }, [flushOnHide]);
-
   const queueDelta = (messageId: string, delta: string) => {
-    presentedLiveIds.current.add(messageId);
     const buf = deltaBufferRef.current;
     if (buf && buf.id === messageId) buf.text += delta;
     else {
       flushDeltas();
       deltaBufferRef.current = { id: messageId, text: delta };
     }
-    if (document.hidden) { flushDeltas(); return; }
-    if (deltaRafRef.current !== null) return;
-    deltaRafRef.current = window.requestAnimationFrame(() => {
-      deltaRafRef.current = null;
-      flushDeltas();
-    });
+    if (deltaRafRef.current !== null || deltaTimerRef.current !== null) return;
+    const wait = Math.max(0, 32 - (performance.now() - lastDeltaFlushRef.current));
+    deltaTimerRef.current = window.setTimeout(() => {
+      deltaTimerRef.current = null;
+      deltaRafRef.current = window.requestAnimationFrame(() => {
+        deltaRafRef.current = null;
+        flushDeltas();
+      });
+    }, wait);
   };
 
   const allModels = useMemo<ModelOption[]>(
@@ -570,31 +492,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (!activeThreadId) setAgentId(initialAgentId);
   }, [initialAgentId, activeThreadId]);
   const selectedModel = allModels.find((m) => m.id === modelRef) || null;
-  const effectiveEffort = selectedModel && supportsReasoningEffort(selectedModel.modelName, selectedModel.protocol, reasoningEffort) ? reasoningEffort : 'auto';
   const activeAgent = agents.find((a) => a.id === agentId) || agents[0];
   const isDialogueAgent =
     activeAgent?.capabilityProfile === 'dialogue_notes' || activeAgent?.id === 'agent-deep-chat';
-  const youtubeEnabled = isYoutubeEnabledForAgent(activeAgent);
-  const attachedYoutubeIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const att of attachments) {
-      const vid = extractVideoIdFromAttachmentName(att.name);
-      if (vid) ids.add(vid);
-    }
-    return ids;
-  }, [attachments]);
-  const hasYoutubeAttachment = useMemo(
-    () => attachments.some((att) => isYoutubeTranscriptFileName(att.name)),
-    [attachments],
-  );
-  const pendingDraftYoutubeId = useMemo(() => {
-    if (!youtubeEnabled) return null;
-    const ids = extractYoutubeVideoIdsFromText(input, 2);
-    return ids.find((id) => !attachedYoutubeIds.has(id)) ?? null;
-  }, [youtubeEnabled, input, attachedYoutubeIds]);
-  useEffect(() => {
-    if (!youtubeEnabled && showYoutubePicker) setShowYoutubePicker(false);
-  }, [youtubeEnabled, showYoutubePicker]);
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
   messagesRef.current = messages;
 
@@ -610,7 +510,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {
         agentId: liveMetaRef.current.agentId,
         modelRef: liveMetaRef.current.modelRef,
-        reasoningEffort: liveMetaRef.current.reasoningEffort,
         scope: liveMetaRef.current.scope,
         state: stateOverride,
       },
@@ -631,7 +530,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       return;
     }
     threadEpochRef.current += 1;
-    presentedLiveIds.current.clear();
     // Persist any buffered deltas from the previous active thread before switching away.
     const prevThreadId = activeThreadIdRef.current;
     if (prevThreadId !== threadId) {
@@ -651,29 +549,20 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
     unsubscribeRef.current?.();
     unsubscribeRef.current = null;
-    activeRunIdRef.current = null;
     if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
     deltaRafRef.current = null;
+    if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
+    deltaTimerRef.current = null;
     deltaBufferRef.current = null;
-    if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
-    initialScrollRafRef.current = null;
     pendingRequest.current = null;
     pendingPrependScrollRef.current = null;
-    setIsAwayFromBottom(false);
-    jumpingToLatest.current = false;
-    needsInitialBottomScrollRef.current = Boolean(threadId);
-    initialFetchSettledRef.current = !threadId;
-    userInteractedScrollRef.current = false;
-    scrollToBottomOnSendRef.current = false;
     modalPullActiveRef.current = false;
+    lastScrollTopRef.current = 0;
     draftTouched.current = false;
     setLatestRun(null);
     activeThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
     setIsStreaming(false);
-    setIsCompacting(false);
-    compactingToken.current = null;
-    setRunProgress(undefined);
     setActiveRunId(null);
     setActiveToolName(null);
     thinkingRef.current = false;
@@ -682,6 +571,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setLoadThreadError(null);
     setVisibleCount(28);
     setComposerFocused(!threadId);
+    stickToBottomRef.current = true;
 
     const defaults = initialDefaultsRef.current;
 
@@ -693,7 +583,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       setAgentId(defaults.initialAgentId);
       setScope(defaults.initialScope);
       setModelRef(defaults.defaultModelRef);
-      setReasoningEffort('auto');
       return;
     }
 
@@ -702,10 +591,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (memCached) {
       applyLoadedThread(memCached, false);
       setLoadingThread(false);
-      if (memCached.latestRun && (memCached.latestRun.state === 'queued' || memCached.latestRun.state === 'running')) {
-        applyRun(memCached.latestRun, false);
-        connectRun(memCached.latestRun.runId);
-      }
     } else {
       setMessages([]);
       setLoadingThread(true);
@@ -740,32 +625,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }
         if (cancelled || !run) return;
         applyRun(run, false);
-        if (run.state === 'queued' || run.state === 'running') {
-          if (activeRunIdRef.current !== run.runId || !unsubscribeRef.current) {
-            connectRun(run.runId);
-          }
-        }
+        if (run.state === 'queued' || run.state === 'running') connectRun(run.runId);
       } catch (err) {
         if (cancelled) return;
         setLoadingThread(false);
         if (!hasLocal) {
           setLoadThreadError(err instanceof Error ? err.message : '加载对话记录失败，请检查网络连接');
-        }
-      } finally {
-        if (!cancelled) {
-          initialFetchSettledRef.current = true;
-          if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current) {
-            if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
-            initialScrollRafRef.current = window.requestAnimationFrame(() => {
-              initialScrollRafRef.current = null;
-              if (!userInteractedScrollRef.current) {
-                scrollToBottom('instant');
-              }
-              needsInitialBottomScrollRef.current = false;
-            });
-          } else {
-            needsInitialBottomScrollRef.current = false;
-          }
         }
       }
     };
@@ -780,19 +645,27 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setMessages((prev) => (reconcile && prev.length > 0 && prev[0]?.threadId === t.id ? mergeThreadMessages(prev, t.messages) : t.messages));
     setAgentId(t.agentId || initialDefaultsRef.current.initialAgentId);
     setModelRef(t.modelRef || initialDefaultsRef.current.defaultModelRef);
-    setReasoningEffort(t.reasoningEffort ?? 'auto');
     setScope(t.scope || { mode: 'workspace', pageIds: [] });
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
+
+  const followLatest = useCallback(() => {
+    if (!stickToBottomRef.current || scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = messageScrollRef.current;
+      if (el && stickToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    });
+  }, []);
 
   const loadOlderMessages = useCallback(() => {
     if (pendingPrependScrollRef.current) return;
     const el = messageScrollRef.current;
     if (!el) return;
-    const top = el.getBoundingClientRect().top;
-    const anchor = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]')).find((node) => node.getBoundingClientRect().bottom > top);
-    pendingPrependScrollRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop,
-      anchor: anchor ? { id: anchor.dataset.messageId!, offset: anchor.getBoundingClientRect().top - top } : undefined };
+    pendingPrependScrollRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
     setVisibleCount((c) => c + 30);
   }, []);
 
@@ -801,16 +674,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const el = messageScrollRef.current;
     if (!pending || !el) return;
     pendingPrependScrollRef.current = null;
-    const anchor = pending.anchor && Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]')).find((node) => node.dataset.messageId === pending.anchor!.id);
-    if (anchor && pending.anchor) {
-      el.scrollTop += anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - pending.anchor.offset;
-      return;
-    }
     const delta = el.scrollHeight - pending.prevHeight;
     if (delta > 0) {
       el.scrollTop = pending.prevTop + delta;
+      lastScrollTopRef.current = el.scrollTop;
     }
   }, [visibleCount]);
+
+  useEffect(followLatest, [messages, isStreaming, followLatest]);
 
   const hasMessageList = messages.length > 0;
   const isBlankLayout = !hasMessageList && !loadingThread && !loadThreadError;
@@ -818,26 +689,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const panel = chatPanelRef.current;
     const dock = composerDockRef.current;
     const feed = messageScrollRef.current;
-    const list = messageListRef.current;
+    const content = messageContentRef.current;
     if (!panel || !dock || !feed || isBlankLayout) return;
     const update = () => {
       const height = `${dock.offsetHeight}px`;
       if (panel.style.getPropertyValue('--chat-dock-height') !== height) {
         panel.style.setProperty('--chat-dock-height', height);
       }
-      if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current && !pendingPrependScrollRef.current) {
-        feed.scrollTop = feed.scrollHeight;
-      } else {
-        syncScrollState(feed);
-      }
+      followLatest();
     };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(dock, { box: 'border-box' });
     observer.observe(feed, { box: 'border-box' });
-    if (list) observer.observe(list, { box: 'border-box' });
+    if (content) observer.observe(content, { box: 'border-box' });
     return () => observer.disconnect();
-  }, [hasMessageList, isBlankLayout, syncScrollState]);
+  }, [followLatest, hasMessageList, isBlankLayout]);
 
   useEffect(() => {
     mounted.current = true;
@@ -852,8 +719,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         persistLiveThread(tid, snapshotMsgs);
       }
       unsubscribeRef.current?.();
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
-      if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
+      if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current);
     };
   }, []);
 
@@ -892,19 +763,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return () => window.clearTimeout(timer);
   }, [draftHydrated, draftKey, input, attachments, scope]);
 
-  const persistDraftForUpdate = useStableCallback(async () => {
-    if (uploadingCount > 0) throw new Error('附件还在上传，完成后再更新');
-    if (!draftTouched.current) return;
-    if (!input && attachments.length === 0 && !pendingRequest.current) await offlineStore.remove(draftKey);
-    else await offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current });
-  });
-  useEffect(() => registerUpdatePreparation(persistDraftForUpdate), [persistDraftForUpdate]);
-
   // Keep model/scope synced when updated from settings or another panel
   useEffect(() => {
     const updated = (event: Event) => {
       const thread = (event as CustomEvent<ChatThread>).detail;
-      if (thread.id === activeThreadIdRef.current) { setModelRef(thread.modelRef); setReasoningEffort(thread.reasoningEffort ?? 'auto'); setScope(thread.scope); }
+      if (thread.id === activeThreadIdRef.current) { setModelRef(thread.modelRef); setScope(thread.scope); }
     };
     window.addEventListener('mynotion:thread-updated', updated);
     return () => window.removeEventListener('mynotion:thread-updated', updated);
@@ -1080,49 +943,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const handleYoutubeImported = useCallback(
-    (result: YoutubeTranscriptImportResult) => {
-      draftTouched.current = true;
-      setAttachments((prev) =>
-        prev.some((item) => item.id === result.attachment.id)
-          ? prev
-          : [...prev, result.attachment],
-      );
-      const charLabel =
-        result.totalChars >= 10_000
-          ? `${(result.totalChars / 10_000).toFixed(1)} 万字`
-          : `${result.totalChars} 字`;
-      const secLabel = result.elapsedMs < 1000 ? `${Math.max(1, result.elapsedMs)}ms` : `${(result.elapsedMs / 1000).toFixed(1)}秒`;
-      onNotify(`已提取「${result.video.title}」原文（${charLabel} · ${secLabel}）`);
-    },
-    [onNotify],
-  );
-
-  const handleQuickExtractYoutubeUrl = useCallback(
-    async (videoId: string) => {
-      if (extractingYoutubeUrl) return;
-      const originEpoch = threadEpochRef.current;
-      setExtractingYoutubeUrl(true);
-      try {
-        const result = await api.importYoutubeTranscript({ videoIdOrUrl: videoId });
-        if (!mounted.current || threadEpochRef.current !== originEpoch) return;
-        handleYoutubeImported(result);
-      } catch (err) {
-        if (mounted.current && threadEpochRef.current === originEpoch) {
-          onNotify(err instanceof Error ? err.message : '提取 YouTube 原文失败');
-        }
-      } finally {
-        if (mounted.current) setExtractingYoutubeUrl(false);
-      }
-    },
-    [extractingYoutubeUrl, handleYoutubeImported, onNotify],
-  );
-
-  const onUiReceipt = useStableCallback((messageId: string, receipt: ToolReceipt) => {
-    setMessages(items => { const target = items.find(m => m.id === messageId); if (!target) return items; const next = items.map(m => m.id === messageId ? { ...m, toolReceipts: [...(m.toolReceipts || []).filter(r => r.opId !== receipt.opId && (!receipt.uiCardId || r.uiCardId !== receipt.uiCardId)), receipt] } : m); persistLiveThread(target.threadId, next); return next; });
-    onWorkspaceMutated();
-  });
-
   const presentReceipt = (receipt: ToolReceipt, allowNavigation: boolean) => {
     if (receipt.status !== 'success') return;
     if (receipt.workspaceChanged) onWorkspaceMutated();
@@ -1138,11 +958,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const applyRun = (run: AiRunSnapshot, allowNavigation: boolean) => {
     setLatestRun(run);
-    setRunProgress(run.progress);
     const inProgress = run.state === 'queued' || run.state === 'running';
-    if (inProgress) presentedLiveIds.current.add(run.assistantMessageId);
-    activeRunIdRef.current = inProgress ? run.runId : null;
-    if (!inProgress) unsubscribeRef.current = null;
     setActiveRunId(inProgress ? run.runId : null);
     setIsStreaming(inProgress);
     setErrorBanner(null);
@@ -1150,7 +966,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const next: ChatMessage = {
       id: run.assistantMessageId, threadId: run.threadId, role: 'assistant', content: run.text, status,
       error: run.error, modelRef: run.modelRef, toolReceipts: run.receipts, createdAt: run.startedAt, usage: run.usage,
-      contextInfo: run.contextInfo,
     };
     setMessages((items) => {
       const updated = items.some((message) => message.id === next.id)
@@ -1186,15 +1001,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const connectRun = useStableCallback((runId: string) => {
     unsubscribeRef.current?.();
-    activeRunIdRef.current = runId;
     setActiveRunId(runId);
     setIsStreaming(true);
-    setRunProgress(undefined);
-    setRunConnection('connecting');
-    setActiveToolName(null);
     setThinking(undefined);
     unsubscribeRef.current = subscribeRunEvents(runId, 0, (event) => {
-      setErrorBanner(null);
       if (event.type === 'delta' && event.delta && event.messageId) {
         setThinking(undefined);
         queueDelta(event.messageId, event.delta);
@@ -1203,10 +1013,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (event.type === 'thinking') {
         // Transient heartbeat while the model reasons: "正在思考 · 3 秒".
         if (typeof event.elapsedMs === 'number') setThinking(event.elapsedMs);
-        return;
-      }
-      if (event.type === 'progress' && event.progress) {
-        setRunProgress(event.progress);
         return;
       }
       flushDeltas();
@@ -1228,58 +1034,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           return updated;
         });
         presentReceipt(receipt, true);
+      } else if (event.type === 'status') {
+        setErrorBanner(null);
       }
-    }, (error) => setErrorBanner(friendlyRunError(error.message)), setRunConnection);
+    }, (error) => setErrorBanner(friendlyRunError(error.message)));
   });
-
-  // When returning from another app, re-check the thread's latest run if no SSE subscription is active
-  // (e.g., if the user switched away during initial load or before connectRun attached).
-  const resyncThreadOnForeground = useStableCallback(() => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    const tid = activeThreadIdRef.current;
-    if (!tid || unsubscribeRef.current || sendingRef.current) return;
-    const epoch = threadEpochRef.current;
-    void api.getThreadRun(tid).then(({ run }) => {
-      if (!mounted.current || threadEpochRef.current !== epoch || !run) return;
-      const inProgress = run.state === 'queued' || run.state === 'running';
-      if (inProgress) {
-        applyRun(run, false);
-        if (activeRunIdRef.current !== run.runId || !unsubscribeRef.current) {
-          connectRun(run.runId);
-        }
-        return;
-      }
-      const existing = messagesRef.current.find((m) => m.id === run.assistantMessageId);
-      if (!existing || existing.status === 'streaming' || existing.content.length < run.text.length) {
-        applyRun(run, false);
-      }
-    }).catch(() => {});
-  });
-
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') resyncThreadOnForeground();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('pageshow', resyncThreadOnForeground);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('pageshow', resyncThreadOnForeground);
-    };
-  }, [resyncThreadOnForeground]);
 
   const handleSend = async (
     retryPrompt?: string,
     continuationOf?: string,
     options: { regenerateOf?: string; origin?: AiRunOrigin } = {},
   ): Promise<boolean> => {
-    const isComposerSend = retryPrompt === undefined;
-    const rawPrompt = (retryPrompt ?? input).trim();
-    const prompt = rawPrompt || (isComposerSend && hasYoutubeAttachment ? '请深度解读这个 YouTube 视频的核心内容' : '');
+    const prompt = (retryPrompt ?? input).trim();
     if (!prompt || isStreaming || sendingRef.current) return false;
-    if (isCompacting) { setErrorBanner('正在整理较早上下文，完成后即可发送'); return false; }
-    if (isComposerSend && (attachmentsBusy || extractingYoutubeUrl)) {
-      setErrorBanner(extractingYoutubeUrl ? '正在提取 YouTube 原文，请稍候' : '附件还在上传或解析，请稍等几秒再发送');
+    const isComposerSend = retryPrompt === undefined;
+    if (isComposerSend && attachmentsBusy) {
+      setErrorBanner('附件还在上传或解析，请稍等几秒再发送');
       return false;
     }
     if (!modelRef) {
@@ -1293,13 +1063,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     let userId = '';
     let assistantId = '';
     try {
+      stickToBottomRef.current = true;
       setErrorBanner(null);
       const sendAttachments = isComposerSend ? attachments.slice() : [];
       const payload = {
         threadId: activeThreadId,
         prompt,
         modelRef,
-        reasoningEffort: effectiveEffort,
         agentId,
         scope,
         attachments: sendAttachments,
@@ -1316,12 +1086,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       }
       userId = regenerateOf ? '' : 'msg-user-' + requestId;
       assistantId = 'msg-assistant-' + requestId;
-      presentedLiveIds.current.add(assistantId);
       const now = new Date().toISOString();
-      captureComposerPlacement();
-      scrollToBottomOnSendRef.current = true;
-      userInteractedScrollRef.current = true;
-      needsInitialBottomScrollRef.current = false;
       setIsStreaming(true);
       setMessages((items) => [
         // Regenerate replaces the old reply in place: hide it and reuse its question.
@@ -1332,33 +1097,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         { id: assistantId, threadId: activeThreadId || 'pending', role: 'assistant', content: '', status: 'streaming', modelRef, toolReceipts: [], createdAt: now },
       ]);
 
-      let started: { runId: string; threadId: string; userMessageId: string; assistantMessageId: string };
-      try {
-        started = await api.startAiRun({ ...payload, requestId });
-      } catch (firstError) {
-        // If iOS suspended the app mid-send, wait for foreground and re-submit the same idempotent requestId.
-        const isTransient = !(firstError instanceof ApiError);
-        if (!isTransient) throw firstError;
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-          await new Promise<void>((resolve) => {
-            const finish = () => {
-              document.removeEventListener('visibilitychange', onVis);
-              window.removeEventListener('pageshow', finish);
-              resolve();
-            };
-            const onVis = () => {
-              if (document.visibilityState === 'visible') finish();
-            };
-            document.addEventListener('visibilitychange', onVis);
-            window.addEventListener('pageshow', finish);
-          });
-        } else {
-          await new Promise((r) => window.setTimeout(r, 350));
-        }
-        started = await api.startAiRun({ ...payload, requestId });
-      }
-      // A background run still needs to appear in history if navigation unmounted this panel.
-      onWorkspaceMutated();
+      const started = await api.startAiRun({ ...payload, requestId });
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       activeThreadIdRef.current = started.threadId;
       syncedThreadIdRef.current = started.threadId;
@@ -1375,17 +1114,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         setInput('');
         setAttachments([]);
         setComposerTall(false);
-        // Keep the active textarea and keyboard alive through the first-send placement transition.
-        setComposerFocused(document.activeElement === textareaRef.current);
+        setComposerFocused(false);
+        if (document.activeElement === textareaRef.current) textareaRef.current?.blur();
         void offlineStore.remove(draftKey).catch(() => {});
       }
       onThreadChanged(started.threadId);
+      onWorkspaceMutated();
       connectRun(started.runId);
       return true;
     } catch (error) {
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       setIsStreaming(false);
-      activeRunIdRef.current = null;
       setActiveRunId(null);
       setErrorBanner(friendlyRunError(error instanceof Error ? error.message : '发送失败'));
       setMessages((items) => items
@@ -1458,7 +1197,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           m.id === messageId
             ? {
                 ...m,
-                ...(res.message ? { content: res.message.content } : {}),
                 toolReceipts: (m.toolReceipts || []).map((r) =>
                   r.opId === receipt.opId ? res.receipt : r
                 ),
@@ -1484,20 +1222,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   };
 
   const handleCompact = async () => {
-    if (!activeThreadId || messages.length <= 2 || isCompacting || isStreaming) return;
-    setIsCompacting(true);
-    compactingStartedAt.current = new Date().toISOString();
-    const token = Symbol(); compactingToken.current = token;
-    const epoch = threadEpochRef.current;
+    if (!activeThreadId || messages.length <= 2) return;
     try {
       const compacted = await api.compactThread(activeThreadId);
       threadCache.replaceExact(compacted);
-      if (epoch === threadEpochRef.current) setMessages(compacted.messages);
-      onNotify('已整理较早上下文，原聊天和最近原文均已保留');
+      setMessages(compacted.messages);
+      onNotify('已压缩上下文，原始记录仍可展开查看');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '压缩失败');
-    } finally {
-      if (compactingToken.current === token) { compactingToken.current = null; setIsCompacting(false); }
     }
   };
 
@@ -1551,7 +1283,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const onConfirmTool = useStableCallback((messageId: string, receipt: ToolReceipt, approve: boolean) =>
     handleConfirmTool(messageId, receipt, approve)
   );
-  // The server resolves exact reversible targets; irreversible actions retain their confirmation card.
+  // A tapped choice card never authorizes destructive actions by itself (the server forces a confirmation card).
   const onSelectChoice = useStableCallback((reply: string) => handleSend(reply, undefined, { origin: 'choice' }));
   const onInsertMessage = useStableCallback((markdown: string) => void handleInsertIntoPage(markdown));
   const onOpenPageStable = useStableCallback((pageId: string) => onOpenPage(pageId));
@@ -1574,43 +1306,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     attachments.length > 0 ||
     scope.pageIds.length > 0 ||
     Boolean(scope.selection);
-
-  const captureComposerPlacement = useComposerPlacement(composerSurfaceRef, isBlank, isKeyboardOpen);
-
-  const lastVisibleMessageId = visibleMessages[visibleMessages.length - 1]?.id ?? null;
-
-  // Default to the bottom when entering or switching to a thread, and after sending a new message.
-  useLayoutEffect(() => {
-    const el = messageScrollRef.current;
-    if (!el || visibleMessages.length === 0 || pendingPrependScrollRef.current) return;
-    if (scrollToBottomOnSendRef.current) {
-      scrollToBottomOnSendRef.current = false;
-      scrollToBottom('instant');
-      return;
-    }
-    if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current) {
-      scrollToBottom('instant');
-      if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
-      initialScrollRafRef.current = window.requestAnimationFrame(() => {
-        initialScrollRafRef.current = null;
-        if (!userInteractedScrollRef.current) {
-          scrollToBottom('instant');
-        }
-        if (initialFetchSettledRef.current) {
-          needsInitialBottomScrollRef.current = false;
-        }
-      });
-      return;
-    }
-    syncScrollState(el);
-  }, [activeThreadId, reloadNonce, visibleMessages.length, lastVisibleMessageId, scrollToBottom, syncScrollState]);
-
-  useEffect(() => {
-    const el = messageScrollRef.current;
-    if (!jumpingToLatest.current && streamingMsg?.content && el && el.scrollHeight - el.scrollTop - el.clientHeight > 64) {
-      setIsAwayFromBottom(true);
-    }
-  }, [streamingMsg?.content]);
 
   return (
     <div
@@ -1740,13 +1435,21 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ref={messageScrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          syncScrollState(el);
-          if (!needsInitialBottomScrollRef.current && el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
+          const prevTop = lastScrollTopRef.current;
+          const curTop = el.scrollTop;
+          lastScrollTopRef.current = curTop;
+          const distFromBottom = el.scrollHeight - curTop - el.clientHeight;
+          // Only detach sticky bottom when user explicitly scrolls upward; never detach just because streaming content grew below.
+          if (curTop < prevTop - 2 && distFromBottom >= 24) {
+            stickToBottomRef.current = false;
+          } else if (distFromBottom < 48) {
+            stickToBottomRef.current = true;
+          }
+          if (curTop < 120 && messageWindow.hiddenCount > 0) {
             loadOlderMessages();
           }
         }}
         onTouchStart={(e) => {
-          jumpingToLatest.current = false;
           if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
             modalPullActiveRef.current = true;
             modalPullHandlers.onTouchStart(e);
@@ -1755,8 +1458,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
         onTouchMove={(e) => {
-          userInteractedScrollRef.current = true;
-          needsInitialBottomScrollRef.current = false;
           if (modalPullHandlers && modalPullActiveRef.current) {
             modalPullHandlers.onTouchMove(e);
           }
@@ -1773,21 +1474,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             modalPullHandlers?.onTouchCancel(e);
           }
         }}
-        onPointerDown={(e) => {
-          if (e.target === e.currentTarget) {
-            jumpingToLatest.current = false;
-            userInteractedScrollRef.current = true;
-            needsInitialBottomScrollRef.current = false;
-          }
-        }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
-        onWheel={() => {
-          jumpingToLatest.current = false;
-          userInteractedScrollRef.current = true;
-          needsInitialBottomScrollRef.current = false;
-        }}
         style={{
-          overflowAnchor: 'none',
           paddingTop: compact ? '62px' : 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
           paddingBottom: isBlank ? '0px' : 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 8px)',
         }}
@@ -1822,7 +1510,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           /* Pure serene whitespace when empty; the centered Muse avatar + composer stage floats cleanly above */
           <div className="flex-1" aria-hidden="true" />
         ) : (
-          <div ref={messageListRef} className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
+          <div ref={messageContentRef} className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
             {messageWindow.hiddenCount > 0 && (
               <div className="flex justify-center pt-1">
                 <button
@@ -1838,30 +1526,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               const isMsgStreaming = msg.status === 'streaming';
               if (msg.role === 'system' && msg.compactedMessages) {
                 return (
-                  <div key={msg.id} data-message-id={msg.id} className="notion-msg-item">
+                  <div key={msg.id} className="notion-msg-item">
                     <CompactedMessage msg={msg} />
                   </div>
                 );
               }
               if (msg.role === 'user') {
                 return (
-                  <div key={msg.id} data-message-id={msg.id} className="notion-msg-item">
+                  <div key={msg.id} className="notion-msg-item">
                     <UserMessage msg={msg} />
                   </div>
                 );
               }
               return (
-                <div key={msg.id} data-message-id={msg.id} className={presentedLiveIds.current.has(msg.id) ? undefined : 'notion-msg-item'}>
+                <div key={msg.id} className={isMsgStreaming ? undefined : 'notion-msg-item'}>
                   <AssistantMessage
-                    pages={pages}
-                    onUiReceipt={onUiReceipt}
                     msg={msg}
                     activeToolName={isMsgStreaming ? activeToolName : null}
                     elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
                     thinkingElapsedMs={isMsgStreaming ? thinkingMs : undefined}
-                    progress={isMsgStreaming ? runProgress : undefined}
-                    connection={isMsgStreaming ? runConnection : undefined}
-                    runStartedAt={isMsgStreaming && latestRun?.assistantMessageId === msg.id ? latestRun.startedAt : msg.createdAt}
                     hasBoundPages={hasBoundPages}
                     canInsert={canInsert}
                     choicesInteractive={!isStreaming && idx === visibleMessages.length - 1}
@@ -1881,13 +1564,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 </div>
               );
             })}
-            {isCompacting && (
-              <div data-ai-manual-compaction="">
-                <AiThinkingActivity section="trace" isStreaming hasContent={false} activeToolName={null} receipts={[]}
-                  progress={{ phase: 'compacting', since: compactingStartedAt.current }} runStartedAt={compactingStartedAt.current}
-                  hasBoundPages={hasBoundPages} onOpenPage={onOpenPageStable} onUndoReceipt={() => {}} onConfirmTool={() => {}} />
-              </div>
-            )}
+            <div ref={scrollEndRef} />
           </div>
         )}
       </main>
@@ -1926,27 +1603,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       )}
 
       {/* Adaptive Composer: Muse-style centered stage (avatar directly above composer) when blank; floating bottom dock once conversation starts */}
-      {isAwayFromBottom && !isBlank && hasMessageList && (
-        <button
-          type="button"
-          data-scroll-to-bottom=""
-          aria-label="回到底部"
-          title="回到底部"
-          onClick={() => {
-            userInteractedScrollRef.current = true;
-            needsInitialBottomScrollRef.current = false;
-            scrollToBottom('smooth');
-          }}
-          style={{
-            bottom: errorBanner
-              ? 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 56px)'
-              : 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 12px)',
-          }}
-          className="notion-press absolute z-30 left-1/2 -translate-x-1/2 w-9 h-9 rounded-full border border-black/[0.08] dark:border-white/[0.12] bg-white/92 dark:bg-[#282826]/92 backdrop-blur-md shadow-[0_4px_16px_rgba(0,0,0,0.08)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.32)] flex items-center justify-center transition-colors hover:bg-white dark:hover:bg-[#323230] text-[#37352F] dark:text-[#EBEBEB]"
-        >
-          <ArrowDown className="w-4 h-4" strokeWidth={2.1} />
-        </button>
-      )}
       <div
         ref={composerDockRef}
         data-glass-skip=""
@@ -1999,7 +1655,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           )}
 
         <div
-          ref={composerSurfaceRef}
           data-expanded={composerExpanded ? '' : undefined}
           data-muse-blank={isBlank ? '' : undefined}
           data-composer-tall={composerTall ? '' : undefined}
@@ -2020,7 +1675,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }`}
         >
           {/* Removable Context Scope & Attachments Row */}
-          {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0 || uploadingCount > 0 || Boolean(pendingDraftYoutubeId)) && (
+          {(scope.pageIds.length > 0 || scope.selection || attachments.length > 0 || uploadingCount > 0) && (
             <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
               {scope.pageIds.map((pid) => {
                 const p = pageMap.get(pid);
@@ -2056,76 +1711,45 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 </span>
               )}
 
-              {attachments.map((att) => {
-                const isYoutube = isYoutubeTranscriptFileName(att.name);
-                const label = isYoutube ? displayYoutubeAttachmentName(att.name) : att.name;
-                return (
-                  <span
-                    key={att.id}
-                    className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[12.5px] ${
-                      isYoutube
-                        ? 'max-w-[240px] bg-[#FF0033]/[0.08] dark:bg-[#FF4E45]/[0.14] text-[#191919] dark:text-[#EBEBEB]'
-                        : 'max-w-[180px] bg-[#F4F4F3] dark:bg-[#323230]'
-                    }`}
-                  >
-                    {isYoutube ? (
-                      <Youtube className="w-3.5 h-3.5 shrink-0 text-[#E62117] dark:text-[#FF5A52]" />
-                    ) : (
-                      <Paperclip className="w-3 h-3 shrink-0" />
-                    )}
-                    <span className="truncate">{label}</span>
-                    {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && (
-                      <span aria-label="附件解析中" title="解析中，完成后才能发送">解析中…</span>
-                    )}
-                    {att.parseStatus === 'failed' && <>
-                      <button type="button" className="shrink-0 text-amber-700 dark:text-amber-300" aria-label={`查看 ${label} 解析失败原因`}
-                        onClick={() => onNotify(att.parseError || '没有提取到正文，请换用带文字的文件')}>解析失败</button>
-                      <button
-                        type="button"
-                        aria-label="重试附件解析"
-                        title={att.parseError}
-                        className="shrink-0 text-amber-700 dark:text-amber-300"
-                        onClick={async () => {
-                          try {
-                            await api.retryAttachment(att.id);
-                            setAttachments((items) =>
-                              items.map((item) => (item.id === att.id ? { ...item, parseStatus: 'uploaded' } : item))
-                            );
-                          } catch (error) {
-                            onNotify(error instanceof Error ? error.message : '解析重试失败');
-                          }
-                        }}
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                      </button>
-                    </>}
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="inline-flex items-center gap-1 max-w-[180px] h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px]"
+                >
+                  <Paperclip className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{att.name}</span>
+                  {(att.parseStatus === 'uploaded' || att.parseStatus === 'parsing') && (
+                    <span aria-label="附件解析中" title="解析中，完成后才能发送">解析中…</span>
+                  )}
+                  {att.parseStatus === 'failed' && (
                     <button
                       type="button"
-                      onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
-                      aria-label={`移除附件 ${label}`}
+                      aria-label="重试附件解析"
+                      title={att.parseError}
+                      className="shrink-0 text-amber-700 dark:text-amber-300"
+                      onClick={async () => {
+                        try {
+                          await api.retryAttachment(att.id);
+                          setAttachments((items) =>
+                            items.map((item) => (item.id === att.id ? { ...item, parseStatus: 'uploaded' } : item))
+                          );
+                        } catch (error) {
+                          onNotify(error instanceof Error ? error.message : '解析重试失败');
+                        }
+                      }}
                     >
-                      <X className="w-3 h-3" />
+                      <RefreshCw className="w-3 h-3" />
                     </button>
-                  </span>
-                );
-              })}
-
-              {pendingDraftYoutubeId && (
-                <button
-                  type="button"
-                  disabled={extractingYoutubeUrl}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void handleQuickExtractYoutubeUrl(pendingDraftYoutubeId)}
-                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#FF0033]/10 hover:bg-[#FF0033]/15 text-[12.5px] font-medium text-[#D91B1B] dark:text-[#FF6B63] transition-colors disabled:opacity-60"
-                >
-                  {extractingYoutubeUrl ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  ) : (
-                    <Youtube className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span>{extractingYoutubeUrl ? '正在提取 YouTube 原文…' : '立即提取 YouTube 原文'}</span>
-                </button>
-              )}
+                  <button
+                    type="button"
+                    onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                    aria-label={`移除附件 ${att.name}`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
 
               {uploadingCount > 0 && (
                 <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#F4F4F3] dark:bg-[#323230] text-[12.5px] text-[#787774] dark:text-[#ABA9A4]">
@@ -2150,13 +1774,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             }
             placeholder={
               isBlank
-                ? youtubeEnabled
-                  ? '输入视频关键词、粘贴 YouTube 链接，或直接提问'
-                  : ''
-                : youtubeEnabled
-                ? composerExpanded
-                  ? '探讨视频内容、粘贴 YouTube 链接，或点视频图标搜索'
-                  : '继续探讨或粘贴 YouTube 链接…'
+                ? ''
                 : isDialogueAgent
                 ? composerExpanded
                   ? '自由探讨、一起读书，或让我存成笔记'
@@ -2205,7 +1823,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             }`}
           />
 
-          {/* Row 2: Left (+, @, YouTube for deep-read agent, Expand/Collapse when long) & Right (Model Selector, Notion Blue Send/Stop) */}
+          {/* Row 2: Left (+, @, Expand/Collapse when long) & Right (Model Selector, Notion Blue Send/Stop) */}
           <div className="notion-composer-add flex items-center gap-0.5">
             <button
               type="button"
@@ -2225,18 +1843,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             >
               <AtSign className="w-[17px] h-[17px]" />
             </button>
-            {youtubeEnabled && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setShowYoutubePicker(true)}
-                aria-label="搜索或导入 YouTube 视频原文"
-                title="搜索或导入 YouTube 视频原文"
-                className="notion-composer-reference w-8 h-8 rounded-full flex items-center justify-center text-[#D91B1B] dark:text-[#FF5A52] hover:bg-[#FF0033]/10 transition-colors"
-              >
-                <Youtube className="w-[18px] h-[18px]" />
-              </button>
-            )}
             {canExpandComposer && (
               <button
                 type="button"
@@ -2262,18 +1868,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setShowModelSheet((open) => !open)}
-              ref={modelButtonRef}
-              aria-haspopup="dialog"
-              aria-expanded={showModelSheet}
+              onClick={() => setShowModelSheet(true)}
               aria-label="选择 AI 模型"
               className="h-8 px-2 rounded-full flex items-center gap-1 text-[13.5px] text-[#787774] dark:text-[#ABA9A4] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] whitespace-nowrap"
             >
-              {selectedModel && <ModelIcon model={selectedModel} size={17} />}
               <span className="max-w-[115px] truncate">
                 {selectedModel ? selectedModel.label : modelRef || '选择模型'}
               </span>
-              {effectiveEffort !== 'auto' && <span className="text-[11px] text-[#8E8D89]">{EFFORT_LABELS[effectiveEffort]}</span>}
               <ChevronDown className="w-3.5 h-3.5 shrink-0" />
             </button>
 
@@ -2281,8 +1882,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               type="button"
               onMouseDown={(event) => event.preventDefault()}
               onClick={isStreaming ? handleStop : () => void handleSend()}
-              disabled={!isStreaming && ((!input.trim() && !hasYoutubeAttachment) || attachmentsBusy || extractingYoutubeUrl)}
-              aria-label={isStreaming ? '停止生成' : attachmentsBusy || extractingYoutubeUrl ? '处理中，稍后发送' : '发送消息'}
+              disabled={!isStreaming && (!input.trim() || attachmentsBusy)}
+              aria-label={isStreaming ? '停止生成' : attachmentsBusy ? '附件处理中，稍后发送' : '发送消息'}
               data-running={isStreaming ? '' : undefined}
               className="notion-composer-submit notion-press shrink-0 w-8 h-8 rounded-full bg-[#2383E2] text-white disabled:bg-black/[0.09] dark:disabled:bg-white/[0.11] disabled:text-[#9B9A97] flex items-center justify-center transition-colors"
             >
@@ -2357,7 +1958,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           {messages.length > 2 && activeThreadId && (
             <button
               type="button"
-              disabled={isStreaming || isCompacting}
               onClick={() => {
                 setShowChatMenu(false);
                 void handleCompact();
@@ -2365,7 +1965,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
             >
               <Layers className="w-[18px] h-[18px] text-[#787774]" />
-              <span>{isCompacting ? '正在整理上下文' : '整理较早上下文'}</span>
+              <span>压缩对话上下文</span>
             </button>
           )}
           <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.07]" />
@@ -2393,7 +1993,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         <div className="space-y-1 p-1">
           {agents.map((ag) => {
             const agIsDialogue = ag.capabilityProfile === 'dialogue_notes' || ag.id === 'agent-deep-chat';
-            const agHasYoutube = isYoutubeEnabledForAgent(ag);
             return (
               <button
                 key={ag.id}
@@ -2411,14 +2010,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   <AgentAvatarBadge icon={ag.icon} size={28} />
                 </span>
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[15px] font-medium truncate">{ag.name}</span>
-                    {agHasYoutube && (
-                      <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-[#FF0033]/10 text-[#D91B1B] dark:text-[#FF6B63] text-[10.5px] font-medium leading-none">
-                        YouTube
-                      </span>
-                    )}
-                  </div>
+                  <div className="text-[15px] font-medium truncate">{ag.name}</div>
                   <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">
                     {ag.description || (agIsDialogue ? '只聊天；需要时把内容存成新笔记，不会改已有页面' : '可以搜索、新建、修改和整理你的所有页面')}
                   </div>
@@ -2458,19 +2050,70 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onClose={() => setShowAvatarSheet(false)}
       />
 
-      {showModelSheet && <ModelMenu anchor={modelButtonRef.current} providers={providers} value={modelRef} effort={effectiveEffort}
+      {/* Model sheet: only services that are connected (have a key) are listed. */}
+      <ActionSheet
+        open={showModelSheet}
+        title="选择模型"
+        subtitle="只对这次对话生效"
         onClose={() => setShowModelSheet(false)}
-        onOpenSettings={onOpenSettings ? () => { setShowModelSheet(false); onOpenSettings(); } : undefined}
-        onModel={(id) => {
-          if (id !== modelRef && messages.length > 8) onNotify('已切换模型。已有摘要会继续复用，新模型的缓存和单价可能不同。');
-          setModelRef(id); setReasoningEffort('auto'); setShowModelSheet(false);
-          if (activeThreadId) void api.updateThread(activeThreadId, { modelRef: id, reasoningEffort: 'auto' }).catch((error) => onNotify(error instanceof Error ? error.message : '模型设置未保存'));
-        }}
-        onEffort={(effort) => {
-          setReasoningEffort(effort);
-          if (activeThreadId) void api.updateThread(activeThreadId, { reasoningEffort: effort }).catch((error) => onNotify(error instanceof Error ? error.message : '思考强度未保存'));
-        }}
-      />}
+      >
+        <div className="space-y-4 p-1.5">
+          {!hasConnectedProvider && (
+            <div className="px-2 py-3 text-center space-y-2.5">
+              <div className="text-[15px] font-medium">先连接一个 AI 服务</div>
+              <p className="text-[13px] text-[#777773] dark:text-[#8E8C87]">在设置里填入 API Key 后，这里会列出可用的模型。</p>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowModelSheet(false);
+                    onOpenSettings();
+                  }}
+                  className="notion-press h-9 px-4 rounded-full bg-[#2383E2] text-white text-[14px] font-medium"
+                >
+                  去设置
+                </button>
+              )}
+            </div>
+          )}
+          {connectedProviders.map((prov) => (
+            <div key={prov.id}>
+              <div className="px-2 pb-1 text-[12.5px] font-medium text-[#777773] dark:text-[#8E8C87]">{prov.name}</div>
+              <div className="space-y-1">
+                {prov.models.map((m) => {
+                  const isCurrent = m.id === modelRef;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        setModelRef(m.id);
+                        setShowModelSheet(false);
+                        if (activeThreadId) {
+                          api.updateThread(activeThreadId, { modelRef: m.id }).catch(() => {});
+                        }
+                      }}
+                      className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 text-left transition-colors ${
+                        isCurrent
+                          ? 'bg-black/[0.07] dark:bg-white/[0.10]'
+                          : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[14.5px] font-medium truncate">{m.label}</div>
+                        {!m.capabilities.tools && (
+                          <div className="text-[12px] text-[#777773] dark:text-[#8E8C87]">仅聊天</div>
+                        )}
+                      </div>
+                      {isCurrent && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      </ActionSheet>
 
       {/* @ Context Page Picker Sheet */}
       <ActionSheet
@@ -2490,7 +2133,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <PageIcon icon={p.icon} />
+                  <span>{p.icon || '📄'}</span>
                   <span className="text-[15px] truncate">{p.title || '无标题'}</span>
                 </div>
                 {selected && <Check className="w-4 h-4 shrink-0 text-[#2383E2]" />}
@@ -2499,15 +2142,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           })}
         </div>
       </ActionSheet>
-
-      {youtubeEnabled && (
-        <YoutubePickerSheet
-          open={showYoutubePicker}
-          onClose={() => setShowYoutubePicker(false)}
-          attachedVideoIds={attachedYoutubeIds}
-          onImported={handleYoutubeImported}
-        />
-      )}
     </div>
   );
 };

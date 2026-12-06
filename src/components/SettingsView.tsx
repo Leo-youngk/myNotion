@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PageIcon } from './PageIcon';
 import {
   ArchiveRestore,
+  BarChart3,
   CaseSensitive,
   Download,
   FileClock,
@@ -37,6 +38,7 @@ import { NotionAiAvatar } from './NotionIcons';
 import { SettingsGroup, SettingsPage, SettingsRow } from './settings/ui';
 import { SettingsStack, type StackScreen } from './settings/SettingsStack';
 import { AiServiceAdvancedPage, AiServiceDetailPage, AiServicesListPage, ModelPickerPage } from './settings/AiPages';
+import { CostObservabilityPage } from './settings/CostObservabilityPage';
 import { AiAvatarPage, FontPage, FontSizePage, ThemePage, themeLabel } from './settings/AppearancePages';
 import { DraftsPage, TrashPage } from './settings/DataPages';
 import { AboutAdvancedPage, AboutPage, InstallPage, TipsPage } from './settings/MorePages';
@@ -76,6 +78,7 @@ type Route =
   | { kind: 'ai-avatar' }
   | { kind: 'chat-model' }
   | { kind: 'writing-model' }
+  | { kind: 'ai-telemetry' }
   | { kind: 'theme' }
   | { kind: 'font' }
   | { kind: 'font-size' }
@@ -337,6 +340,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         return '对话默认模型';
       case 'writing-model':
         return '写作助手模型';
+      case 'ai-telemetry':
+        return '用量与成本';
       case 'theme':
         return '主题';
       case 'font':
@@ -427,6 +432,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onOpenServices={() => push({ kind: 'ai-services' })}
           />
         );
+      case 'ai-telemetry':
+        return <CostObservabilityPage backLabel={backLabel} onBack={pop} onNotify={onNotify} />;
       case 'theme':
         return <ThemePage theme={theme} onBack={pop} onChange={onChangeTheme} />;
       case 'font':
@@ -506,6 +513,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           detail={staleDetail(writingChoice)}
           chevron
           onClick={() => push({ kind: 'writing-model' })}
+        />
+        <SettingsRow
+          icon={rowIcon(BarChart3)}
+          label="用量与成本"
+          chevron
+          onClick={() => push({ kind: 'ai-telemetry' })}
         />
       </SettingsGroup>
 

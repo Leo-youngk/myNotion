@@ -171,6 +171,14 @@ export interface ChatMessage {
   compactedMessages?: ChatMessage[];
   /** Set on an assistant reply that was replaced by "重新生成"; hidden in the UI and excluded from model history. */
   supersededBy?: string;
+  /** Immutable context envelope sent alongside this user message so prior turns stay byte-identical for KV-cache hits. */
+  contextFrame?: {
+    text: string;
+    pageRevisions?: Record<string, number>;
+    outlineHash?: string;
+    attachmentIds?: string[];
+    sentAt?: string;
+  };
   createdAt: string;
 }
 
@@ -392,6 +400,80 @@ export interface AiUsage {
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+  uncachedInputTokens?: number;
+  modelCalls?: number;
+  toolCalls?: number;
+  callsAvoided?: number;
+  fastPath?: boolean;
+  responseCacheHit?: boolean;
+  cacheHitRate?: number;
+  costUsd?: number;
+  usageSource?: 'provider' | 'estimated' | 'local';
+}
+
+export interface AiTelemetryModelBucket {
+  modelRef: string;
+  requests: number;
+  modelCalls: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheHitRate: number;
+  costUsd: number;
+}
+
+export interface AiTelemetryRecord {
+  id: string;
+  timestamp: string;
+  kind: 'chat' | 'inline' | 'compact' | 'test';
+  modelRef: string;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  modelCalls: number;
+  toolCalls: number;
+  callsAvoided: number;
+  fastPath: boolean;
+  responseCacheHit: boolean;
+  costUsd: number;
+  estimatedBaselineCostUsd: number;
+  usageSource: 'provider' | 'estimated' | 'local';
+  label?: string;
+}
+
+export interface AiTelemetrySummary {
+  since: string;
+  totals: {
+    requests: number;
+    modelCalls: number;
+    callsAvoided: number;
+    fastPathHits: number;
+    responseCacheHits: number;
+    toolCalls: number;
+    inputTokens: number;
+    cachedTokens: number;
+    cacheWriteTokens: number;
+    uncachedInputTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    cacheHitRate: number;
+    zeroCallRate: number;
+    costUsd: number;
+    estimatedBaselineCostUsd: number;
+    savingsUsd: number;
+    costReductionFactor: number;
+    projectedDailyAt1MUsd: number;
+    projectedBaselineDailyAt1MUsd: number;
+  };
+  byModel: AiTelemetryModelBucket[];
+  byKind: Record<'chat' | 'inline' | 'compact' | 'test', { requests: number; modelCalls: number; costUsd: number }>;
+  recent: AiTelemetryRecord[];
 }
 
 export type ClientAction =

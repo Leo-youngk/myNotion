@@ -2,19 +2,17 @@ import crypto from 'node:crypto';
 import { type FunctionDeclaration } from '@google/genai';
 import type { AgentCapabilityProfile, Block, BlockInput, BlockOperation, ClientAction, ContextScope, PageWithBlocks, ToolChoiceOption, ToolReceipt } from '../../src/types/workspace';
 import { AI_AVATAR_IDS, isAiAvatarId } from '../../src/lib/aiAvatar';
-import { parsePageSymbol } from '../../src/lib/pageSymbols';
-import { PAGE_ICON_DESCRIPTION, normalizeAiPageIcon } from './pageIcons';
 import { applyBlockOperations, blocksToMarkdown, buildImportPreview, extractBacklinkIds, extractBlockPlainText, isValidBlockType } from '../../src/lib/workspaceLogic';
 import { RevisionConflictError, type WorkspaceStore } from '../db/store';
 import type { AttachmentService } from '../files/attachments';
 import type { WorkspaceDatabase } from '../db/seed';
-import { getAllowedToolNames, YOUTUBE_TOOL_NAMES } from './agentProfiles';
+import { getAllowedToolNames } from './agentProfiles';
 import { resolveModelRef } from './providers';
-import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
+import { authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
-import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
-import { buildYoutubeAttachmentFileName } from '../../src/lib/youtube';
-import { describePageChanges } from './toolOutcomes';
+import { executeHighLevelTool, getCompactToolSchemasForProfile, HIGH_LEVEL_TOOL_NAMES, markdownToBlockInputs } from './highLevelTools';
+
+export { getCompactToolSchemasForProfile };
 
 /** Pending confirmation cards expire after this long (or once a newer run starts in the thread). */
 export const CONFIRMATION_TTL_MS = 30 * 60_000;
@@ -35,7 +33,6 @@ interface ToolContext {
   threadId?: string;
   resumeFrom?: string;
   attachments?: AttachmentService;
-  youtube?: YoutubeService;
   signal?: AbortSignal;
   timeZone?: string;
   backup?: WorkspaceDatabase;
@@ -91,7 +88,7 @@ const blockOperation = object({
   blocks: array(blockSpec), blockIds: array(id),
 }, ['type']);
 const metadata = {
-  page_id: id, base_revision: revision, title, icon: string(PAGE_ICON_DESCRIPTION),
+  page_id: id, base_revision: revision, title, icon: string('表情图标，空字符串清除'),
   favorite: boolean('是否收藏'), parent_id: string('父页面 ID，空字符串表示移入根目录'),
   cover_key: string('已有封面 ID，空字符串清除'),
 };
@@ -115,9 +112,9 @@ export const workspaceTools = [
   declare('update_page', '修改页面名称、父页面、封面、图标或收藏状态。仅填写需要改变的字段。', object(metadata, ['page_id', 'base_revision']), 'write'),
   declare('move_page', '移动页面或调整页面元数据。空 parent_id 表示根页面。', object(metadata, ['page_id', 'base_revision']), 'write'),
   declare('reorganize_pages', '在一个事务中移动多个页面。按需设置父页面和读取时的版本。', object({ moves: array(object({ page_id: id, parent_id: metadata.parent_id, base_revision: revision }, ['page_id', 'parent_id', 'base_revision'])) }, ['moves']), 'write'),
-  declare('patch_blocks', '按版本执行块插入、编辑、删除、重排和嵌套移动。只修改相关块，保留其余格式。insert 可用 block 或 blocks（按顺序插入，支持 children 嵌套），返回 inserted_blocks（新块 ID）。用户明确要求重写或删减时直接执行；未授权的大幅内容丢失需要确认。', object({ page_id: id, base_revision: revision, summary: string('写入摘要'), operations: array(blockOperation) }, ['page_id', 'base_revision', 'operations']), 'write'),
+  declare('patch_blocks', '按版本执行块插入、编辑、删除、重排和嵌套移动。只修改相关块，保留其余格式。insert 可用 block 或 blocks（按顺序插入，支持 children 嵌套），返回 inserted_blocks（新块 ID）。大幅删减内容的 replace_all / delete 需要用户确认。', object({ page_id: id, base_revision: revision, summary: string('写入摘要'), operations: array(blockOperation) }, ['page_id', 'base_revision', 'operations']), 'write'),
   declare('trash_page', '把页面移入回收站（可恢复）。指代不明确时系统会让用户点卡片确认。', object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision']), 'trash'),
-  declare('batch_trash_pages', '事务内将多个确定的页面移入回收站；明确指定目标时直接执行。', object({ targets: array(object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision'])) }, ['targets']), 'trash'),
+  declare('batch_trash_pages', '事务内将多个确定的页面移入回收站；超过 3 个页面时需要用户确认。', object({ targets: array(object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision'])) }, ['targets']), 'trash'),
   declare('permanently_delete_page', '执行用户明确要求的永久删除（不可恢复，总是需要用户确认）。普通删除使用 trash_page。', object({ page_id: id, base_revision: revision }, ['page_id', 'base_revision']), 'permanent'),
   declare('empty_trash', '仅在用户要求清空回收站时调用（不可恢复，总是需要用户确认）。', object({}), 'empty_trash'),
   declare('restore_page', '从回收站恢复指定页面。', object({ page_id: id }, ['page_id']), 'restore'),
@@ -131,11 +128,10 @@ export const workspaceTools = [
   declare('update_thread', '重命名、置顶、切换指定模型或更新对话的页面引用范围。', object({ thread_id: id, title, pinned: boolean('置顶状态'), model_ref: string('provider:model'), page_ids: array(id) }, ['thread_id']), 'write'),
   declare('delete_threads', '删除用户指定的对话（不可恢复，总是需要用户确认）。', object({ thread_ids: array(id) }, ['thread_ids']), 'delete_thread'),
   declare('list_agents', '列出已有 AI 助手的配置。', object({})),
-  declare('save_agent', '创建或修改 AI 助手；已有助手仅填写需要修改的字段。修改指令（instructions）需要用户确认。', object({ agent_id: id, name: title, icon: string('助手图标（emoji 或已有助手图标标识），与页面矢量图标目录不同'), description: string('简短说明'), instructions: string('助手指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] }, enable_youtube: boolean('是否开启 YouTube 视频检索与原文提取') }), 'write'),
+  declare('save_agent', '创建或修改 AI 助手；已有助手仅填写需要修改的字段。修改指令（instructions）需要用户确认。', object({ agent_id: id, name: title, icon: metadata.icon, description: string('简短说明'), instructions: string('助手指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] } }), 'write'),
   declare('delete_agent', '删除用户指定的自定义 AI 助手。', object({ agent_id: id }, ['agent_id']), 'delete_agent'),
   declare('list_attachments', '查询用户在工作区上传的原始附件与解析状态。', object({ query: string('文件名关键字'), offset, limit })),
   declare('read_attachment', '按字符分段读取已解析的实际附件正文。检查状态、total 和 next_offset。', object({ attachment_id: id, offset, limit }, ['attachment_id'])),
-  declare('read_conversation', '回查当前对话的原始记录，包含已整理成摘要的较早内容。query 搜索原文；指定 message_id 时 offset/limit 按字符分页，否则按消息分页并返回短预览。只能读取当前对话。', object({ query: string('可选的原文搜索词'), message_id: id, offset, limit })),
   declare('attachment_references', '查询附件被哪些页面内容块或对话引用。', object({ attachment_id: id }, ['attachment_id'])),
   declare('insert_attachment', '将已上传附件作为正确类型的块插到指定页面。', object({ attachment_id: id, page_id: id, base_revision: revision, after_block_id: id }, ['attachment_id', 'page_id', 'base_revision']), 'write'),
   declare('delete_attachment', '移除未被引用的指定附件。', object({ attachment_id: id }, ['attachment_id']), 'delete_attachment'),
@@ -157,43 +153,15 @@ export const workspaceTools = [
       reply: string('用户点击该选项后将发出的明确执行指令'),
     }, ['label', 'reply'])),
   }, ['question', 'options'])),
-  declare('search_youtube_videos', '搜索 YouTube 视频，返回匹配的标题、频道、时长、发布时间与完整链接。适合用户提到播客、演讲或创作者名（如 Jay Shetty 播客）时查找候选视频。', object({
-    query: string('搜索词（如 "jay shetty podcast" 或具体主题）'),
-    limit: integer('返回数量（1~10，默认 6）'),
-  }, ['query'])),
-  declare('get_youtube_transcript', '根据 YouTube 链接或 video_id 快速提取视频的完整字幕原文，并自动存为工作区附件供深度解读与后续追问。', object({
-    video_id_or_url: string('YouTube 视频链接或 11 位 video_id'),
-    lang: string('可选，优先字幕语言代码（如 en、zh-Hans）；省略则自动选择原声语言最优字幕'),
-  }, ['video_id_or_url'])),
 ];
 
 const toolsByName = new Map(workspaceTools.map((tool) => [tool.name, tool]));
-const defaultWorkspaceTools = workspaceTools.filter((tool) => !YOUTUBE_TOOL_NAMES.has(tool.name));
-const toolSchemasByPermissions = new Map<string, { openai: typeof OPENAI_TOOLS_SCHEMA; anthropic: typeof ANTHROPIC_TOOLS_SCHEMA; gemini: typeof GEMINI_TOOL_DECLARATIONS }>();
 
-/** Keep the full shared icon catalog once per request, rather than in every metadata tool. */
-function schemaTools(tools: typeof workspaceTools) {
-  let catalogIncluded = false;
-  const compact = (input: unknown): unknown => {
-    if (Array.isArray(input)) return input.map(compact);
-    if (!input || typeof input !== 'object') return input;
-    return Object.fromEntries(Object.entries(input).map(([key, value]) => {
-      if (key === 'description' && value === PAGE_ICON_DESCRIPTION) {
-        if (catalogIncluded) return [key, '页面图标：symbol:ID；完整矢量目录见本组工具前面的 icon 参数。省略保留，空字符串清除；仅明确要求时用 emoji。'];
-        catalogIncluded = true;
-      }
-      return [key, compact(value)];
-    }));
-  };
-  return tools.map((tool) => ({ ...tool, schema: compact(tool.schema) as Specification }));
-}
-
-const defaultSchemaTools = schemaTools(defaultWorkspaceTools);
-export const OPENAI_TOOLS_SCHEMA = defaultSchemaTools.map(({ name, description, schema }) => ({
+export const OPENAI_TOOLS_SCHEMA = workspaceTools.map(({ name, description, schema }) => ({
   type: 'function', function: { name, description, parameters: schema },
 }));
-export const ANTHROPIC_TOOLS_SCHEMA = defaultSchemaTools.map(({ name, description, schema }) => ({ name, description, input_schema: schema }));
-export const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = defaultSchemaTools.map(({ name, description, schema }) => ({
+export const ANTHROPIC_TOOLS_SCHEMA = workspaceTools.map(({ name, description, schema }) => ({ name, description, input_schema: schema }));
+export const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = workspaceTools.map(({ name, description, schema }) => ({
   name, description, parametersJsonSchema: schema,
 }));
 
@@ -205,11 +173,8 @@ export function getToolSchemasForAllowed(allowedTools?: ReadonlySet<string> | nu
       gemini: GEMINI_TOOL_DECLARATIONS,
     };
   }
-  const key = [...allowedTools].sort().join('\0');
-  const cached = toolSchemasByPermissions.get(key);
-  if (cached) return cached;
-  const filtered = schemaTools(workspaceTools.filter((tool) => allowedTools.has(tool.name)));
-  const schemas = {
+  const filtered = workspaceTools.filter((tool) => allowedTools.has(tool.name));
+  return {
     openai: filtered.map(({ name, description, schema }) => ({
       type: 'function', function: { name, description, parameters: schema },
     })),
@@ -218,9 +183,6 @@ export function getToolSchemasForAllowed(allowedTools?: ReadonlySet<string> | nu
       name, description, parametersJsonSchema: schema,
     })),
   };
-  if (toolSchemasByPermissions.size >= 16) toolSchemasByPermissions.clear();
-  toolSchemasByPermissions.set(key, schemas);
-  return schemas;
 }
 
 export function getToolSchemasForProfile(profile: AgentCapabilityProfile) {
@@ -509,13 +471,13 @@ function isMajorContentLoss(page: PageWithBlocks, operations: BlockOperation[]):
   return kept.length < before.length * 0.5 || textVolume(kept) < textVolume(before) * 0.5;
 }
 
-/** Unresolved targets need one confirmation; named pages and the sole selected page execute directly. */
+/** Trash targets named only by pronoun/wildcard, or more than 3 pages, need a confirmation card. */
 function trashGate(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): ConfirmationGate | null {
   const scope = context.scope ?? { mode: 'workspace', pageIds: [] };
   const prompt = context.userInstruction;
   const inputs = name === 'trash_page' ? [args] : records(args.targets);
   if (!inputs.length) throw new Error('缺少要移入回收站的页面');
-  let needsConfirmation = false;
+  let needsConfirmation = inputs.length > 3;
   for (const input of inputs) {
     const page = requirePage(store, value(input, 'page_id'), false);
     if (page.revision !== revisionOf(input)) throw new RevisionConflictError(page);
@@ -530,7 +492,7 @@ function trashGate(store: WorkspaceStore, name: string, args: Arguments, context
       if (!shouldOfferConfirmation('trash', prompt)) throw new Error('请识别用户明确指定的删除目标');
       needsConfirmation = true;
     } else if (match === 'implicit') {
-      needsConfirmation ||= !(scope.pageIds.length === 1 && scope.pageIds[0] === page.id && /这篇|这个页面|当前|选中|this|current|selected/i.test(prompt));
+      needsConfirmation = true;
     }
   }
   return needsConfirmation ? { summary: buildConfirmationSummary(store, name, args) } : null;
@@ -561,7 +523,7 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     }
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
-      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim() && !explicitlyChangesAgentInstructions(context.userInstruction)) {
+      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim()) {
         return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
@@ -570,7 +532,7 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
       const page = requirePage(store, value(args, 'page_id'));
       if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
       const ctx = createSpecContext(() => 'blk-' + crypto.randomUUID(), page.blocks.map((item) => item.id));
-      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks)) && !explicitlyRequestsMajorRewrite(context.userInstruction)) {
+      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks))) {
         return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
@@ -578,7 +540,7 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     default:
       break;
   }
-  if (context.forceConfirm && intent !== 'trash' && isDestructiveIntent(intent)) {
+  if (context.forceConfirm && isDestructiveIntent(intent)) {
     validatePendingConfirmationTarget(store, name, args);
     return { summary: buildConfirmationSummary(store, name, args) };
   }
@@ -590,8 +552,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     receipt: { opId, toolName: name, status: 'success', summary, ...fields }, modelOutput: { ok: true, ...output },
   });
   const pageResult = (summary: string, page: PageWithBlocks, previousRevision?: number) => success(summary,
-    { page_id: page.id, title: page.title, revision: page.revision, icon: page.icon,
-      ...(parsePageSymbol(page.icon) ? { icon_name: parsePageSymbol(page.icon)!.name } : {}) },
+    { page_id: page.id, title: page.title, revision: page.revision },
     { pageId: page.id, pageTitle: page.title, pageIcon: page.icon, revision: page.revision, previousRevision });
   const action = (clientAction: ClientAction, summary: string) => success(summary, { client_action: clientAction.type }, { clientAction });
   switch (name) {
@@ -623,11 +584,16 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         { pages: found, ...(unavailable.length ? { unavailable } : {}) },
       );
     }
-    case 'list_pages':
-      return success('列出页面', pagination(store.listActivePages().filter((page) => args.roots_only ? !page.parentId : typeof args.parent_id === 'string' ? page.parentId === args.parent_id : true), args));
+    case 'list_pages': {
+      const rows = store.listActivePages()
+        .filter((page) => args.roots_only ? !page.parentId : typeof args.parent_id === 'string' ? page.parentId === args.parent_id : true)
+        .map((p) => ({ id: p.id, title: p.title, ...(p.icon ? { icon: p.icon } : {}), parentId: p.parentId, revision: p.revision, ...(p.favorite ? { favorite: true } : {}), updatedAt: p.updatedAt }));
+      return success('列出页面', pagination(rows, args));
+    }
     case 'list_children':
-      return success('列出子页面', { children: requirePage(store, value(args, 'page_id')).children });
-    case 'list_trash': return success('查看回收站', pagination(store.listTrashedPages(), args));
+      return success('列出子页面', { children: requirePage(store, value(args, 'page_id')).children.map((p) => ({ id: p.id, title: p.title, ...(p.icon ? { icon: p.icon } : {}), revision: p.revision })) });
+    case 'list_trash':
+      return success('查看回收站', pagination(store.listTrashedPages().map((p) => ({ id: p.id, title: p.title, revision: p.revision, deletedAt: p.deletedAt })), args));
     case 'list_recent': return success('读取最近访问', { recent: store.getRecent() });
     case 'find_duplicate_pages': {
       const groups = new Map<string, { id: string; title: string }[]>();
@@ -666,19 +632,51 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         note = '自由聊天只能新建独立页面，已创建在根目录';
       }
       const ctx = createSpecContext(() => 'blk-' + crypto.randomUUID());
-      const blocks = args.blocks ? normalizeBlockSpecs(ctx, parseMaybeJson(args.blocks)) : undefined;
+      const blocks = args.blocks
+        ? normalizeBlockSpecs(ctx, parseMaybeJson(args.blocks))
+        : typeof args.markdown === 'string' && args.markdown.trim()
+          ? markdownToBlockInputs(args.markdown)
+          : undefined;
       const created = store.createPage({
         title: value(args, 'title'),
         parentId,
-        icon: normalizeAiPageIcon(args.icon),
+        icon: typeof args.icon === 'string' ? args.icon : undefined,
         blocks,
         actor: 'ai',
         opId,
       });
-      const result = pageResult('已创建页面', created);
-      result.receipt.changes = describePageChanges(undefined, created);
-      result.modelOutput.changes = result.receipt.changes;
+
+      // Optional atomic subpage tree creation in 1 single tool call!
+      const rawSubpages = parseMaybeJson(args.subpages);
+      const createdSubpages: Array<{ page_id: string; title: string; revision: number }> = [];
+      if (Array.isArray(rawSubpages) && rawSubpages.length && context.capabilityProfile !== 'dialogue_notes') {
+        const subItems = rawSubpages.slice(0, 20);
+        for (let idx = 0; idx < subItems.length; idx++) {
+          const sub = subItems[idx] as Arguments;
+          if (!sub || typeof sub !== 'object' || typeof sub.title !== 'string' || !sub.title.trim()) continue;
+          const subCtx = createSpecContext(() => 'blk-' + crypto.randomUUID());
+          const subBlocks = sub.blocks
+            ? normalizeBlockSpecs(subCtx, parseMaybeJson(sub.blocks))
+            : typeof sub.markdown === 'string' && sub.markdown.trim()
+              ? markdownToBlockInputs(sub.markdown)
+              : undefined;
+          const child = store.createPage({
+            title: sub.title.trim(),
+            parentId: created.id,
+            icon: typeof sub.icon === 'string' ? sub.icon : undefined,
+            blocks: subBlocks,
+            actor: 'ai',
+            opId: `${opId}:sub${idx}`,
+          });
+          createdSubpages.push({ page_id: child.id, title: child.title, revision: child.revision });
+        }
+      }
+
+      const finalPage = createdSubpages.length ? (store.getPage(created.id) ?? created) : created;
+      const summary = createdSubpages.length ? `已创建页面及 ${createdSubpages.length} 个子页面` : '已创建页面';
+      const result = pageResult(summary, finalPage);
       result.modelOutput.created_blocks = describeBlocks(created.blocks);
+      if (createdSubpages.length) result.modelOutput.created_subpages = createdSubpages;
       if (ctx.idMap.size) result.modelOutput.id_map = Object.fromEntries(ctx.idMap);
       if (note) result.modelOutput.note = note;
       result.receipt.createdBlockIds = created.blocks.map((item) => item.id).slice(0, 500);
@@ -700,27 +698,24 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       const updated = store.updatePageMetadata(previous.id, {
         title: typeof args.title === 'string' ? args.title : undefined,
         parentId: typeof args.parent_id === 'string' ? args.parent_id || null : undefined,
-        icon: normalizeAiPageIcon(args.icon),
+        icon: typeof args.icon === 'string' ? args.icon || null : undefined,
         coverKey: typeof args.cover_key === 'string' ? args.cover_key || null : undefined,
         favorite: typeof args.favorite === 'boolean' ? args.favorite : undefined,
         baseRevision: revisionOf(args), actor: 'ai',
       });
       const result = pageResult('已更新「' + (updated.title || '无标题') + '」', updated, previous.revision);
-      result.receipt.changes = describePageChanges(previous, updated);
-      result.modelOutput.changes = result.receipt.changes;
       result.modelOutput.undo_metadata = { title: previous.title, parentId: previous.parentId, icon: previous.icon, coverKey: previous.coverKey, favorite: previous.favorite };
       return result;
     }
     case 'reorganize_pages': {
       const changes = records(args.moves);
-      if (new Set(changes.map(move => move.page_id)).size !== changes.length) throw new Error('页面不能重复移动');
       const baseline = changes.map((move) => {
         const page = requirePage(store, value(move, 'page_id'));
         if (page.revision !== revisionOf(move)) throw new RevisionConflictError(page);
         return page;
       });
       const pages = changes.map((move, index) => store.updatePageMetadata(baseline[index].id, { parentId: typeof move.parent_id === 'string' ? move.parent_id || null : null, actor: 'ai' }));
-      return success('已移动 ' + pages.length + ' 个页面', { pages: pages.map((page) => page.id), undo_moves: baseline.map(page => ({ page_id: page.id, parent_id: page.parentId, revision: store.getPage(page.id)!.revision })) });
+      return success('已移动 ' + pages.length + ' 个页面', { pages: pages.map((page) => page.id) });
     }
     case 'patch_blocks': {
       const pageId = value(args, 'page_id');
@@ -749,8 +744,6 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       }
       const applied = store.applyPageOps(pageId, { baseRevision, operations: parsedOps, opId, actor: 'ai', summary: typeof args.summary === 'string' ? args.summary : undefined });
       const result = pageResult('已修改「' + (applied.page.title || '无标题') + '」', applied.page, applied.previousRevision);
-      result.receipt.changes = describePageChanges(current, applied.page);
-      result.modelOutput.changes = result.receipt.changes;
       if (inserted.length) {
         result.modelOutput.inserted_blocks = describeBlocks(inserted);
         result.receipt.createdBlockIds = inserted.map((item) => item.id!).slice(0, 500);
@@ -795,7 +788,8 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     case 'read_page_revision': {
       const target = store.listPageRevisions(value(args, 'page_id')).find((item) => item.newRevision === revisionOf(args, 'revision'));
       if (!target) throw new Error('历史版本不存在');
-      return success('读取历史版本', { title: target.title, blocks: pagination(target.blocksSnapshot, args, 80, 180) });
+      const paged = pagination(target.blocksSnapshot, args, 80, 180);
+      return success('读取历史版本', { title: target.title, blocks: { ...paged, items: paged.items.map((item) => slimBlock(store, item)) } });
     }
     case 'restore_page_revision': {
       const previous = revisionOf(args);
@@ -812,12 +806,6 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         targets.forEach((id) => store.restorePage(id));
         return success('已恢复回收站页面', { page_ids: targets });
       }
-      if (receipt.toolName === 'reorganize_pages') {
-        const moves = records(modelOutput.undo_moves);
-        moves.forEach(move => { if (requirePage(store, value(move, 'page_id')).revision !== Number(move.revision)) throw new Error('页面已有后续修改，无法撤销分组'); });
-        moves.slice().reverse().forEach(move => store.updatePageMetadata(value(move, 'page_id'), { parentId: typeof move.parent_id === 'string' ? move.parent_id : null, actor: 'ai' }));
-        return success('已撤销页面分组', { page_ids: moves.map(move => move.page_id) });
-      }
       const page = requirePage(store, receipt.pageId || '');
       if (page.revision !== receipt.revision) throw new Error('页面已有后续修改，请选择具体历史版本恢复');
       if (receipt.toolName === 'create_page' || receipt.toolName === 'duplicate_page') {
@@ -829,12 +817,14 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       if (!receipt.previousRevision) throw new Error('上一个版本不存在');
       return pageResult('已撤销页面修改', store.restorePageRevision(page.id, receipt.previousRevision, page.revision, 'ai', opId), page.revision);
     }
-    case 'list_threads': return success('列出对话', pagination(store.listThreads(), args));
+    case 'list_threads':
+      return success('列出对话', pagination(store.listThreads().map((t) => ({ id: t.id, title: t.title, pinned: t.pinned, modelRef: t.modelRef, scope: t.scope, updatedAt: t.updatedAt })), args));
     case 'get_thread': {
       const thread = store.getThread(value(args, 'thread_id'));
       if (!thread) throw new Error('对话不存在');
-      const { messages, ...meta } = thread;
-      return success('读取对话', { ...meta, messages: pagination(messages, args, 20, 80) });
+      const { messages, draft: _draft, ...meta } = thread;
+      const slimMsgs = messages.map(({ compactedMessages: _c, contextFrame: _cf, usage: _u, ...rest }) => rest);
+      return success('读取对话', { ...meta, messages: pagination(slimMsgs, args, 20, 80) });
     }
     case 'update_thread': {
       const threadId = value(args, 'thread_id');
@@ -879,7 +869,6 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         instructions: typeof args.instructions === 'string' ? args.instructions : prior?.instructions || '',
         defaultScope: args.scope === 'page' ? 'page' : args.scope === 'workspace' ? 'workspace' : prior?.defaultScope || 'workspace',
         capabilityProfile,
-        enableYoutube: typeof args.enable_youtube === 'boolean' ? args.enable_youtube : prior?.enableYoutube,
       });
       return success('已保存 AI 助手', { agent_id: agent.id });
     }
@@ -910,29 +899,6 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         attachment_id: attachment.id, file_name: attachment.fileName, text: text.slice(start, start + count),
         offset: start, total: text.length, next_offset: start + count < text.length ? start + count : null,
       });
-    }
-    case 'read_conversation': {
-      const thread = context.threadId ? store.getThread(context.threadId) : null;
-      if (!thread) throw new Error('当前对话不存在');
-      const flatten = (messages: typeof thread.messages): typeof thread.messages => messages.flatMap(message => message.compactedMessages?.length ? flatten(message.compactedMessages) : [message]);
-      const all = flatten(thread.messages).filter(message => !message.supersededBy && (message.content.trim() || message.attachments?.length));
-      if (typeof args.message_id === 'string') {
-        const message = all.find(item => item.id === args.message_id);
-        if (!message) throw new Error('当前对话中未找到该消息');
-        const start = Math.max(0, Number.isSafeInteger(args.offset) ? Number(args.offset) : 0);
-        const count = Math.min(20_000, Math.max(1, Number(args.limit) || 8000));
-        return success('读取当前对话原文', { message_id: message.id, role: message.role, text: message.content.slice(start, start + count), total: message.content.length, offset: start, next_offset: start + count < message.content.length ? start + count : null });
-      }
-      const query = typeof args.query === 'string' ? args.query.trim().toLocaleLowerCase() : '';
-      const found = query ? all.filter(message => message.content.toLocaleLowerCase().includes(query)) : all;
-      const paged = pagination(found, args, 8, 20);
-      return success('回查当前对话记录', { ...paged, items: paged.items.map(message => {
-        const hit = query ? message.content.toLocaleLowerCase().indexOf(query) : 0;
-        const start = Math.max(0, hit - 300);
-        return { message_id: message.id, role: message.role, created_at: message.createdAt, text: message.content.slice(start, start + 1200), total_chars: message.content.length, char_offset: start,
-          next_char_offset: start + 1200 < message.content.length ? start + 1200 : null,
-          attachments: message.attachments?.map(item => ({ id: item.id, name: item.name })) };
-      }) });
     }
     case 'attachment_references':
       return success('读取附件引用关系', store.attachmentReferences(value(args, 'attachment_id')));
@@ -1030,7 +996,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
   }
 }
 
-const reversible = new Set(['reorganize_pages', 'create_page', 'duplicate_page', 'trash_page', 'batch_trash_pages', 'patch_blocks', 'insert_attachment', 'move_page', 'update_page', 'restore_page_revision']);
+const reversible = new Set(['create_page', 'duplicate_page', 'trash_page', 'batch_trash_pages', 'patch_blocks', 'insert_attachment', 'move_page', 'update_page', 'restore_page_revision']);
 
 function validatePendingConfirmationTarget(store: WorkspaceStore, name: string, args: Arguments): void {
   if (name === 'trash_page') {
@@ -1071,82 +1037,16 @@ function freezePendingArgs(store: WorkspaceStore, name: string, args: Arguments)
   return args;
 }
 
-async function runYoutubeTool(
-  name: 'search_youtube_videos' | 'get_youtube_transcript',
-  args: Arguments,
-  context: ToolContext,
-  opId: string,
-): Promise<ToolExecutionResult> {
-  const youtube = context.youtube ?? defaultYoutubeService;
-  if (name === 'search_youtube_videos') {
-    const query = value(args, 'query');
-    const limit = Number.isSafeInteger(args.limit) ? Math.max(1, Math.min(10, Number(args.limit))) : 6;
-    const result = await youtube.searchVideos(query, { limit, signal: context.signal });
-    return {
-      receipt: {
-        opId,
-        toolName: name,
-        status: 'success',
-        summary: `已搜索 YouTube「${query}」，找到 ${result.videos.length} 个视频`,
-      },
-      modelOutput: {
-        ok: true,
-        query,
-        count: result.videos.length,
-        elapsed_ms: result.elapsedMs,
-        videos: result.videos.map((v) => ({
-          video_id: v.videoId,
-          title: v.title,
-          channel: v.channel,
-          duration: v.duration,
-          published: v.publishedText,
-          views: v.viewCountText,
-          url: v.url,
-        })),
-      },
-    };
-  }
-
-  const target = value(args, 'video_id_or_url');
-  const lang = typeof args.lang === 'string' && args.lang.trim() ? args.lang.trim() : undefined;
-  const result = await youtube.fetchTranscript(target, { lang, signal: context.signal });
-  let attachmentId: string | undefined;
-  if (context.attachments) {
-    const fileName = buildYoutubeAttachmentFileName(result.video.title, result.video.videoId);
-    const saved = await context.attachments.createTextAttachment(fileName, result.formattedText);
-    attachmentId = saved.id;
-  }
-  const maxInline = 50_000;
-  const fullText = result.formattedText;
-  const truncated = fullText.length > maxInline;
-  return {
-    receipt: {
-      opId,
-      toolName: name,
-      status: 'success',
-      summary: `已提取 YouTube 原文「${result.video.title}」（${fullText.length} 字）`,
-    },
-    modelOutput: {
-      ok: true,
-      video_id: result.video.videoId,
-      title: result.video.title,
-      channel: result.video.channel,
-      duration: result.video.duration,
-      url: result.video.url,
-      language: result.language,
-      available_languages: result.availableLanguages.slice(0, 12),
-      attachment_id: attachmentId,
-      total: fullText.length,
-      offset: 0,
-      next_offset: truncated ? maxInline : null,
-      elapsed_ms: result.elapsedMs,
-      transcript: fullText.slice(0, maxInline),
-    },
-  };
-}
-
 export async function executeWorkspaceTool(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): Promise<ToolExecutionResult> {
   const opId = context.runId + ':' + context.toolCallId;
+  if (HIGH_LEVEL_TOOL_NAMES.has(name)) {
+    return executeHighLevelTool(store, name, args, context.allowedTools, opId, (subName, subArgs, suffix) =>
+      executeWorkspaceTool(store, subName, subArgs, {
+        ...context,
+        toolCallId: suffix ? `${context.toolCallId}:${suffix}` : context.toolCallId,
+      }),
+    );
+  }
   const tool = toolsByName.get(name);
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify([name, args])).digest('hex');
   const existing = store.getToolOperation(opId);
@@ -1167,9 +1067,6 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
   try {
     if (existing) throw new Error('操作 ID 已用于不同的参数');
     if (!tool) throw new Error('未知工具 ' + name);
-    if (YOUTUBE_TOOL_NAMES.has(name) && (!context.allowedTools || !context.allowedTools.has(name))) {
-      throw new Error('当前 AI 助手未开放 YouTube 视频提取权限，请切换到「深度解读」助手');
-    }
     if (context.allowedTools && !context.allowedTools.has(name)) {
       throw new Error('当前 AI 助手未开放此操作权限（自由聊天只能读取内容和新建笔记）');
     }
@@ -1180,9 +1077,6 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
         throw new NeedsConfirmationError(buildConfirmationSummary(store, name, pendingArgs), pendingArgs);
       }
       throw new Error('本次用户指令未授权此写入或界面操作');
-    }
-    if (name === 'search_youtube_videos' || name === 'get_youtube_transcript') {
-      return await runYoutubeTool(name, args, context, opId);
     }
     if (!tool.write) return runTool(store, name, args, context, opId);
     if (!context.confirmed) {

@@ -53,6 +53,7 @@ export interface WorkspaceDatabase {
   eventCursor?: number;
   providerVault?: Record<string, string>;
   pendingBlobDeletes?: string[];
+  aiTelemetry?: import('../ai/telemetry').AiTelemetryState;
 }
 
 export const WELCOME_PAGE_ID = 'page-welcome';

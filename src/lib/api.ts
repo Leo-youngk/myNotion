@@ -1,9 +1,7 @@
 import type {
-  ChatMessage,
   AgentCapabilityProfile,
   AgentRunEvent,
   AiAvatarId,
-  ReasoningEffort,
   AiRunOrigin,
   AiRunSnapshot,
   AttachmentRecord,
@@ -55,11 +53,11 @@ export class ApiError extends Error {
 
 async function requestJson<T>(
   url: string,
-  init?: RequestInit & { timeoutMs?: number; notModified?: T; onEtag?: (etag: string | null) => void; maxAttempts?: number }
+  init?: RequestInit & { timeoutMs?: number }
 ): Promise<T> {
-  const { timeoutMs = 15000, signal: externalSignal, notModified, onEtag, maxAttempts: customAttempts, ...rest } = init || {};
+  const { timeoutMs = 15000, signal: externalSignal, ...rest } = init || {};
   const method = (rest.method || 'GET').toUpperCase();
-  const maxAttempts = customAttempts ?? (method === 'GET' ? 2 : 1);
+  const maxAttempts = method === 'GET' ? 2 : 1;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const controller = new AbortController();
@@ -83,10 +81,6 @@ async function requestJson<T>(
           ...(rest.headers || {}),
         },
       });
-      if (res.status === 304 && notModified !== undefined) {
-        onEtag?.(res.headers.get('ETag'));
-        return notModified;
-      }
       const data = await res.json().catch(() => ({}));
       if ((res.status === 401 || res.status === 503) && data.authRequired) {
         window.dispatchEvent(new CustomEvent('mynotion:auth-required'));
@@ -103,7 +97,6 @@ async function requestJson<T>(
         }
         throw new ApiError(data.error || `请求失败 (${res.status})`, res.status);
       }
-      onEtag?.(res.headers.get('ETag'));
       return data as T;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -154,10 +147,7 @@ export const api = {
     }),
 
   // Pages
-  getPage: (pageId: string, validation?: { etag: string; page: PageWithBlocks }, onEtag?: (etag: string | null) => void) =>
-    requestJson<PageWithBlocks>(`/api/pages/${encodeURIComponent(pageId)}`, {
-      ...(validation ? { headers: { 'If-None-Match': validation.etag }, notModified: validation.page } : {}), onEtag,
-    }),
+  getPage: (pageId: string) => requestJson<PageWithBlocks>(`/api/pages/${encodeURIComponent(pageId)}`),
 
   createPage: (payload: {
     parentId?: string | null;
@@ -246,7 +236,7 @@ export const api = {
 
   updateThread: (
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'agentId' | 'scope' | 'pinned' | 'draft'>>
   ) =>
     requestJson<ChatThread>(`/api/threads/${encodeURIComponent(threadId)}`, {
       method: 'PATCH',
@@ -272,7 +262,6 @@ export const api = {
     instructions: string;
     defaultScope: 'workspace' | 'page';
     capabilityProfile?: AgentCapabilityProfile;
-    enableYoutube?: boolean;
   }) =>
     requestJson<{ agent: PersonalAgent; agents: PersonalAgent[] }>('/api/agents', {
       method: 'POST',
@@ -292,7 +281,6 @@ export const api = {
     threadId?: string | null;
     prompt: string;
     modelRef: string;
-    reasoningEffort?: ReasoningEffort;
     agentId: string;
     scope: ContextScope;
     attachments?: MessageAttachment[];
@@ -300,18 +288,14 @@ export const api = {
     regenerateOf?: string;
     /** 'choice' marks a tapped choice card; such runs always ask before destructive actions. */
     origin?: AiRunOrigin;
-  }) => {
-    const body = JSON.stringify(payload);
-    return requestJson<{ runId: string; threadId: string; userMessageId: string; assistantMessageId: string }>(
+  }) =>
+    requestJson<{ runId: string; threadId: string; userMessageId: string; assistantMessageId: string }>(
       '/api/ai/runs',
       {
         method: 'POST',
-        body,
-        keepalive: body.length < 56_000,
-        maxAttempts: 2,
+        body: JSON.stringify(payload),
       }
-    );
-  },
+    ),
 
   getRun: (runId: string) =>
     requestJson<{ run: AiRunSnapshot }>(`/api/ai/runs/${encodeURIComponent(runId)}`, { timeoutMs: 8000 }),
@@ -321,7 +305,11 @@ export const api = {
   cancelAiRun: (runId: string) =>
     requestJson<{ ok: boolean }>(`/api/ai/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
 
-  applyUiAction: (payload: { messageId: string; cardId: string; undo?: boolean; items?: { id: string; text: string; date?: string }[]; pageIds?: string[]; parentId?: string; revisions?: Record<string, number> }) => requestJson<{ receipt: ToolReceipt }>('/api/ai/ui-action', { method: 'POST', body: JSON.stringify(payload) }),
+  getAiTelemetry: () =>
+    requestJson<import('../types/workspace').AiTelemetrySummary>('/api/ai/telemetry'),
+
+  resetAiTelemetry: () =>
+    requestJson<import('../types/workspace').AiTelemetrySummary>('/api/ai/telemetry/reset', { method: 'POST' }),
 
   undoToolOperation: (operationId: string) => requestJson<{ receipt: ToolReceipt }>('/api/ai/operations/undo', {
     method: 'POST', body: JSON.stringify({ operationId, requestId: generateUuid() }),
@@ -333,7 +321,7 @@ export const api = {
     toolName: string;
     args: Record<string, unknown>;
   }) =>
-    requestJson<{ receipt: ToolReceipt; message?: ChatMessage | null; pages?: Page[]; trashedPages?: Page[]; expired?: boolean }>('/api/ai/confirm', {
+    requestJson<{ receipt: ToolReceipt; pages?: Page[]; trashedPages?: Page[]; expired?: boolean }>('/api/ai/confirm', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -375,34 +363,6 @@ export const api = {
       timeoutMs: 60_000,
     }),
 
-  searchYoutube: (q: string, limit = 8, signal?: AbortSignal) =>
-    requestJson<{
-      videos: import('../types/workspace').YoutubeVideoSummary[];
-      elapsedMs: number;
-      cached: boolean;
-    }>(`/api/youtube/search?q=${encodeURIComponent(q)}&limit=${limit}`, { signal, timeoutMs: 15_000 }),
-
-  importYoutubeTranscript: async (payload: { videoIdOrUrl: string; lang?: string }, signal?: AbortSignal) => {
-    const run = () =>
-      requestJson<import('../types/workspace').YoutubeTranscriptImportResult>('/api/youtube/transcript', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-        signal,
-        timeoutMs: 25_000,
-      });
-    try {
-      return await run();
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      if (err instanceof ApiError && (err.status === 429 || err.status === 502 || err.status === 503)) {
-        await new Promise((r) => window.setTimeout(r, 180));
-        if (signal?.aborted) throw err;
-        return await run();
-      }
-      throw err;
-    }
-  },
-
   restoreBackup: (body: string) => requestJson<{ ok: boolean }>('/api/restore-backup', { method: 'POST', body, timeoutMs: 120_000 }),
   previewImport: (files: { name: string; content: string }[]) =>
     requestJson<{ items: ImportPreviewItem[] }>('/api/import/preview', {
@@ -421,104 +381,57 @@ export function subscribeRunEvents(
   runId: string,
   initialAfterSeq: number,
   onEvent: (ev: AgentRunEvent) => void,
-  onError?: (err: Error) => void,
-  onConnectionChange?: (state: 'connecting' | 'connected' | 'reconnecting' | 'paused') => void,
+  onError?: (err: Error) => void
 ): () => void {
   let finished = false;
   let probing = false;
-  let pausedForHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
   let lastSeq = initialAfterSeq;
   let retries = 0;
   let es: EventSource | null = null;
   let retryTimer: number | null = null;
-  let watchdogTimer: number | null = null;
-  let lastActivityAt = Date.now();
 
-  const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
-
-  const clearTimers = () => {
-    if (retryTimer !== null) {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    if (watchdogTimer !== null) {
-      window.clearInterval(watchdogTimer);
-      watchdogTimer = null;
-    }
-  };
-
-  const closeSocket = () => {
-    if (es) {
-      es.close();
-      es = null;
-    }
-  };
-
-  const scheduleRetry = (immediate = false) => {
-    if (finished || retryTimer !== null || isHidden()) return;
-    onConnectionChange?.('reconnecting');
-    if (retries >= 3) onError?.(new Error('连接中断，正在重新订阅任务'));
-    const delayMs = immediate ? 150 : Math.min(10_000, 350 * 2 ** retries);
+  const scheduleRetry = () => {
+    if (finished || retryTimer !== null) return;
+    if (retries === 0) onError?.(new Error('连接中断，正在重新订阅任务'));
+    const delayMs = Math.min(15_000, 400 * 2 ** retries);
     retries = Math.min(retries + 1, 6);
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
-      if (finished || isHidden()) return;
       connect();
     }, delayMs);
   };
 
-  const emitSnapshotFromRun = (run: AiRunSnapshot) => {
-    const seq = Math.max(lastSeq, run.seq || 0);
-    lastSeq = seq;
-    onEvent({
-      type: 'snapshot',
-      seq,
-      runId: run.runId,
-      threadId: run.threadId,
-      messageId: run.assistantMessageId,
-      timestamp: run.updatedAt || new Date().toISOString(),
-      state: run.state,
-      run,
-      error: run.error,
-    });
-  };
-
-  const probeAndRecover = (connectImmediatelyOnActive = false) => {
-    if (finished || probing || isHidden()) return;
+  const probeAndRecover = () => {
+    if (finished || probing) return;
     probing = true;
     void api
       .getRun(runId)
       .then(({ run }) => {
         probing = false;
         if (finished) return;
-        retries = 0;
-        lastActivityAt = Date.now();
         if (run.state !== 'queued' && run.state !== 'running') {
           finished = true;
-          clearTimers();
-          closeSocket();
-          emitSnapshotFromRun(run);
+          es?.close();
+          es = null;
+          onEvent({
+            type: 'snapshot',
+            seq: lastSeq + 1,
+            runId: run.runId,
+            threadId: run.threadId,
+            timestamp: run.updatedAt || new Date().toISOString(),
+            run,
+          });
           return;
         }
-        // Deliver latest server progress immediately upon foreground resume before SSE handshakes.
-        emitSnapshotFromRun(run);
-        if (isHidden()) {
-          pausedForHidden = true;
-          return;
-        }
-        if (connectImmediatelyOnActive) {
-          connect();
-        } else {
-          scheduleRetry();
-        }
+        scheduleRetry();
       })
       .catch((err: unknown) => {
         probing = false;
-        if (finished || isHidden()) return;
+        if (finished) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
           finished = true;
-          clearTimers();
-          closeSocket();
+          es?.close();
+          es = null;
           onError?.(err);
           return;
         }
@@ -527,29 +440,12 @@ export function subscribeRunEvents(
   };
 
   const connect = () => {
-    if (finished || isHidden()) return;
-    onConnectionChange?.(retries > 0 ? 'reconnecting' : 'connecting');
-    closeSocket();
-    lastActivityAt = Date.now();
+    if (finished) return;
     const url = `/api/ai/runs/${encodeURIComponent(runId)}/events?afterSeq=${lastSeq}`;
-    const socket = new EventSource(url);
-    es = socket;
+    es = new EventSource(url);
 
-    socket.onopen = () => {
-      if (es !== socket || finished) return;
-      lastActivityAt = Date.now();
-      retries = 0;
-      onConnectionChange?.('connected');
-    };
-
-    socket.addEventListener('ping', () => {
-      if (es !== socket || finished) return;
-      lastActivityAt = Date.now();
-    });
-
-    socket.onmessage = (evt) => {
-      if (es !== socket || finished) return;
-      lastActivityAt = Date.now();
+    es.onmessage = (evt) => {
+      if (finished) return;
       let parsed: AgentRunEvent;
       try {
         parsed = JSON.parse(evt.data) as AgentRunEvent;
@@ -566,98 +462,64 @@ export function subscribeRunEvents(
         Boolean(parsed.run && parsed.run.state !== 'queued' && parsed.run.state !== 'running');
       if (isTerminal) {
         finished = true;
-        clearTimers();
-        closeSocket();
+        es?.close();
+        es = null;
       }
       onEvent(parsed);
     };
 
-    socket.onerror = () => {
-      if (es !== socket || finished) return;
-      closeSocket();
-      onConnectionChange?.(isHidden() ? 'paused' : 'reconnecting');
-      if (isHidden()) {
-        // App went to background: iOS/mobile browsers suspend sockets; wait silently until visible.
-        pausedForHidden = true;
-        return;
-      }
-      probeAndRecover(false);
+    es.onerror = () => {
+      if (finished) return;
+      es?.close();
+      es = null;
+      probeAndRecover();
     };
   };
 
-  const syncAndReconnect = () => {
-    if (finished || isHidden()) return;
-    pausedForHidden = false;
+  let hiddenAt: number | null = null;
+
+  const reconnectNow = () => {
+    if (finished) return;
     if (retryTimer !== null) {
       window.clearTimeout(retryTimer);
       retryTimer = null;
     }
     retries = 0;
-    closeSocket();
-    probeAndRecover(true);
+    es?.close();
+    es = null;
+    connect();
   };
 
   const onVisibility = () => {
     if (finished) return;
-    if (isHidden()) {
-      pausedForHidden = true;
-      onConnectionChange?.('paused');
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      closeSocket();
+    if (document.visibilityState === 'hidden') {
+      hiddenAt = Date.now();
       return;
     }
-    // Always re-sync and open a fresh EventSource on every return from background (even brief app switches).
-    syncAndReconnect();
-  };
-
-  const onPageShow = () => {
-    if (finished || isHidden()) return;
-    syncAndReconnect();
-  };
-
-  const onFocus = () => {
-    if (finished || isHidden()) return;
-    if (pausedForHidden || !es || es.readyState !== EventSource.OPEN || Date.now() - lastActivityAt > 20_000) {
-      syncAndReconnect();
+    const wasHiddenMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+    hiddenAt = null;
+    // iOS Safari silently freezes EventSource sockets while backgrounded; reconnect promptly on resume.
+    if (!es || es.readyState === EventSource.CLOSED || wasHiddenMs > 4000) {
+      reconnectNow();
     }
   };
 
   const onOnline = () => {
-    if (!finished && !isHidden() && (!es || es.readyState !== EventSource.OPEN)) {
-      syncAndReconnect();
+    if (!finished && (!es || es.readyState !== EventSource.OPEN)) {
+      reconnectNow();
     }
   };
 
-  // Detect half-open silent sockets on mobile networks (server pings every 12 s).
-  watchdogTimer = window.setInterval(() => {
-    if (finished || isHidden() || probing) return;
-    if (!es || es.readyState === EventSource.CLOSED) {
-      if (retryTimer === null) syncAndReconnect();
-      return;
-    }
-    if (Date.now() - lastActivityAt > 30_000) {
-      syncAndReconnect();
-    }
-  }, 10_000);
-
   document.addEventListener('visibilitychange', onVisibility);
-  window.addEventListener('pageshow', onPageShow);
-  window.addEventListener('focus', onFocus);
   window.addEventListener('online', onOnline);
-  if (!isHidden()) {
-    connect();
-  }
+  connect();
 
   return () => {
     finished = true;
     document.removeEventListener('visibilitychange', onVisibility);
-    window.removeEventListener('pageshow', onPageShow);
-    window.removeEventListener('focus', onFocus);
     window.removeEventListener('online', onOnline);
-    clearTimers();
-    closeSocket();
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    es?.close();
+    es = null;
   };
 }

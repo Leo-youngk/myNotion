@@ -346,13 +346,13 @@ test('regenerate replaces the reply, reuses the user message and excludes the ol
     return textReply(replies[bodies.length - 1] ?? '再来');
   });
   store.createPage({ title: '工作日志' });
-  const first = orchestrator.startRun({ requestId: 'req-first-0001', prompt: '今天几号？', modelRef: MODEL, agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] }, timeZone: 'Asia/Shanghai' });
+  const first = orchestrator.startRun({ requestId: 'req-first-0001', prompt: '结合今天的日期，帮我写一句工作日志的开场白', modelRef: MODEL, agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] }, timeZone: 'Asia/Shanghai' });
   await orchestrator.processQueue();
   assert.equal(store.getMessage(first.assistantMessageId)?.content, '第一版回复');
   const system = bodies[0].messages[0].content;
   assert.match(system, /当前日期：\d{4}-\d{2}-\d{2} 星期./);
   const userTurn = bodies[0].messages[1].content;
-  assert.ok(userTurn.startsWith('今天几号？'));
+  assert.ok(userTurn.startsWith('结合今天的日期，帮我写一句工作日志的开场白'));
   assert.match(userTurn, /\[当前时间\] \d{4}-\d{2}-\d{2} 星期. \d{2}:\d{2}（Asia\/Shanghai）/);
   assert.match(userTurn, /\[工作区目录\] 共 1 页/);
   assert.ok(userTurn.includes('「工作日志」r1'));
