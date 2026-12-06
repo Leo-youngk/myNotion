@@ -423,3 +423,258 @@ test('P33 activity markers follow arbitrary conversation states and selection ch
     } finally { await fixture.close(); }
   }), { ...options, numRuns: Math.min(options.numRuns, 30) });
 });
+
+test('AiChatPanel defaults to the bottom on thread entry and shows a persistent scroll-to-bottom button when scrolled up', async () => {
+  const { register } = await import('node:module');
+  register(
+    `data:text/javascript,${encodeURIComponent(
+      'export async function load(url, context, nextLoad) { if (url.endsWith(".css")) return { format: "module", shortCircuit: true, source: "" }; return nextLoad(url, context); }',
+    )}`,
+  );
+  const { AiChatPanel } = await import('../components/AiChatPanel');
+  const { threadCache } = await import('./workspaceCache');
+  const oldFetchFresh = threadCache.fetchFresh.bind(threadCache);
+  const oldTouchRecent = api.touchRecent;
+  const oldRead = offlineStore.read;
+  const oldWrite = offlineStore.write;
+  const oldRemove = offlineStore.remove;
+
+  const makeThread = (id: string, text: string): import('../types/workspace').ChatThreadWithMessages => ({
+    id,
+    title: '长对话',
+    modelRef: '',
+    agentId: 'agent-personal',
+    scope: { mode: 'workspace', pageIds: [] },
+    state: 'idle',
+    pinned: false,
+    draft: '',
+    linkedPageId: null,
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T00:00:00.000Z',
+    latestRun: null,
+    messages: [
+      { id: `${id}-u1`, threadId: id, role: 'user', content: '问题 ' + text, status: 'complete', createdAt: '2026-12-06T00:00:00.000Z' },
+      { id: `${id}-a1`, threadId: id, role: 'assistant', content: '回答 ' + text, status: 'complete', createdAt: '2026-12-06T00:00:01.000Z' },
+    ],
+  });
+
+  const t1 = makeThread('scroll-thread-1', '第一段长内容');
+  const t2 = makeThread('scroll-thread-2', '第二段长内容');
+  threadCache.replaceExact(t1);
+  threadCache.replaceExact(t2);
+  threadCache.fetchFresh = async (id: string) => (id === t2.id ? t2 : t1);
+  api.touchRecent = async () => ({ recent: [] });
+  offlineStore.read = async () => undefined;
+  offlineStore.write = async (k) => k;
+  offlineStore.remove = async () => {};
+
+  const scrollHeightDesc = Object.getOwnPropertyDescriptor(dom.HTMLElement.prototype, 'scrollHeight');
+  const clientHeightDesc = Object.getOwnPropertyDescriptor(dom.HTMLElement.prototype, 'clientHeight');
+  Object.defineProperty(dom.HTMLElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get() { return this.tagName === 'MAIN' ? 2400 : 100; },
+  });
+  Object.defineProperty(dom.HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get() { return this.tagName === 'MAIN' ? 600 : 100; },
+  });
+
+  const baseProps = {
+    threadId: t1.id as string | null,
+    initialScope: { mode: 'workspace' as const, pageIds: [] as string[] },
+    initialAgentId: 'agent-personal',
+    defaultModelRef: '',
+    pages: [],
+    agents: [{ id: 'agent-personal', name: '个人助手', description: '', icon: 'sparkles', instructions: '', defaultScope: 'workspace' as const, isDefault: true, createdAt: '2026-12-06' }],
+    providers: [],
+    onClose() {},
+    onOpenHistory() {},
+    onOpenPage() {},
+    onNewChat() {},
+    onThreadChanged() {},
+    onWorkspaceMutated() {},
+    onNotify() {},
+  };
+
+  const fixture = await renderSheets(React.createElement(AiChatPanel, baseProps));
+  try {
+    const main = fixture.host.querySelector<HTMLElement>('main')!;
+    // 1. Entering an existing thread defaults to the bottom, and the button is hidden at the bottom.
+    assert.equal(main.scrollTop, 2400);
+    assert.equal(fixture.host.querySelector('[data-scroll-to-bottom]'), null);
+
+    // 2. Scrolling up to a non-bottom position reveals the persistent scroll-to-bottom button.
+    await act(async () => {
+      main.dispatchEvent(new dom.Event('wheel', { bubbles: true }) as unknown as Event);
+      main.scrollTop = 300;
+      main.dispatchEvent(new dom.Event('scroll', { bubbles: true }) as unknown as Event);
+    });
+    const btn = fixture.host.querySelector<HTMLButtonElement>('[data-scroll-to-bottom]');
+    assert.ok(btn, 'scroll-to-bottom button should be visible when scrolled away from bottom');
+    assert.equal(btn!.getAttribute('aria-label'), '回到底部');
+
+    // 3. Clicking the button scrolls directly back to the bottom and hides the button.
+    let scrolledToTop: number | null = null;
+    main.scrollTo = ((opts?: ScrollToOptions | number, y?: number) => {
+      const targetTop = typeof opts === 'number' ? (y ?? 0) : (opts?.top ?? 0);
+      scrolledToTop = targetTop;
+      main.scrollTop = targetTop;
+    }) as HTMLElement['scrollTo'];
+    await act(async () => {
+      btn!.click();
+      main.dispatchEvent(new dom.Event('scroll', { bubbles: true }) as unknown as Event);
+    });
+    assert.equal(scrolledToTop, 2400);
+    assert.equal(main.scrollTop, 2400);
+    assert.equal(fixture.host.querySelector('[data-scroll-to-bottom]'), null);
+
+    // 4. Switching to another thread also defaults to the bottom even if previously scrolled up.
+    await act(async () => {
+      main.scrollTop = 100;
+      main.dispatchEvent(new dom.Event('scroll', { bubbles: true }) as unknown as Event);
+    });
+    assert.ok(fixture.host.querySelector('[data-scroll-to-bottom]'));
+    await act(async () => {
+      fixture.root.render(React.createElement(AiChatPanel, { ...baseProps, threadId: t2.id }));
+      await nextFrame();
+    });
+    assert.equal(main.scrollTop, 2400);
+    assert.equal(fixture.host.querySelector('[data-scroll-to-bottom]'), null);
+  } finally {
+    if (scrollHeightDesc) Object.defineProperty(dom.HTMLElement.prototype, 'scrollHeight', scrollHeightDesc);
+    if (clientHeightDesc) Object.defineProperty(dom.HTMLElement.prototype, 'clientHeight', clientHeightDesc);
+    threadCache.fetchFresh = oldFetchFresh;
+    api.touchRecent = oldTouchRecent;
+    offlineStore.read = oldRead;
+    offlineStore.write = oldWrite;
+    offlineStore.remove = oldRemove;
+    await fixture.close();
+  }
+});
+
+test('subscribeRunEvents pauses cleanly when switching apps and resumes without error on foreground return', async () => {
+  const { api, subscribeRunEvents } = await import('./api');
+  const oldGetRun = api.getRun;
+  const oldEventSource = (globalThis as Record<string, unknown>).EventSource;
+  const oldVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+  let visibility: DocumentVisibilityState = 'visible';
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visibility,
+  });
+
+  const sockets: MockEventSource[] = [];
+  class MockEventSource {
+    static OPEN = 1;
+    static CLOSED = 2;
+    readyState = 1;
+    url: string;
+    onopen: (() => void) | null = null;
+    onmessage: ((evt: { data: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    listeners = new Map<string, (() => void)[]>();
+    closed = false;
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+    addEventListener(name: string, fn: () => void) {
+      const list = this.listeners.get(name) || [];
+      list.push(fn);
+      this.listeners.set(name, list);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+  (globalThis as Record<string, unknown>).EventSource = MockEventSource;
+
+  let currentRunState: 'running' | 'completed' = 'running';
+  let currentRunText = '第一段';
+  let currentRunSeq = 5;
+  api.getRun = async (runId: string) => ({
+    run: {
+      runId,
+      requestId: 'req-bg-1',
+      threadId: 'thr-bg-1',
+      userMessageId: 'u-1',
+      assistantMessageId: 'a-1',
+      modelRef: 'test/m',
+      state: currentRunState,
+      seq: currentRunSeq,
+      text: currentRunText,
+      receipts: [],
+      startedAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:05.000Z',
+    },
+  });
+
+  const received: import('../types/workspace').AgentRunEvent[] = [];
+  const errors: Error[] = [];
+  const unsubscribe = subscribeRunEvents(
+    'run-bg-1',
+    0,
+    (ev) => received.push(ev),
+    (err) => errors.push(err),
+  );
+
+  try {
+    assert.equal(sockets.length, 1);
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: 'delta',
+        seq: 1,
+        runId: 'run-bg-1',
+        threadId: 'thr-bg-1',
+        messageId: 'a-1',
+        delta: '第一',
+        timestamp: '2026-12-06T00:00:01.000Z',
+      }),
+    });
+
+    // User switches to another app: socket closes silently with zero error banners.
+    visibility = 'hidden';
+    document.dispatchEvent(new dom.Event('visibilitychange') as unknown as Event);
+    assert.equal(sockets[0].closed, true);
+    assert.equal(errors.length, 0);
+
+    // Meanwhile the server keeps generating in the background.
+    currentRunText = '第一段，后台继续生成的第二段';
+    currentRunSeq = 12;
+
+    // User switches back after < 1 second: immediately probes snapshot & opens fresh SSE from seq 12.
+    visibility = 'visible';
+    document.dispatchEvent(new dom.Event('visibilitychange') as unknown as Event);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(errors.length, 0);
+    assert.equal(received.at(-1)?.type, 'snapshot');
+    assert.equal(received.at(-1)?.run?.text, '第一段，后台继续生成的第二段');
+    assert.equal(sockets.length, 2);
+    assert.ok(sockets[1].url.includes('afterSeq=12'), `expected afterSeq=12, got ${sockets[1].url}`);
+
+    // User switches away again and the run completes while backgrounded.
+    visibility = 'hidden';
+    document.dispatchEvent(new dom.Event('visibilitychange') as unknown as Event);
+    currentRunState = 'completed';
+    currentRunText = '完整回答';
+    currentRunSeq = 20;
+
+    visibility = 'visible';
+    document.dispatchEvent(new dom.Event('visibilitychange') as unknown as Event);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(errors.length, 0);
+    assert.equal(received.at(-1)?.run?.state, 'completed');
+    assert.equal(received.at(-1)?.run?.text, '完整回答');
+    assert.equal(sockets.length, 2, 'should not reopen SSE once server run completed');
+  } finally {
+    unsubscribe();
+    api.getRun = oldGetRun;
+    if (oldEventSource === undefined) delete (globalThis as Record<string, unknown>).EventSource;
+    else (globalThis as Record<string, unknown>).EventSource = oldEventSource;
+    if (oldVisDesc) Object.defineProperty(document, 'visibilityState', oldVisDesc);
+    else delete (document as unknown as Record<string, unknown>).visibilityState;
+  }
+});
+

@@ -136,7 +136,10 @@ function parseInline(src: string, styles: Styles, out: InlineItem[], allowLinks:
         if (codeText.length >= 2 && codeText.startsWith(' ') && codeText.endsWith(' ') && /[^ ]/.test(codeText)) {
           codeText = codeText.slice(1, -1);
         }
-        pushText(out, codeText, { ...styles, code: true });
+        // ProseMirror's `code` mark excludes all other marks (bold/italic/strike/link/colors).
+        // Inside a link (`!allowLinks`), keep the link clickable without `code`; outside a link,
+        // emit pure `code` so `**`code`**` or `[`code`](url)` never violates schema mark exclusions.
+        pushText(out, codeText, allowLinks ? { code: true } : styles);
         i = end + tickLen;
         continue;
       }
@@ -162,11 +165,13 @@ function parseInline(src: string, styles: Styles, out: InlineItem[], allowLinks:
         if (href && !/\s/.test(href)) {
           flush();
           const linkItems: InlineItem[] = [];
-          parseInline(src.slice(i + 1, close), styles, linkItems, false);
+          parseInline(src.slice(i + 1, close), sanitizeStyles(styles, false), linkItems, false);
           out.push({
             type: 'link',
             href,
-            content: linkItems.filter((x): x is StyledText => x.type === 'text'),
+            content: linkItems
+              .filter((x): x is StyledText => x.type === 'text' && x.text.length > 0)
+              .map((x) => ({ type: 'text', text: x.text, styles: sanitizeStyles(x.styles, false) })),
           });
           i = urlEnd + 1;
           continue;
@@ -202,9 +207,74 @@ function parseInline(src: string, styles: Styles, out: InlineItem[], allowLinks:
   flush();
 }
 
+function sanitizeStyles(raw: unknown, allowCode: boolean): Styles {
+  if (!raw || typeof raw !== 'object') return {};
+  const s = raw as Record<string, unknown>;
+  if (allowCode && s.code === true) return { code: true };
+  const out: Styles = {};
+  if (s.bold === true) out.bold = true;
+  if (s.italic === true) out.italic = true;
+  if (s.underline === true) out.underline = true;
+  if (s.strike === true) out.strike = true;
+  if (typeof s.textColor === 'string' && s.textColor) out.textColor = s.textColor;
+  if (typeof s.backgroundColor === 'string' && s.backgroundColor) out.backgroundColor = s.backgroundColor;
+  return out;
+}
+
+function sanitizeInlineItems(raw: unknown): InlineItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: InlineItem[] = [];
+  for (const item of raw) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      if (item) out.push({ type: 'text', text: item, styles: {} });
+      continue;
+    }
+    if (typeof item !== 'object') continue;
+    const node = item as Record<string, unknown>;
+    if (node.type === 'text') {
+      const text = typeof node.text === 'string' ? node.text : String(node.text ?? '');
+      if (text) out.push({ type: 'text', text, styles: sanitizeStyles(node.styles, true) });
+    } else if (node.type === 'link') {
+      const href = typeof node.href === 'string' ? node.href.trim() : '';
+      const rawContent = typeof node.content === 'string'
+        ? [{ type: 'text', text: node.content, styles: {} }]
+        : Array.isArray(node.content)
+          ? node.content
+          : [];
+      const content: StyledText[] = [];
+      for (const part of rawContent) {
+        if (!part) continue;
+        if (typeof part === 'string') {
+          if (part) content.push({ type: 'text', text: part, styles: {} });
+        } else if (typeof part === 'object' && (part as Record<string, unknown>).type === 'text') {
+          const pNode = part as Record<string, unknown>;
+          const text = typeof pNode.text === 'string' ? pNode.text : String(pNode.text ?? '');
+          if (text) content.push({ type: 'text', text, styles: sanitizeStyles(pNode.styles, false) });
+        }
+      }
+      if (href && content.length > 0) {
+        out.push({ type: 'link', href, content });
+      } else {
+        for (const textNode of content) out.push(textNode);
+      }
+    } else if (node.type === 'pageMention') {
+      const props = (node.props && typeof node.props === 'object' ? node.props : {}) as Record<string, unknown>;
+      out.push({
+        type: 'pageMention',
+        props: {
+          pageId: typeof props.pageId === 'string' ? props.pageId : String(props.pageId ?? ''),
+          title: typeof props.title === 'string' ? props.title : String(props.title ?? ''),
+        },
+      });
+    }
+  }
+  return out;
+}
+
 export function markdownToInline(md: string): InlineItem[] {
   const out: InlineItem[] = [];
-  parseInline(md || '', {}, out, true);
+  parseInline(typeof md === 'string' ? md : String(md ?? ''), {}, out, true);
   return out;
 }
 
@@ -229,13 +299,7 @@ function wrapCodeSpan(text: string): string {
 function styledToMd(t: StyledText): string {
   if (!t.text) return '';
   const s = t.styles || {};
-  if (s.code) {
-    let inner = wrapCodeSpan(t.text);
-    if (s.strike) inner = `~~${inner}~~`;
-    if (s.italic) inner = `*${inner}*`;
-    if (s.bold) inner = `**${inner}**`;
-    return inner;
-  }
+  if (s.code) return wrapCodeSpan(t.text);
   // Keep surrounding whitespace outside of markers so they stay parseable.
   const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(t.text)!;
   if (!m[2]) return t.text;
@@ -278,25 +342,58 @@ export function inlineToPlainText(items: unknown): string {
 // Workspace blocks -> BlockNote document
 // ---------------------------------------------------------------------------
 
-function inlineFor(block: Block): InlineItem[] {
-  const rich = block.props.rich;
-  if (Array.isArray(rich) && block.props.richSrc === block.content) {
-    return rich as InlineItem[];
-  }
-  return markdownToInline(block.content);
+function normalizeBlockContent(content: unknown): string {
+  return typeof content === 'string' ? content : String(content ?? '');
 }
+
+function inlineFor(block: Block): InlineItem[] {
+  const props = block.props && typeof block.props === 'object' ? block.props : {};
+  const content = normalizeBlockContent(block.content);
+  const rich = props.rich;
+  if (Array.isArray(rich) && props.richSrc === content) {
+    return sanitizeInlineItems(rich);
+  }
+  return markdownToInline(content);
+}
+
+const VALID_TEXT_ALIGNMENTS = new Set(['left', 'center', 'right', 'justify']);
 
 function colorProps(p: BlockProps): Record<string, string> {
   const out: Record<string, string> = {};
-  if (p.textColor) out.textColor = p.textColor;
-  if (p.backgroundColor) out.backgroundColor = p.backgroundColor;
-  if (p.align) out.textAlignment = p.align;
+  if (typeof p.textColor === 'string' && p.textColor) out.textColor = p.textColor;
+  if (typeof p.backgroundColor === 'string' && p.backgroundColor) out.backgroundColor = p.backgroundColor;
+  if (typeof p.align === 'string' && VALID_TEXT_ALIGNMENTS.has(p.align)) out.textAlignment = p.align;
   return out;
 }
 
+function normalizeTableRows(rawRows: unknown): string[][] {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) return [['', ''], ['', '']];
+  const parsed: string[][] = [];
+  for (const row of rawRows) {
+    if (Array.isArray(row)) {
+      parsed.push(row.map((cell) => (typeof cell === 'string' ? cell : cell == null ? '' : String(cell))));
+    } else if (typeof row === 'string') {
+      const cells = row.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim());
+      if (cells.length > 0) parsed.push(cells);
+    } else if (row && typeof row === 'object') {
+      const obj = row as Record<string, unknown>;
+      if (Array.isArray(obj.cells)) {
+        parsed.push(obj.cells.map((cell) => (typeof cell === 'string' ? cell : cell == null ? '' : String(cell))));
+      } else {
+        const vals = Object.values(obj).map((v) => (typeof v === 'string' ? v : v == null ? '' : String(v)));
+        if (vals.length > 0) parsed.push(vals);
+      }
+    }
+  }
+  if (parsed.length === 0) return [['', ''], ['', '']];
+  const width = Math.max(1, ...parsed.map((r) => r.length));
+  return parsed.map((r) => Array.from({ length: width }, (_, i) => r[i] ?? ''));
+}
+
 function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock {
-  const p = block.props || {};
-  const base = { id: block.id, children } as Record<string, unknown>;
+  const p: BlockProps = block.props && typeof block.props === 'object' ? block.props : {};
+  const rawContent = normalizeBlockContent(block.content);
+  const base = { ...(typeof block.id === 'string' && block.id ? { id: block.id } : {}), children } as Record<string, unknown>;
   const text = () => inlineFor(block);
   switch (block.type) {
     case 'heading_1':
@@ -320,7 +417,7 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
       return { ...base, type: 'checkListItem', props: { ...colorProps(p), checked: Boolean(p.checked) }, content: text() } as NotionPartialBlock;
     case 'toggle': {
       // Legacy toggles keep their hidden body in props.details: surface it as child paragraphs.
-      const legacy: NotionPartialBlock[] = p.details
+      const legacy: NotionPartialBlock[] = typeof p.details === 'string' && p.details
         ? p.details
             .split('\n')
             .filter((l) => l.trim())
@@ -328,25 +425,31 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
         : [];
       return { ...base, children: [...legacy, ...children], type: 'toggleListItem', props: colorProps(p), content: text() } as NotionPartialBlock;
     }
-    case 'quote':
-      return { ...base, type: 'quote', props: colorProps(p), content: text() } as NotionPartialBlock;
+    case 'quote': {
+      const cp = colorProps(p);
+      delete cp.textAlignment;
+      return { ...base, type: 'quote', props: cp, content: text() } as NotionPartialBlock;
+    }
     case 'callout':
       return {
         ...base,
         type: 'callout',
-        props: { icon: p.icon || '💡', ...(p.backgroundColor ? { backgroundColor: p.backgroundColor } : {}), ...(p.textColor ? { textColor: p.textColor } : {}) },
+        props: {
+          icon: typeof p.icon === 'string' && p.icon ? p.icon : '💡',
+          ...(typeof p.backgroundColor === 'string' && p.backgroundColor ? { backgroundColor: p.backgroundColor } : {}),
+          ...(typeof p.textColor === 'string' && p.textColor ? { textColor: p.textColor } : {}),
+        },
         content: text(),
       } as NotionPartialBlock;
     case 'code':
       return {
         ...base,
         type: 'codeBlock',
-        props: { language: (p.language || 'text').toLowerCase() },
-        content: [{ type: 'text', text: block.content || '', styles: {} }],
+        props: { language: typeof p.language === 'string' && p.language.trim() ? p.language.trim().toLowerCase() : 'text' },
+        content: rawContent ? [{ type: 'text', text: rawContent, styles: {} }] : [],
       } as NotionPartialBlock;
     case 'table': {
-      const rows = p.rows && p.rows.length > 0 ? p.rows : [['', ''], ['', '']];
-      const width = Math.max(1, ...rows.map((r) => r.length));
+      const rows = normalizeTableRows(p.rows);
       return {
         ...base,
         type: 'table',
@@ -354,7 +457,7 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
           type: 'tableContent',
           headerRows: 1,
           rows: rows.map((r) => ({
-            cells: Array.from({ length: width }, (_, i) => markdownToInline(r[i] ?? '')),
+            cells: r.map((cell) => markdownToInline(cell)),
           })),
         },
       } as unknown as NotionPartialBlock;
@@ -364,24 +467,32 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
         ...base,
         type: 'image',
         props: {
-          ...colorProps(p),
-          url: p.url || '',
-          caption: p.caption || '',
-          name: p.fileName || '',
-          ...(typeof p.previewWidth === 'number' && p.previewWidth > 0 ? { previewWidth: p.previewWidth } : {}),
+          ...(typeof p.backgroundColor === 'string' && p.backgroundColor ? { backgroundColor: p.backgroundColor } : {}),
+          ...(typeof p.align === 'string' && VALID_TEXT_ALIGNMENTS.has(p.align) ? { textAlignment: p.align } : {}),
+          url: typeof p.url === 'string' ? p.url : '',
+          caption: typeof p.caption === 'string' ? p.caption : '',
+          name: typeof p.fileName === 'string' ? p.fileName : '',
+          ...(typeof p.previewWidth === 'number' && Number.isFinite(p.previewWidth) && p.previewWidth > 0 ? { previewWidth: p.previewWidth } : {}),
         },
       } as NotionPartialBlock;
     case 'attachment':
       return {
         ...base,
         type: 'file',
-        props: { url: p.url || '', name: p.fileName || '', caption: p.caption || '' },
+        props: {
+          url: typeof p.url === 'string' ? p.url : '',
+          name: typeof p.fileName === 'string' ? p.fileName : '',
+          caption: typeof p.caption === 'string' ? p.caption : '',
+        },
       } as NotionPartialBlock;
     case 'subpage':
       return {
         ...base,
         type: 'subpage',
-        props: { targetPageId: p.targetPageId || '', title: block.content || '' },
+        props: {
+          targetPageId: typeof p.targetPageId === 'string' ? p.targetPageId : '',
+          title: rawContent,
+        },
       } as NotionPartialBlock;
     case 'divider':
       return { ...base, type: 'divider' } as NotionPartialBlock;
@@ -391,8 +502,8 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
 }
 
 export function blocksToBlockNote(blocks: Block[]): NotionPartialBlock[] {
-  const sorted = blocks.slice().sort((a, b) => a.orderKey - b.orderKey);
-  const ids = new Set(sorted.map((b) => b.id));
+  const sorted = (Array.isArray(blocks) ? blocks : []).slice().sort((a, b) => a.orderKey - b.orderKey);
+  const ids = new Set(sorted.map((b) => b.id).filter(Boolean));
   const childrenOf = new Map<string | null, Block[]>();
   for (const b of sorted) {
     const parent = b.parentBlockId && ids.has(b.parentBlockId) && b.parentBlockId !== b.id ? b.parentBlockId : null;
@@ -403,9 +514,21 @@ export function blocksToBlockNote(blocks: Block[]): NotionPartialBlock[] {
   const visited = new Set<string>();
   const build = (parent: string | null): NotionPartialBlock[] =>
     (childrenOf.get(parent) || [])
-      .filter((b) => !visited.has(b.id) && (visited.add(b.id), true))
-      .map((b) => toBn(b, build(b.id)));
+      .filter((b) => {
+        if (!b.id) return true;
+        if (visited.has(b.id)) return false;
+        visited.add(b.id);
+        return true;
+      })
+      .map((b) => toBn(b, b.id ? build(b.id) : []));
   const doc = build(null);
+  // Rescue any cyclic subtrees onto root so no content is silently dropped.
+  for (const b of sorted) {
+    if (b.id && !visited.has(b.id)) {
+      visited.add(b.id);
+      doc.push(toBn(b, build(b.id)));
+    }
+  }
   return doc.length > 0 ? doc : [{ type: 'paragraph', children: [] } as NotionPartialBlock];
 }
 

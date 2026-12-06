@@ -180,3 +180,106 @@ test('image previewWidth and toggleable heading props survive BlockNote round-tr
   assert.equal(back[1].props.previewWidth, 420);
   assert.equal(back[1].props.align, 'center');
 });
+
+test('AI-authored markdown with bold/italic/strike/link around code and malformed props always produces valid BlockNote initialContent', async () => {
+  const { Window } = await import('happy-dom');
+  const dom = new Window({ url: 'https://mynotion.test' });
+  const prev = new Map<string, PropertyDescriptor | undefined>();
+  const keys = ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'SVGElement', 'DOMParser', 'MutationObserver', 'getComputedStyle'];
+  for (const key of keys) {
+    prev.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, {
+      value: key === 'window' ? dom : (dom as unknown as Record<string, unknown>)[key],
+      configurable: true,
+    });
+  }
+  try {
+    const { BlockNoteEditor } = await import('@blocknote/core');
+    const { notionSchema } = await import('./schema');
+    const { createSpecContext, normalizeBlockSpecs } = await import('../../server/ai/blockSpecs');
+    const now = new Date().toISOString();
+    let seq = 1;
+    const ctx = createSpecContext(() => `norm-${seq++}`);
+    const normalizedFromAi = normalizeBlockSpecs(ctx, [
+      { type: 'heading_2', content: '**`API`** 整理概览' },
+      { type: 'paragraph', content: '执行 **`npm run build`**，详见 [`package.json`](https://example.com/pkg) 与 ~~`old()`~~ / *`iter`*。' },
+      { type: 'table', content: '| 项 | 命令 |\n| --- | --- |\n| 构建 | **`vite build`** |\n| 文档 | [`README.md`](https://example.com) |' },
+      { type: 'table', props: { rows: [{ col1: 123, col2: null }] } },
+      { type: 'code', content: 'echo ok', props: { language: 42 } },
+    ]);
+
+    const blocks: Block[] = [
+      ...normalizedFromAi.map((b, idx) => ({
+        id: b.id || `ai-${idx}`,
+        pageId: 'p1',
+        parentBlockId: b.parentBlockId ?? null,
+        orderKey: (idx + 1) * 1000,
+        type: b.type,
+        content: b.content,
+        props: b.props || {},
+        updatedAt: now,
+      })),
+      // Also test corrupted legacy/remote blocks directly through blocksToBlockNote:
+      {
+        id: 'corrupt-rich',
+        pageId: 'p1',
+        parentBlockId: null,
+        orderKey: 9000,
+        type: 'paragraph',
+        content: 'hi',
+        props: {
+          rich: [
+            null,
+            { type: 'unknown' },
+            { type: 'text', text: 'hi', styles: { bold: true, code: true, bogus: 'x' } },
+            { type: 'link', href: 'https://example.com', content: [{ type: 'text', text: 'docs', styles: { code: true, bold: true } }] },
+          ],
+          richSrc: 'hi',
+        } as unknown as Block['props'],
+        updatedAt: now,
+      },
+      {
+        id: 'corrupt-table',
+        pageId: 'p1',
+        parentBlockId: null,
+        orderKey: 10000,
+        type: 'table',
+        content: '',
+        props: { rows: 'not-an-array' } as unknown as Block['props'],
+        updatedAt: now,
+      },
+      {
+        id: 'cycle-a',
+        pageId: 'p1',
+        parentBlockId: 'cycle-b',
+        orderKey: 11000,
+        type: 'paragraph',
+        content: 'A',
+        props: null as unknown as Block['props'],
+        updatedAt: now,
+      },
+      {
+        id: 'cycle-b',
+        pageId: 'p1',
+        parentBlockId: 'cycle-a',
+        orderKey: 12000,
+        type: 'paragraph',
+        content: 'B',
+        props: {},
+        updatedAt: now,
+      },
+    ];
+
+    const initialContent = blocksToBlockNote(blocks);
+    const editor = BlockNoteEditor.create({ schema: notionSchema, initialContent });
+    assert.ok(editor.document.length >= 6, 'all blocks including rescued cyclic nodes should mount cleanly');
+  } finally {
+    await dom.happyDOM.cancelAsync();
+    for (const key of keys) {
+      const desc = prev.get(key);
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  }
+});
+

@@ -163,17 +163,24 @@ export class AgentOrchestrator {
     return { runId: run.runId, requestId: run.requestId, threadId: run.threadId, userMessageId: run.userMessageId, assistantMessageId: run.assistantMessageId };
   }
 
+  /** Immediately dispatches any queued runs up to MAX_CONCURRENT_RUNS without waiting for earlier runs. */
+  pumpQueued(): void {
+    const available = MAX_CONCURRENT_RUNS - this.running.size;
+    if (available <= 0) return;
+    const queued = this.store
+      .listRuns()
+      .filter((run) => run.state === 'queued' && !this.running.has(run.runId))
+      .slice(0, available);
+    for (const snapshot of queued) {
+      const job = this.execute(this.liveRun(snapshot)).finally(() => this.running.delete(snapshot.runId));
+      this.running.set(snapshot.runId, job);
+    }
+  }
+
   /** Safe to call repeatedly (e.g. from every scheduleWork): already-running jobs are shared. */
   async processQueue(): Promise<void> {
     while (true) {
-      const available = MAX_CONCURRENT_RUNS - this.running.size;
-      const queued = available > 0
-        ? this.store.listRuns().filter((run) => run.state === 'queued' && !this.running.has(run.runId)).slice(0, available)
-        : [];
-      for (const snapshot of queued) {
-        const job = this.execute(this.liveRun(snapshot)).finally(() => this.running.delete(snapshot.runId));
-        this.running.set(snapshot.runId, job);
-      }
+      this.pumpQueued();
       if (!this.running.size) return;
       await Promise.race(this.running.values());
     }
@@ -606,6 +613,7 @@ export class AgentOrchestrator {
   }
 
   hasQueued(): boolean { return this.store.listRuns().some((run) => run.state === 'queued'); }
+  hasActive(): boolean { return this.running.size > 0 || this.store.listRuns().some(active); }
 
   subscribe(runId: string, after: number, listener: (event: AgentRunEvent) => void): () => void {
     const snapshot = this.getRun(runId);

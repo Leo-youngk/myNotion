@@ -44,6 +44,56 @@ export function hasBlockMarkdown(text: string): boolean {
   return text.split('\n').some((line) => BLOCK_MARKER_LINE.test(line));
 }
 
+const VALID_ALIGNS = new Set(['left', 'center', 'right']);
+
+function normalizeTableRowsInput(rawRows: unknown): string[][] | undefined {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) return undefined;
+  const rows: string[][] = [];
+  for (const row of rawRows) {
+    if (Array.isArray(row)) {
+      rows.push(row.map((cell) => (typeof cell === 'string' ? cell : cell == null ? '' : String(cell))));
+    } else if (typeof row === 'string') {
+      const cells = row.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim());
+      if (cells.length > 0) rows.push(cells);
+    } else if (row && typeof row === 'object') {
+      const obj = row as Record<string, unknown>;
+      if (Array.isArray(obj.cells)) {
+        rows.push(obj.cells.map((cell) => (typeof cell === 'string' ? cell : cell == null ? '' : String(cell))));
+      } else {
+        const vals = Object.values(obj).map((v) => (typeof v === 'string' ? v : v == null ? '' : String(v)));
+        if (vals.length > 0) rows.push(vals);
+      }
+    }
+  }
+  if (!rows.length) return undefined;
+  const width = Math.max(1, ...rows.map((r) => r.length));
+  return rows.map((r) => Array.from({ length: width }, (_, i) => r[i] ?? ''));
+}
+
+function sanitizeProps(raw: BlockProps): BlockProps {
+  const out: BlockProps = {};
+  if (typeof raw.checked === 'boolean') out.checked = raw.checked;
+  if (typeof raw.collapsed === 'boolean') out.collapsed = raw.collapsed;
+  if (typeof raw.isToggleable === 'boolean') out.isToggleable = raw.isToggleable;
+  if (typeof raw.language === 'string' && raw.language.trim()) out.language = raw.language.trim();
+  if (typeof raw.icon === 'string' && raw.icon.trim()) out.icon = raw.icon.trim();
+  if (typeof raw.details === 'string') out.details = raw.details;
+  if (typeof raw.url === 'string') out.url = raw.url;
+  if (typeof raw.caption === 'string') out.caption = raw.caption;
+  if (typeof raw.fileName === 'string') out.fileName = raw.fileName;
+  if (typeof raw.mimeType === 'string') out.mimeType = raw.mimeType;
+  if (typeof raw.attachmentId === 'string') out.attachmentId = raw.attachmentId;
+  if (typeof raw.fileSize === 'number' && Number.isFinite(raw.fileSize)) out.fileSize = raw.fileSize;
+  if (typeof raw.previewWidth === 'number' && Number.isFinite(raw.previewWidth) && raw.previewWidth > 0) out.previewWidth = raw.previewWidth;
+  if (typeof raw.targetPageId === 'string') out.targetPageId = raw.targetPageId;
+  if (typeof raw.textColor === 'string' && raw.textColor.trim()) out.textColor = raw.textColor.trim();
+  if (typeof raw.backgroundColor === 'string' && raw.backgroundColor.trim()) out.backgroundColor = raw.backgroundColor.trim();
+  if (typeof raw.align === 'string' && VALID_ALIGNS.has(raw.align)) out.align = raw.align as BlockProps['align'];
+  const rows = normalizeTableRowsInput(raw.rows);
+  if (rows) out.rows = rows;
+  return out;
+}
+
 export function parseBlockProps(input: Arguments): BlockProps {
   let source: unknown = input.props;
   if (typeof input.props_json === 'string' && input.props_json.trim()) {
@@ -51,7 +101,7 @@ export function parseBlockProps(input: Arguments): BlockProps {
   }
   if (source === undefined || source === null) return {};
   if (typeof source !== 'object' || Array.isArray(source)) throw new Error('内容块属性无效');
-  return { ...(source as BlockProps) };
+  return sanitizeProps(source as BlockProps);
 }
 
 /** Removes a leading Markdown marker that duplicates the block type (e.g. heading_2 "## 标题", bullet "- 项"). */
@@ -129,6 +179,14 @@ export function normalizeBlockSpec(ctx: SpecContext, input: unknown, parentId: s
   const out: BlockInput[] = [];
   let childParent = id;
   if (TEXT_TYPES.has(type)) content = stripRedundantMarker(type, content, props);
+
+  if (type === 'table' && !props.rows && content.trim()) {
+    const parsedTable = parseMarkdownToBlocks(content, () => ctx.newId(), { extractTitle: false }).blocks.find((b) => b.type === 'table');
+    if (parsedTable?.props.rows?.length) {
+      props.rows = parsedTable.props.rows;
+      content = '';
+    }
+  }
 
   if (type === 'paragraph' && (content.includes('\n') || hasBlockMarkdown(content))) {
     const expanded = expandMarkdown(ctx, content, parent);

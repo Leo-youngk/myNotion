@@ -54,11 +54,11 @@ export class ApiError extends Error {
 
 async function requestJson<T>(
   url: string,
-  init?: RequestInit & { timeoutMs?: number; notModified?: T; onEtag?: (etag: string | null) => void }
+  init?: RequestInit & { timeoutMs?: number; notModified?: T; onEtag?: (etag: string | null) => void; maxAttempts?: number }
 ): Promise<T> {
-  const { timeoutMs = 15000, signal: externalSignal, notModified, onEtag, ...rest } = init || {};
+  const { timeoutMs = 15000, signal: externalSignal, notModified, onEtag, maxAttempts: customAttempts, ...rest } = init || {};
   const method = (rest.method || 'GET').toUpperCase();
-  const maxAttempts = method === 'GET' ? 2 : 1;
+  const maxAttempts = customAttempts ?? (method === 'GET' ? 2 : 1);
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const controller = new AbortController();
@@ -299,14 +299,18 @@ export const api = {
     regenerateOf?: string;
     /** 'choice' marks a tapped choice card; such runs always ask before destructive actions. */
     origin?: AiRunOrigin;
-  }) =>
-    requestJson<{ runId: string; threadId: string; userMessageId: string; assistantMessageId: string }>(
+  }) => {
+    const body = JSON.stringify(payload);
+    return requestJson<{ runId: string; threadId: string; userMessageId: string; assistantMessageId: string }>(
       '/api/ai/runs',
       {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body,
+        keepalive: body.length < 56_000,
+        maxAttempts: 2,
       }
-    ),
+    );
+  },
 
   getRun: (runId: string) =>
     requestJson<{ run: AiRunSnapshot }>(`/api/ai/runs/${encodeURIComponent(runId)}`, { timeoutMs: 8000 }),
@@ -420,53 +424,98 @@ export function subscribeRunEvents(
 ): () => void {
   let finished = false;
   let probing = false;
+  let pausedForHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
   let lastSeq = initialAfterSeq;
   let retries = 0;
   let es: EventSource | null = null;
   let retryTimer: number | null = null;
+  let watchdogTimer: number | null = null;
+  let lastActivityAt = Date.now();
 
-  const scheduleRetry = () => {
-    if (finished || retryTimer !== null) return;
-    if (retries === 0) onError?.(new Error('连接中断，正在重新订阅任务'));
-    const delayMs = Math.min(15_000, 400 * 2 ** retries);
+  const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+  const clearTimers = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (watchdogTimer !== null) {
+      window.clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
+  const closeSocket = () => {
+    if (es) {
+      es.close();
+      es = null;
+    }
+  };
+
+  const scheduleRetry = (immediate = false) => {
+    if (finished || retryTimer !== null || isHidden()) return;
+    if (retries >= 3) onError?.(new Error('连接中断，正在重新订阅任务'));
+    const delayMs = immediate ? 150 : Math.min(10_000, 350 * 2 ** retries);
     retries = Math.min(retries + 1, 6);
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
+      if (finished || isHidden()) return;
       connect();
     }, delayMs);
   };
 
-  const probeAndRecover = () => {
-    if (finished || probing) return;
+  const emitSnapshotFromRun = (run: AiRunSnapshot) => {
+    const seq = Math.max(lastSeq, run.seq || 0);
+    lastSeq = seq;
+    onEvent({
+      type: 'snapshot',
+      seq,
+      runId: run.runId,
+      threadId: run.threadId,
+      messageId: run.assistantMessageId,
+      timestamp: run.updatedAt || new Date().toISOString(),
+      state: run.state,
+      run,
+      error: run.error,
+    });
+  };
+
+  const probeAndRecover = (connectImmediatelyOnActive = false) => {
+    if (finished || probing || isHidden()) return;
     probing = true;
     void api
       .getRun(runId)
       .then(({ run }) => {
         probing = false;
         if (finished) return;
+        retries = 0;
+        lastActivityAt = Date.now();
         if (run.state !== 'queued' && run.state !== 'running') {
           finished = true;
-          es?.close();
-          es = null;
-          onEvent({
-            type: 'snapshot',
-            seq: lastSeq + 1,
-            runId: run.runId,
-            threadId: run.threadId,
-            timestamp: run.updatedAt || new Date().toISOString(),
-            run,
-          });
+          clearTimers();
+          closeSocket();
+          emitSnapshotFromRun(run);
           return;
         }
-        scheduleRetry();
+        // Deliver latest server progress immediately upon foreground resume before SSE handshakes.
+        emitSnapshotFromRun(run);
+        if (isHidden()) {
+          pausedForHidden = true;
+          return;
+        }
+        if (connectImmediatelyOnActive) {
+          connect();
+        } else {
+          scheduleRetry();
+        }
       })
       .catch((err: unknown) => {
         probing = false;
-        if (finished) return;
+        if (finished || isHidden()) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
           finished = true;
-          es?.close();
-          es = null;
+          clearTimers();
+          closeSocket();
           onError?.(err);
           return;
         }
@@ -475,12 +524,27 @@ export function subscribeRunEvents(
   };
 
   const connect = () => {
-    if (finished) return;
+    if (finished || isHidden()) return;
+    closeSocket();
+    lastActivityAt = Date.now();
     const url = `/api/ai/runs/${encodeURIComponent(runId)}/events?afterSeq=${lastSeq}`;
-    es = new EventSource(url);
+    const socket = new EventSource(url);
+    es = socket;
 
-    es.onmessage = (evt) => {
-      if (finished) return;
+    socket.onopen = () => {
+      if (es !== socket || finished) return;
+      lastActivityAt = Date.now();
+      retries = 0;
+    };
+
+    socket.addEventListener('ping', () => {
+      if (es !== socket || finished) return;
+      lastActivityAt = Date.now();
+    });
+
+    socket.onmessage = (evt) => {
+      if (es !== socket || finished) return;
+      lastActivityAt = Date.now();
       let parsed: AgentRunEvent;
       try {
         parsed = JSON.parse(evt.data) as AgentRunEvent;
@@ -497,64 +561,96 @@ export function subscribeRunEvents(
         Boolean(parsed.run && parsed.run.state !== 'queued' && parsed.run.state !== 'running');
       if (isTerminal) {
         finished = true;
-        es?.close();
-        es = null;
+        clearTimers();
+        closeSocket();
       }
       onEvent(parsed);
     };
 
-    es.onerror = () => {
-      if (finished) return;
-      es?.close();
-      es = null;
-      probeAndRecover();
+    socket.onerror = () => {
+      if (es !== socket || finished) return;
+      closeSocket();
+      if (isHidden()) {
+        // App went to background: iOS/mobile browsers suspend sockets; wait silently until visible.
+        pausedForHidden = true;
+        return;
+      }
+      probeAndRecover(false);
     };
   };
 
-  let hiddenAt: number | null = null;
-
-  const reconnectNow = () => {
-    if (finished) return;
+  const syncAndReconnect = () => {
+    if (finished || isHidden()) return;
+    pausedForHidden = false;
     if (retryTimer !== null) {
       window.clearTimeout(retryTimer);
       retryTimer = null;
     }
     retries = 0;
-    es?.close();
-    es = null;
-    connect();
+    closeSocket();
+    probeAndRecover(true);
   };
 
   const onVisibility = () => {
     if (finished) return;
-    if (document.visibilityState === 'hidden') {
-      hiddenAt = Date.now();
+    if (isHidden()) {
+      pausedForHidden = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      closeSocket();
       return;
     }
-    const wasHiddenMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
-    hiddenAt = null;
-    // iOS Safari silently freezes EventSource sockets while backgrounded; reconnect promptly on resume.
-    if (!es || es.readyState === EventSource.CLOSED || wasHiddenMs > 4000) {
-      reconnectNow();
+    // Always re-sync and open a fresh EventSource on every return from background (even brief app switches).
+    syncAndReconnect();
+  };
+
+  const onPageShow = () => {
+    if (finished || isHidden()) return;
+    syncAndReconnect();
+  };
+
+  const onFocus = () => {
+    if (finished || isHidden()) return;
+    if (pausedForHidden || !es || es.readyState !== EventSource.OPEN || Date.now() - lastActivityAt > 20_000) {
+      syncAndReconnect();
     }
   };
 
   const onOnline = () => {
-    if (!finished && (!es || es.readyState !== EventSource.OPEN)) {
-      reconnectNow();
+    if (!finished && !isHidden() && (!es || es.readyState !== EventSource.OPEN)) {
+      syncAndReconnect();
     }
   };
 
+  // Detect half-open silent sockets on mobile networks (server pings every 12 s).
+  watchdogTimer = window.setInterval(() => {
+    if (finished || isHidden() || probing) return;
+    if (!es || es.readyState === EventSource.CLOSED) {
+      if (retryTimer === null) syncAndReconnect();
+      return;
+    }
+    if (Date.now() - lastActivityAt > 30_000) {
+      syncAndReconnect();
+    }
+  }, 10_000);
+
   document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('pageshow', onPageShow);
+  window.addEventListener('focus', onFocus);
   window.addEventListener('online', onOnline);
-  connect();
+  if (!isHidden()) {
+    connect();
+  }
 
   return () => {
     finished = true;
     document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('pageshow', onPageShow);
+    window.removeEventListener('focus', onFocus);
     window.removeEventListener('online', onOnline);
-    if (retryTimer !== null) window.clearTimeout(retryTimer);
-    es?.close();
-    es = null;
+    clearTimers();
+    closeSocket();
   };
 }

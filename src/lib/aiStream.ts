@@ -32,72 +32,169 @@ export interface InlineAiHandlers {
 
 /**
  * Streams an in-editor AI completion from /api/ai/complete (POST + SSE body).
- * Returns an abort function. Deltas are delivered as soon as they arrive.
+ * Survives mobile/desktop app switching by seamlessly reconnecting to
+ * /api/ai/complete/:jobId/events?afterOffset=... when the page returns to the foreground.
+ * Returns an abort function that cancels both the client stream and the server job.
  */
 export function streamInlineAi(payload: InlineAiPayload, handlers: InlineAiHandlers): () => void {
-  const controller = new AbortController();
+  let activeController: AbortController | null = null;
+  let cancelled = false;
   let full = '';
   let finished = false;
+  let jobId: string | null = null;
+  let resumeWaiterCleanup: (() => void) | null = null;
 
-  const run = async () => {
-    let res: Response;
+  const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+  const waitUntilVisible = (): Promise<void> => {
+    if (cancelled || !isHidden()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        cleanup();
+        resolve();
+      };
+      const onVisibility = () => {
+        if (!isHidden()) done();
+      };
+      const cleanup = () => {
+        resumeWaiterCleanup = null;
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('pageshow', done);
+          window.removeEventListener('focus', done);
+          window.removeEventListener('online', done);
+        }
+      };
+      resumeWaiterCleanup = () => {
+        cleanup();
+        resolve();
+      };
+      document.addEventListener('visibilitychange', onVisibility);
+      window.addEventListener('pageshow', done);
+      window.addEventListener('focus', done);
+      window.addEventListener('online', done);
+    });
+  };
+
+  const processChunk = (chunk: string) => {
+    if (cancelled || finished) return;
+    let ev: { type: string; jobId?: string; delta?: string; text?: string; error?: string; modelRef?: string; elapsedMs?: number };
     try {
-      res = await fetch('/api/ai/complete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, timeZone: payload.timeZone ?? deviceTimeZone() }),
-        signal: controller.signal,
-      });
-    } catch (err) {
-      if (!controller.signal.aborted) handlers.onError(err instanceof Error ? err.message : '网络连接失败');
+      ev = JSON.parse(chunk);
+    } catch {
       return;
     }
-    if (!res.ok || !res.body) {
-      const data = await res.json().catch(() => ({}) as { error?: string });
-      if (!controller.signal.aborted) {
-        handlers.onError((data as { error?: string }).error || `请求失败 (${res.status})`);
-      }
-      return;
+    if (cancelled || finished) return;
+    if (ev.type === 'start') {
+      if (ev.jobId) jobId = ev.jobId;
+      handlers.onStart?.(ev.modelRef || '');
+    } else if (ev.type === 'delta' && ev.delta) {
+      full += ev.delta;
+      handlers.onDelta(ev.delta, full);
+    } else if (ev.type === 'done') {
+      finished = true;
+      handlers.onDone(ev.text ?? full, ev.elapsedMs ?? 0);
+    } else if (ev.type === 'error') {
+      finished = true;
+      handlers.onError(ev.error || 'AI 生成失败');
     }
+  };
+
+  const consumeResponse = async (res: Response): Promise<boolean> => {
+    if (!res.body) return false;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const frames = new SseDataDecoder();
-    const processChunk = (chunk: string) => {
-      if (controller.signal.aborted) return;
-      let ev: { type: string; delta?: string; text?: string; error?: string; modelRef?: string; elapsedMs?: number };
-      try {
-        ev = JSON.parse(chunk);
-      } catch {
-        return;
-      }
-      if (controller.signal.aborted) return;
-      if (ev.type === 'start') handlers.onStart?.(ev.modelRef || '');
-      else if (ev.type === 'delta' && ev.delta) {
-        full += ev.delta;
-        handlers.onDelta(ev.delta, full);
-      } else if (ev.type === 'done') {
-        finished = true;
-        handlers.onDone(ev.text ?? full, ev.elapsedMs ?? 0);
-      } else if (ev.type === 'error') {
-        finished = true;
-        handlers.onError(ev.error || 'AI 生成失败');
-      }
-    };
     try {
       while (true) {
         const { value, done } = await reader.read();
-        if (controller.signal.aborted) break;
-        for (const payload of frames.push(decoder.decode(value, { stream: !done }), done)) {
-          if (!finished) processChunk(payload);
+        if (cancelled) break;
+        for (const frame of frames.push(decoder.decode(value, { stream: !done }), done)) {
+          if (!finished) processChunk(frame);
         }
         if (done || finished) break;
       }
-      if (!finished && !controller.signal.aborted) handlers.onError('模型流提前中断，已保留收到的文本');
+      return finished;
+    } finally {
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  };
+
+  const run = async () => {
+    const startRequest = async () => {
+      activeController = new AbortController();
+      const body = JSON.stringify({ ...payload, timeZone: payload.timeZone ?? deviceTimeZone() });
+      return fetch('/api/ai/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: activeController.signal,
+      });
+    };
+
+    try {
+      const res = await startRequest();
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => ({}) as { error?: string });
+        if (!cancelled) {
+          handlers.onError((data as { error?: string }).error || `请求失败 (${res.status})`);
+        }
+        return;
+      }
+      await consumeResponse(res);
     } catch (err) {
-      if (!controller.signal.aborted) handlers.onError(err instanceof Error ? err.message : '流式连接中断');
-    } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+      if (cancelled) return;
+      if (!jobId) {
+        handlers.onError(err instanceof Error ? err.message : '网络连接失败');
+        return;
+      }
+    }
+
+    // If the stream dropped (e.g., iOS switched to another app), resume from the server-side job buffer.
+    let attempt = 0;
+    while (!finished && !cancelled && jobId && attempt < 6) {
+      if (isHidden()) {
+        await waitUntilVisible();
+        if (cancelled || finished) return;
+      } else if (attempt > 0) {
+        await new Promise((r) => window.setTimeout(r, Math.min(4000, 350 * 2 ** (attempt - 1))));
+        if (cancelled || finished) return;
+      }
+      attempt += 1;
+      activeController = new AbortController();
+      try {
+        const res = await fetch(
+          `/api/ai/complete/${encodeURIComponent(jobId)}/events?afterOffset=${full.length}`,
+          { signal: activeController.signal }
+        );
+        if (res.status === 404 || res.status === 401) {
+          const data = await res.json().catch(() => ({}) as { error?: string });
+          if (!cancelled) handlers.onError((data as { error?: string }).error || '模型流提前中断，已保留收到的文本');
+          return;
+        }
+        if (!res.ok || !res.body) continue;
+        await consumeResponse(res);
+      } catch {
+        // Retry once back in foreground / online.
+      }
+    }
+
+    if (!finished && !cancelled) {
+      handlers.onError('模型流提前中断，已保留收到的文本');
+    }
   };
 
   void run();
-  return () => controller.abort();
+  return () => {
+    cancelled = true;
+    resumeWaiterCleanup?.();
+    activeController?.abort();
+    if (jobId && !finished) {
+      void fetch(`/api/ai/complete/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        keepalive: true,
+      }).catch(() => {});
+    }
+  };
 }

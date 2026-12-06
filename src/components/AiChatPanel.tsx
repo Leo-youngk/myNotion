@@ -1,5 +1,6 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowUp,
   AtSign,
   Check,
@@ -37,7 +38,7 @@ import type {
   ToolReceipt,
   YoutubeTranscriptImportResult,
 } from '../types/workspace';
-import { api, subscribeRunEvents } from '../lib/api';
+import { api, ApiError, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
 import { offlineStore } from '../lib/offlineStore';
 import { registerUpdatePreparation } from '../lib/pwaUpdates';
@@ -426,6 +427,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const isComposingRef = useRef(false);
   const sendingRef = useRef(false);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
   const activeThreadIdRef = useRef<string | null>(threadId);
   /** Thread + reloadNonce the sync effect last loaded (or handleSend minted); null so the first run always loads. */
   const syncedThreadIdRef = useRef<string | null>(null);
@@ -445,11 +447,45 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const composerSurfaceRef = useRef<HTMLDivElement | null>(null);
-  const [hasUnseenReply, setHasUnseenReply] = useState(false);
+  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const jumpingToLatest = useRef(false);
+  const needsInitialBottomScrollRef = useRef<boolean>(Boolean(threadId));
+  const initialFetchSettledRef = useRef<boolean>(!threadId);
+  const userInteractedScrollRef = useRef(false);
+  const scrollToBottomOnSendRef = useRef(false);
+  const initialScrollRafRef = useRef<number | null>(null);
   const messageScrollRef = useRef<HTMLElement | null>(null);
+  const messageListRef = useRef<HTMLDivElement | null>(null);
   const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number; anchor?: { id: string; offset: number } } | null>(null);
   const modalPullActiveRef = useRef(false);
+
+  const syncScrollState = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= 24) {
+      jumpingToLatest.current = false;
+      setIsAwayFromBottom(false);
+      return;
+    }
+    if (!jumpingToLatest.current && distanceFromBottom > 64) {
+      setIsAwayFromBottom(true);
+    }
+  }, []);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'instant') => {
+    const el = messageScrollRef.current;
+    if (!el) return;
+    if (behavior === 'smooth') {
+      const reducedMotion =
+        typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      jumpingToLatest.current = !reducedMotion;
+      el.scrollTo({ top: el.scrollHeight, behavior: reducedMotion ? 'instant' : 'smooth' });
+    } else {
+      jumpingToLatest.current = false;
+      el.scrollTop = el.scrollHeight;
+    }
+    setIsAwayFromBottom(false);
+  }, []);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const headerTouchStartY = useRef<number | null>(null);
@@ -590,13 +626,20 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
     unsubscribeRef.current?.();
     unsubscribeRef.current = null;
+    activeRunIdRef.current = null;
     if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
     deltaRafRef.current = null;
     deltaBufferRef.current = null;
+    if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
+    initialScrollRafRef.current = null;
     pendingRequest.current = null;
     pendingPrependScrollRef.current = null;
-    setHasUnseenReply(false);
+    setIsAwayFromBottom(false);
     jumpingToLatest.current = false;
+    needsInitialBottomScrollRef.current = Boolean(threadId);
+    initialFetchSettledRef.current = !threadId;
+    userInteractedScrollRef.current = false;
+    scrollToBottomOnSendRef.current = false;
     modalPullActiveRef.current = false;
     draftTouched.current = false;
     setLatestRun(null);
@@ -631,6 +674,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (memCached) {
       applyLoadedThread(memCached, false);
       setLoadingThread(false);
+      if (memCached.latestRun && (memCached.latestRun.state === 'queued' || memCached.latestRun.state === 'running')) {
+        applyRun(memCached.latestRun, false);
+        connectRun(memCached.latestRun.runId);
+      }
     } else {
       setMessages([]);
       setLoadingThread(true);
@@ -665,12 +712,32 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }
         if (cancelled || !run) return;
         applyRun(run, false);
-        if (run.state === 'queued' || run.state === 'running') connectRun(run.runId);
+        if (run.state === 'queued' || run.state === 'running') {
+          if (activeRunIdRef.current !== run.runId || !unsubscribeRef.current) {
+            connectRun(run.runId);
+          }
+        }
       } catch (err) {
         if (cancelled) return;
         setLoadingThread(false);
         if (!hasLocal) {
           setLoadThreadError(err instanceof Error ? err.message : '加载对话记录失败，请检查网络连接');
+        }
+      } finally {
+        if (!cancelled) {
+          initialFetchSettledRef.current = true;
+          if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current) {
+            if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
+            initialScrollRafRef.current = window.requestAnimationFrame(() => {
+              initialScrollRafRef.current = null;
+              if (!userInteractedScrollRef.current) {
+                scrollToBottom('instant');
+              }
+              needsInitialBottomScrollRef.current = false;
+            });
+          } else {
+            needsInitialBottomScrollRef.current = false;
+          }
         }
       }
     };
@@ -723,19 +790,26 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const panel = chatPanelRef.current;
     const dock = composerDockRef.current;
     const feed = messageScrollRef.current;
+    const list = messageListRef.current;
     if (!panel || !dock || !feed || isBlankLayout) return;
     const update = () => {
       const height = `${dock.offsetHeight}px`;
       if (panel.style.getPropertyValue('--chat-dock-height') !== height) {
         panel.style.setProperty('--chat-dock-height', height);
       }
+      if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current && !pendingPrependScrollRef.current) {
+        feed.scrollTop = feed.scrollHeight;
+      } else {
+        syncScrollState(feed);
+      }
     };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(dock, { box: 'border-box' });
     observer.observe(feed, { box: 'border-box' });
+    if (list) observer.observe(list, { box: 'border-box' });
     return () => observer.disconnect();
-  }, [hasMessageList, isBlankLayout]);
+  }, [hasMessageList, isBlankLayout, syncScrollState]);
 
   useEffect(() => {
     mounted.current = true;
@@ -751,6 +825,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       }
       unsubscribeRef.current?.();
       if (deltaRafRef.current !== null) window.cancelAnimationFrame(deltaRafRef.current);
+      if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
     };
   }, []);
 
@@ -1037,6 +1112,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setLatestRun(run);
     const inProgress = run.state === 'queued' || run.state === 'running';
     if (inProgress) presentedLiveIds.current.add(run.assistantMessageId);
+    activeRunIdRef.current = inProgress ? run.runId : null;
+    if (!inProgress) unsubscribeRef.current = null;
     setActiveRunId(inProgress ? run.runId : null);
     setIsStreaming(inProgress);
     setErrorBanner(null);
@@ -1079,10 +1156,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const connectRun = useStableCallback((runId: string) => {
     unsubscribeRef.current?.();
+    activeRunIdRef.current = runId;
     setActiveRunId(runId);
     setIsStreaming(true);
     setThinking(undefined);
     unsubscribeRef.current = subscribeRunEvents(runId, 0, (event) => {
+      setErrorBanner(null);
       if (event.type === 'delta' && event.delta && event.messageId) {
         setThinking(undefined);
         queueDelta(event.messageId, event.delta);
@@ -1112,11 +1191,45 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           return updated;
         });
         presentReceipt(receipt, true);
-      } else if (event.type === 'status') {
-        setErrorBanner(null);
       }
     }, (error) => setErrorBanner(friendlyRunError(error.message)));
   });
+
+  // When returning from another app, re-check the thread's latest run if no SSE subscription is active
+  // (e.g., if the user switched away during initial load or before connectRun attached).
+  const resyncThreadOnForeground = useStableCallback(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const tid = activeThreadIdRef.current;
+    if (!tid || unsubscribeRef.current || sendingRef.current) return;
+    const epoch = threadEpochRef.current;
+    void api.getThreadRun(tid).then(({ run }) => {
+      if (!mounted.current || threadEpochRef.current !== epoch || !run) return;
+      const inProgress = run.state === 'queued' || run.state === 'running';
+      if (inProgress) {
+        applyRun(run, false);
+        if (activeRunIdRef.current !== run.runId || !unsubscribeRef.current) {
+          connectRun(run.runId);
+        }
+        return;
+      }
+      const existing = messagesRef.current.find((m) => m.id === run.assistantMessageId);
+      if (!existing || existing.status === 'streaming' || existing.content.length < run.text.length) {
+        applyRun(run, false);
+      }
+    }).catch(() => {});
+  });
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') resyncThreadOnForeground();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('pageshow', resyncThreadOnForeground);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('pageshow', resyncThreadOnForeground);
+    };
+  }, [resyncThreadOnForeground]);
 
   const handleSend = async (
     retryPrompt?: string,
@@ -1168,6 +1281,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       presentedLiveIds.current.add(assistantId);
       const now = new Date().toISOString();
       captureComposerPlacement();
+      scrollToBottomOnSendRef.current = true;
+      userInteractedScrollRef.current = true;
+      needsInitialBottomScrollRef.current = false;
       setIsStreaming(true);
       setMessages((items) => [
         // Regenerate replaces the old reply in place: hide it and reuse its question.
@@ -1178,7 +1294,31 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         { id: assistantId, threadId: activeThreadId || 'pending', role: 'assistant', content: '', status: 'streaming', modelRef, toolReceipts: [], createdAt: now },
       ]);
 
-      const started = await api.startAiRun({ ...payload, requestId });
+      let started: { runId: string; threadId: string; userMessageId: string; assistantMessageId: string };
+      try {
+        started = await api.startAiRun({ ...payload, requestId });
+      } catch (firstError) {
+        // If iOS suspended the app mid-send, wait for foreground and re-submit the same idempotent requestId.
+        const isTransient = !(firstError instanceof ApiError);
+        if (!isTransient) throw firstError;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              document.removeEventListener('visibilitychange', onVis);
+              window.removeEventListener('pageshow', finish);
+              resolve();
+            };
+            const onVis = () => {
+              if (document.visibilityState === 'visible') finish();
+            };
+            document.addEventListener('visibilitychange', onVis);
+            window.addEventListener('pageshow', finish);
+          });
+        } else {
+          await new Promise((r) => window.setTimeout(r, 350));
+        }
+        started = await api.startAiRun({ ...payload, requestId });
+      }
       // A background run still needs to appear in history if navigation unmounted this panel.
       onWorkspaceMutated();
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
@@ -1207,6 +1347,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     } catch (error) {
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       setIsStreaming(false);
+      activeRunIdRef.current = null;
       setActiveRunId(null);
       setErrorBanner(friendlyRunError(error instanceof Error ? error.message : '发送失败'));
       setMessages((items) => items
@@ -1391,9 +1532,39 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const captureComposerPlacement = useComposerPlacement(composerSurfaceRef, isBlank, isKeyboardOpen);
 
+  const lastVisibleMessageId = visibleMessages[visibleMessages.length - 1]?.id ?? null;
+
+  // Default to the bottom when entering or switching to a thread, and after sending a new message.
+  useLayoutEffect(() => {
+    const el = messageScrollRef.current;
+    if (!el || visibleMessages.length === 0 || pendingPrependScrollRef.current) return;
+    if (scrollToBottomOnSendRef.current) {
+      scrollToBottomOnSendRef.current = false;
+      scrollToBottom('instant');
+      return;
+    }
+    if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current) {
+      scrollToBottom('instant');
+      if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
+      initialScrollRafRef.current = window.requestAnimationFrame(() => {
+        initialScrollRafRef.current = null;
+        if (!userInteractedScrollRef.current) {
+          scrollToBottom('instant');
+        }
+        if (initialFetchSettledRef.current) {
+          needsInitialBottomScrollRef.current = false;
+        }
+      });
+      return;
+    }
+    syncScrollState(el);
+  }, [activeThreadId, reloadNonce, visibleMessages.length, lastVisibleMessageId, scrollToBottom, syncScrollState]);
+
   useEffect(() => {
     const el = messageScrollRef.current;
-    if (!jumpingToLatest.current && streamingMsg?.content && el && el.scrollHeight - el.scrollTop - el.clientHeight > 80) setHasUnseenReply(true);
+    if (!jumpingToLatest.current && streamingMsg?.content && el && el.scrollHeight - el.scrollTop - el.clientHeight > 64) {
+      setIsAwayFromBottom(true);
+    }
   }, [streamingMsg?.content]);
 
   return (
@@ -1524,8 +1695,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ref={messageScrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          if (el.scrollHeight - el.scrollTop - el.clientHeight < 24) { jumpingToLatest.current = false; setHasUnseenReply(false); }
-          if (el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
+          syncScrollState(el);
+          if (!needsInitialBottomScrollRef.current && el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
             loadOlderMessages();
           }
         }}
@@ -1539,6 +1710,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
         onTouchMove={(e) => {
+          userInteractedScrollRef.current = true;
+          needsInitialBottomScrollRef.current = false;
           if (modalPullHandlers && modalPullActiveRef.current) {
             modalPullHandlers.onTouchMove(e);
           }
@@ -1555,8 +1728,19 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             modalPullHandlers?.onTouchCancel(e);
           }
         }}
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget) {
+            jumpingToLatest.current = false;
+            userInteractedScrollRef.current = true;
+            needsInitialBottomScrollRef.current = false;
+          }
+        }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
-        onWheel={() => { jumpingToLatest.current = false; }}
+        onWheel={() => {
+          jumpingToLatest.current = false;
+          userInteractedScrollRef.current = true;
+          needsInitialBottomScrollRef.current = false;
+        }}
         style={{
           overflowAnchor: 'none',
           paddingTop: compact ? '62px' : 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
@@ -1593,7 +1777,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           /* Pure serene whitespace when empty; the centered Muse avatar + composer stage floats cleanly above */
           <div className="flex-1" aria-hidden="true" />
         ) : (
-          <div className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
+          <div ref={messageListRef} className="max-w-[720px] w-full mx-auto space-y-5 pb-4">
             {messageWindow.hiddenCount > 0 && (
               <div className="flex justify-center pt-1">
                 <button
@@ -1687,17 +1871,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       )}
 
       {/* Adaptive Composer: Muse-style centered stage (avatar directly above composer) when blank; floating bottom dock once conversation starts */}
-      {hasUnseenReply && !isBlank && (
-        <button type="button" aria-label="查看最新回复"
+      {isAwayFromBottom && !isBlank && hasMessageList && (
+        <button
+          type="button"
+          data-scroll-to-bottom=""
+          aria-label="回到底部"
+          title="回到底部"
           onClick={() => {
-            const el = messageScrollRef.current;
-            jumpingToLatest.current = true;
-            el?.scrollTo({ top: el.scrollHeight, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
-            setHasUnseenReply(false);
+            userInteractedScrollRef.current = true;
+            needsInitialBottomScrollRef.current = false;
+            scrollToBottom('smooth');
           }}
-          style={{ bottom: 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 12px)' }}
-          className="absolute z-30 left-1/2 -translate-x-1/2 rounded-full border border-black/[0.08] dark:border-white/[0.1] bg-white dark:bg-[#282826] shadow-sm px-3 py-1.5 flex items-center gap-1 text-[12px] text-[#787774] dark:text-[#ABA9A4]">
-          新回复 <ChevronDown className="w-3.5 h-3.5" />
+          style={{
+            bottom: errorBanner
+              ? 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 56px)'
+              : 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 12px)',
+          }}
+          className="notion-press absolute z-30 left-1/2 -translate-x-1/2 w-9 h-9 rounded-full border border-black/[0.08] dark:border-white/[0.12] bg-white/92 dark:bg-[#282826]/92 backdrop-blur-md shadow-[0_4px_16px_rgba(0,0,0,0.08)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.32)] flex items-center justify-center transition-colors hover:bg-white dark:hover:bg-[#323230] text-[#37352F] dark:text-[#EBEBEB]"
+        >
+          <ArrowDown className="w-4 h-4" strokeWidth={2.1} />
         </button>
       )}
       <div

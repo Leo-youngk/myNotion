@@ -62,6 +62,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   private attachments!: AttachmentService;
   private alarmActive = false;
   private backgroundWork: Promise<void> | null = null;
+  private inlineJobs = new Set<Promise<unknown>>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -83,20 +84,45 @@ export class WorkspaceDO extends DurableObject<Env> {
       this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments);
       this.app = createApiApp({
         store, orchestrator: this.orchestrator, providers, attachments: this.attachments, blobs, accessCode,
-        requireAuthentication: true, scheduleWork: () => this.scheduleWork(),
+        requireAuthentication: true,
+        scheduleWork: () => this.scheduleWork(),
+        keepAlive: (promise) => this.trackInlineJob(promise),
       });
-      if (this.attachments.hasPending() || this.orchestrator.hasQueued()) await this.scheduleWork();
+      if (this.attachments.hasPending() || this.orchestrator.hasActive()) await this.scheduleWork();
     });
   }
 
+  private hasBackgroundWork(): boolean {
+    return this.attachments.hasPending() || this.orchestrator.hasActive() || this.inlineJobs.size > 0;
+  }
+
+  private trackInlineJob(promise: Promise<unknown>): void {
+    const tracked = promise.catch(() => {}).finally(() => {
+      this.inlineJobs.delete(tracked);
+    });
+    this.inlineJobs.add(tracked);
+    this.ctx.waitUntil(tracked);
+    void this.scheduleWork();
+  }
+
   private async scheduleWork(): Promise<void> {
-    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 1000);
-    if (this.backgroundWork) return;
+    if (!this.alarmActive && (await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
+    }
+    if (this.backgroundWork) {
+      // Immediately start newly queued runs on other threads without waiting for an earlier run.
+      this.orchestrator.pumpQueued();
+      return;
+    }
     // Yield once so preparing a long AI history does not run inline with the create-run response.
     const work = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
       if (this.orchestrator.hasQueued()) console.info('ai_schedule', JSON.stringify({ phase: 'pump_started' }));
-      while (this.attachments.hasPending() || this.orchestrator.hasQueued()) {
-        await Promise.all([this.orchestrator.processQueue(), this.attachments.process()]);
+      while (this.hasBackgroundWork()) {
+        await Promise.all([
+          this.orchestrator.processQueue(),
+          this.attachments.process(),
+          this.inlineJobs.size > 0 ? Promise.allSettled([...this.inlineJobs]) : Promise.resolve(),
+        ]);
         await this.ctx.storage.sync();
       }
     }).catch((error) => console.error('ai_schedule', JSON.stringify({ phase: 'pump_failed', errorName: error instanceof Error ? error.name : 'Error' })))
@@ -108,13 +134,20 @@ export class WorkspaceDO extends DurableObject<Env> {
   async alarm(): Promise<void> {
     this.alarmActive = true;
     try {
-      if (this.backgroundWork) await this.backgroundWork;
-      else await Promise.allSettled([this.orchestrator.processQueue(), this.attachments.process()]);
+      if (this.backgroundWork) {
+        await this.backgroundWork;
+      } else {
+        await Promise.allSettled([
+          this.orchestrator.processQueue(),
+          this.attachments.process(),
+          this.inlineJobs.size > 0 ? Promise.allSettled([...this.inlineJobs]) : Promise.resolve(),
+        ]);
+      }
       await this.ctx.storage.sync();
     } finally {
       this.alarmActive = false;
     }
-    if (this.attachments.hasPending() || this.orchestrator.hasQueued()) await this.scheduleWork();
+    if (this.hasBackgroundWork()) await this.scheduleWork();
   }
 
   async fetch(request: Request): Promise<Response> {

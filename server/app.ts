@@ -48,6 +48,8 @@ export interface AppDeps {
   attachments: AttachmentService;
   youtube?: YoutubeService;
   scheduleWork: () => Promise<void>;
+  /** Keeps background promises (e.g. resumable inline completions) alive after a client disconnects. */
+  keepAlive?: (work: Promise<unknown>) => void;
   /** Shared access code; when set every /api call (except auth) requires a session cookie. */
   accessCode: () => string | undefined;
   requireAuthentication?: boolean;
@@ -651,7 +653,7 @@ export function createApiApp(deps: AppDeps): Hono {
       if (event.run && event.run.state !== 'queued' && event.run.state !== 'running') transport.close();
     });
     transport.onClose(unsubscribe);
-    const heartbeat = setInterval(() => transport.send(': heartbeat\n\n', true), 12_000);
+    const heartbeat = setInterval(() => transport.send('event: ping\ndata: {}\n\n', true), 12_000);
     transport.onClose(() => clearInterval(heartbeat));
     return new Response(transport.stream, { headers: sseHeaders() });
   });
@@ -771,44 +773,148 @@ export function createApiApp(deps: AppDeps): Hono {
     };
   };
 
+  interface InlineJob {
+    id: string;
+    modelRef: string;
+    text: string;
+    finalText?: string;
+    error?: string;
+    elapsedMs: number;
+    startedAt: number;
+    finishedAt?: number;
+    state: 'running' | 'done' | 'error' | 'cancelled';
+    abort: AbortController;
+    listeners: Set<(payload: Record<string, unknown>) => void>;
+  }
+  const inlineJobs = new Map<string, InlineJob>();
+  const INLINE_JOB_TTL_MS = 5 * 60_000;
+  const pruneInlineJobs = () => {
+    const now = Date.now();
+    for (const [id, job] of inlineJobs) {
+      if (job.state !== 'running' && job.finishedAt && now - job.finishedAt > INLINE_JOB_TTL_MS) {
+        inlineJobs.delete(id);
+      }
+    }
+    while (inlineJobs.size > 32) {
+      const oldest = [...inlineJobs.values()].find((job) => job.state !== 'running');
+      if (!oldest) break;
+      inlineJobs.delete(oldest.id);
+    }
+  };
+
+  const attachInlineTransport = (job: InlineJob, signal: AbortSignal, afterOffset: number) => {
+    const transport = new SseTransport(signal);
+    let firstDelta = true;
+    const send = (payload: Record<string, unknown>) => {
+      transport.send(`data: ${JSON.stringify(payload)}\n\n`, payload.type !== 'delta' || firstDelta);
+      if (payload.type === 'delta') firstDelta = false;
+    };
+    send({ type: 'start', modelRef: job.modelRef, jobId: job.id });
+    const safeOffset = Math.max(0, Math.min(afterOffset, job.text.length));
+    if (safeOffset < job.text.length) {
+      send({ type: 'delta', delta: job.text.slice(safeOffset) });
+    }
+    if (job.state === 'done') {
+      send({ type: 'done', text: job.finalText ?? job.text, elapsedMs: job.elapsedMs });
+      transport.close();
+      return new Response(transport.stream, { headers: sseHeaders() });
+    }
+    if (job.state === 'error' || job.state === 'cancelled') {
+      send({ type: 'error', error: job.error || (job.state === 'cancelled' ? '已停止生成' : 'AI 生成失败') });
+      transport.close();
+      return new Response(transport.stream, { headers: sseHeaders() });
+    }
+    const listener = (payload: Record<string, unknown>) => {
+      send(payload);
+      if (payload.type === 'done' || payload.type === 'error') transport.close();
+    };
+    job.listeners.add(listener);
+    transport.onClose(() => job.listeners.delete(listener));
+    const heartbeat = setInterval(() => transport.send('event: ping\ndata: {}\n\n', true), 12_000);
+    transport.onClose(() => clearInterval(heartbeat));
+    return new Response(transport.stream, { headers: sseHeaders() });
+  };
+
   app.post('/api/ai/complete', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const parsed = parseInlineRequest(body);
     if (!parsed) return c.json({ error: '缺少 AI 指令或选中文本' }, 400);
+    pruneInlineJobs();
     const modelRef = resolveInlineModel(typeof body.modelRef === 'string' ? body.modelRef : undefined);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 80) : undefined;
-    const controller = new AbortController();
-    const transport = new SseTransport(c.req.raw.signal);
-    transport.onClose(() => controller.abort());
-    void (async () => {
-        let firstDelta = true;
-        const send = (payload: Record<string, unknown>) => {
-          transport.send(`data: ${JSON.stringify(payload)}\n\n`, payload.type !== 'delta' || firstDelta);
-          if (payload.type === 'delta') firstDelta = false;
-        };
-        send({ type: 'start', modelRef });
-        const started = Date.now();
-        try {
-          const full = await streamCompletion({
-            modelRef,
-            overrides: providers.read(),
-            system: buildInlineSystemPrompt(parsed),
-            messages: buildInlineMessages(parsed),
-            signal: controller.signal,
-            fast: true,
-            sessionId,
-            temperature: parsed.mode === 'edit' ? 0.4 : 0.7,
-            maxTokens: 4096,
-            onDelta: (delta) => send({ type: 'delta', delta }),
-          });
-          send({ type: 'done', text: cleanInlineOutput(full, Boolean(parsed.inlineOnly)), elapsedMs: Date.now() - started });
-        } catch (err) {
-          if (!controller.signal.aborted) send({ type: 'error', error: errMessage(err, 'AI 生成失败') });
-        } finally {
-          transport.close();
+    const job: InlineJob = {
+      id: 'inl-' + crypto.randomUUID(),
+      modelRef,
+      text: '',
+      elapsedMs: 0,
+      startedAt: Date.now(),
+      state: 'running',
+      abort: new AbortController(),
+      listeners: new Set(),
+    };
+    inlineJobs.set(job.id, job);
+    const emit = (payload: Record<string, unknown>) => {
+      for (const listener of job.listeners) {
+        try { listener(payload); } catch { job.listeners.delete(listener); }
+      }
+    };
+    const response = attachInlineTransport(job, c.req.raw.signal, 0);
+    const signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(3 * 60_000)]);
+    const work = (async () => {
+      try {
+        const full = await streamCompletion({
+          modelRef,
+          overrides: providers.read(),
+          system: buildInlineSystemPrompt(parsed),
+          messages: buildInlineMessages(parsed),
+          signal,
+          fast: true,
+          sessionId,
+          temperature: parsed.mode === 'edit' ? 0.4 : 0.7,
+          maxTokens: 4096,
+          onDelta: (delta) => {
+            job.text += delta;
+            emit({ type: 'delta', delta });
+          },
+        });
+        job.finalText = cleanInlineOutput(full, Boolean(parsed.inlineOnly));
+        job.elapsedMs = Date.now() - job.startedAt;
+        job.state = 'done';
+        job.finishedAt = Date.now();
+        emit({ type: 'done', text: job.finalText, elapsedMs: job.elapsedMs });
+      } catch (err) {
+        job.elapsedMs = Date.now() - job.startedAt;
+        job.finishedAt = Date.now();
+        if (job.abort.signal.aborted) {
+          job.state = 'cancelled';
+          job.error = '已停止生成';
+          emit({ type: 'error', error: job.error });
+        } else {
+          job.state = 'error';
+          job.error = errMessage(err, 'AI 生成失败');
+          emit({ type: 'error', error: job.error });
         }
+      } finally {
+        job.listeners.clear();
+      }
     })();
-    return new Response(transport.stream, { headers: sseHeaders() });
+    deps.keepAlive?.(work);
+    void work;
+    return response;
+  });
+
+  app.get('/api/ai/complete/:id/events', (c) => {
+    const job = inlineJobs.get(c.req.param('id'));
+    if (!job) return c.json({ error: '生成任务不存在或已过期' }, 404);
+    const afterOffset = Math.max(0, Number(c.req.query('afterOffset')) || 0);
+    return attachInlineTransport(job, c.req.raw.signal, afterOffset);
+  });
+
+  app.post('/api/ai/complete/:id/cancel', (c) => {
+    const job = inlineJobs.get(c.req.param('id'));
+    if (!job || job.state !== 'running') return c.json({ ok: false });
+    job.abort.abort();
+    return c.json({ ok: true });
   });
 
   // ---- Providers and attachments ----
