@@ -1,3 +1,5 @@
+import { supportsSymbolIcons, legacyIconMetadata } from './pageIconPresentation';
+import { PAGE_ICON_FORMAT_HEADER } from '../src/lib/pageSymbols';
 /**
  * Platform-neutral HTTP API (Hono). Mounted by the Node dev server (server.ts) and by the
  * Cloudflare Durable Object (worker/index.ts), so iPhone PWA and local dev share one codebase.
@@ -188,6 +190,17 @@ export function createApiApp(deps: AppDeps): Hono {
     return false;
   };
 
+  // Already-installed clients may still print icon IDs as text. Negotiate display on the wire.
+  app.use('/api/*', async (c,next) => {
+    await next();
+    c.header('Vary',PAGE_ICON_FORMAT_HEADER);
+    if (supportsSymbolIcons(c) || c.res.status === 304 || !c.res.headers.get('Content-Type')?.includes('application/json')
+      || c.res.headers.has('Content-Disposition')) return;
+    const payload = legacyIconMetadata(await c.res.json());
+    const headers = new Headers(c.res.headers); headers.delete('Content-Length');
+    c.res = new Response(JSON.stringify(payload),{status:c.res.status,headers});
+  });
+
   app.use('/api/*', async (c, next) => {
     const started = performance.now();
     c.header('Cache-Control', 'no-store');
@@ -307,7 +320,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const page = store.getPageMeta(c.req.param('id'));
     if (!page) return c.json({ error: '页面不存在' }, 404);
     const version = store.cacheVersion('pages', 'blocks');
-    const etag = `"page-${page.id}-r${page.revision}-v${version}"`;
+    const etag = `"page-${page.id}-r${page.revision}-v${version}-${supportsSymbolIcons(c) ? 'symbol-v1' : 'legacy'}"`;
     c.header('ETag', etag);
     if (c.req.header('If-None-Match') === etag) {
       return c.body(null, 304);
@@ -659,7 +672,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const transport = new SseTransport(c.req.raw.signal);
     let firstDelta = true;
     const unsubscribe = orchestrator.subscribe(runId, afterSeq, (event) => {
-      transport.send('id: ' + event.seq + '\ndata: ' + JSON.stringify(event) + '\n\n', event.type !== 'delta' || firstDelta);
+      transport.send('id: ' + event.seq + '\ndata: ' + JSON.stringify(supportsSymbolIcons(c) ? event : legacyIconMetadata(event)) + '\n\n', event.type !== 'delta' || firstDelta);
       if (event.type === 'delta') firstDelta = false;
       if (event.run && event.run.state !== 'queued' && event.run.state !== 'running') transport.close();
     });

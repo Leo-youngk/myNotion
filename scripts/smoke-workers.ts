@@ -69,7 +69,7 @@ try {
   const worker = await mf.getWorker('mynotion');
   let cookie = '';
   const call = (path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') => worker.fetch('https://local.test' + path, {
-    method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
+    method, headers: { Cookie: cookie, 'Content-Type': 'application/json', 'X-MyNotion-Icons':'symbol-v1' }, body: body === undefined ? undefined : JSON.stringify(body),
   });
   assert.equal((await call('/api/bootstrap')).status, 401);
   const login = await call('/api/auth/login', { code: 'local-test-access' });

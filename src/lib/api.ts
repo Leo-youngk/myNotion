@@ -24,6 +24,7 @@ import type {
   ThemePreference,
   ToolReceipt,
 } from '../types/workspace';
+import { PAGE_ICON_FORMAT_HEADER, PAGE_ICON_FORMAT } from './pageSymbols';
 import { generateUuid } from './uuid';
 
 /** Result of the live check that runs when a provider key is saved. */
@@ -80,6 +81,7 @@ async function requestJson<T>(
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
+          [PAGE_ICON_FORMAT_HEADER]: PAGE_ICON_FORMAT,
           ...(rest.headers || {}),
         },
       });
@@ -537,7 +539,7 @@ export function subscribeRunEvents(
     onConnectionChange?.(retries > 0 ? 'reconnecting' : 'connecting');
     closeSocket();
     lastActivityAt = Date.now();
-    const url = `/api/ai/runs/${encodeURIComponent(runId)}/events?afterSeq=${lastSeq}`;
+    const url = `/api/ai/runs/${encodeURIComponent(runId)}/events?afterSeq=${lastSeq}&iconFormat=${PAGE_ICON_FORMAT}`;
     const socket = new EventSource(url);
     es = socket;
 

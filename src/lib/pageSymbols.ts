@@ -20,7 +20,34 @@ export const PAGE_SYMBOLS = PAGE_SYMBOL_GROUPS.flatMap((group) => group.symbols.
 export type PageSymbolId = typeof PAGE_SYMBOLS[number]['id'];
 const byId = new Map<string, typeof PAGE_SYMBOLS[number]>(PAGE_SYMBOLS.map((symbol) => [symbol.id, symbol]));
 export function parsePageSymbol(icon?: string | null) {
-  if (!icon?.startsWith('symbol:')) return null;
-  return byId.get(icon.slice(7)) ?? null;
+  const value = icon?.trim().toLowerCase();
+  if (!value) return null;
+  const id = value.replace(/^symbol\s*:\s*/, '');
+  return byId.get(id) ?? null;
 }
 export const formatPageSymbol = (id: PageSymbolId) => 'symbol:' + id;
+
+/** Icon slots accept one grapheme, never an internal identifier or arbitrary label. */
+const iconGraphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+export function pageIconText(icon?: string | null): string {
+  const value = icon?.trim() || '';
+  if (!value || value.length > 32 || /[\r\n<>]/u.test(value)) return '';
+  let count = 0;
+  for (const _ of iconGraphemes.segment(value)) if (++count > 1) return '';
+  return value;
+}
+
+/** Display compatibility only; canonical stored identifiers are preserved. */
+const legacySymbols: Record<PageSymbolId, string> = {
+  planet:'🪐', 'shooting-star':'☄️',sparkle:'✨','moon-stars':'🌙','sun-horizon':'🌅','star-four':'✦','cloud-moon':'🌙',atom:'⚛️',
+  'sun-dim':'🌤️',rainbow:'🌈','rocket-launch':'🚀','star-half':'⭐',spiral:'🌀',waves:'🌊',wind:'💨','flower-lotus':'🪷',
+  'flower-tulip':'🌷',mountains:'🏔️',snowflake:'❄️',butterfly:'🦋',feather:'🪶',leaf:'🍃',clover:'🍀',drop:'💧',
+  ghost:'👻',alien:'👽','magic-wand':'🪄',cube:'🧊','diamonds-four':'💠',infinity:'♾️',intersect:'🪢','circles-three':'🫧',
+  'disco-ball':'🪩',balloon:'🎈','paper-plane-tilt':'🛩️','puzzle-piece':'🧩',
+};
+export function legacyPageIcon(icon: string): string {
+  const symbol = parsePageSymbol(icon);
+  return symbol ? legacySymbols[symbol.id] : pageIconText(icon) || '📄';
+}
+export const PAGE_ICON_FORMAT_HEADER = 'X-MyNotion-Icons';
+export const PAGE_ICON_FORMAT = 'symbol-v1';
