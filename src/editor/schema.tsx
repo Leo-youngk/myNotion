@@ -33,7 +33,7 @@ const CalloutIcon: React.FC<{ icon: string; onChange: (icon: string) => void; ed
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => editable && setOpen((v) => !v)}
       >
-        {icon || '💡'}
+        <PageIcon icon={icon || '💡'} size="1em" />
       </button>
       {open && (
         <span className="notion-callout-icon-grid" onMouseLeave={() => setOpen(false)}>

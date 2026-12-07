@@ -16,6 +16,6 @@ export function normalizeAiPageIcon(input: unknown): string | null | undefined {
   const lower = value.toLowerCase();
   const symbol = parsePageSymbol(lower) ?? PAGE_SYMBOLS.find((item) => item.id === lower || item.name === value.replace(/图标$/u, ''));
   if (symbol) return formatPageSymbol(symbol.id);
-  if (lower.startsWith('symbol:')) throw new Error('未知页面图标，请从 icon 参数的可选目录选择有效的 symbol:ID');
+  if (/^symbol\s*:/u.test(lower)) throw new Error('未知页面图标，请从 icon 参数的可选目录选择有效的 symbol:ID');
   return value;
 }

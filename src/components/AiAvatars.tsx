@@ -1,3 +1,4 @@
+import { PageIcon } from './PageIcon';
 import React, { memo, useId, useSyncExternalStore } from 'react';
 import {
   getGlobalAiAvatar,
@@ -482,7 +483,7 @@ export const AgentAvatarBadge: React.FC<{
       className={`inline-flex items-center justify-center rounded-full bg-[#F4F2EE] dark:bg-[#2E2E2B] leading-none shrink-0 select-none ${className}`.trim()}
       aria-hidden="true"
     >
-      {parsed.text}
+      <PageIcon icon={parsed.text} size="1em" />
     </span>
   );
 });
