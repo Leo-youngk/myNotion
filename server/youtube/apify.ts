@@ -18,7 +18,7 @@ export async function fetchApifyCaptions(fetchFn: typeof fetch, key: string, vid
   try {
     response = await fetchFn(url, {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(50_000),
       body: JSON.stringify({ videos: [videoId], ...(lang ? { language: lang } : {}), anyLanguageFallback: !lang, includeSegments: true, maxItems: 1 }),
