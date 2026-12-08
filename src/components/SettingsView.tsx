@@ -16,6 +16,7 @@ import {
   Type,
   Upload,
   Sparkles,
+  Youtube,
 } from 'lucide-react';
 import type { AiAvatarId, ImportPreviewItem, Page, ProviderMetadata, ThemePreference } from '../types/workspace';
 import { getAiAvatarMeta } from '../lib/aiAvatar';
@@ -42,6 +43,7 @@ import { CostObservabilityPage } from './settings/CostObservabilityPage';
 import { AiAvatarPage, FontPage, FontSizePage, ThemePage, themeLabel } from './settings/AppearancePages';
 import { DraftsPage, TrashPage } from './settings/DataPages';
 import { AboutAdvancedPage, AboutPage, InstallPage, TipsPage } from './settings/MorePages';
+import { YoutubeReaderPage } from './settings/YoutubeReaderPage';
 
 export const APP_VERSION = '2.5.0';
 export const SHOW_AI_USAGE_STORAGE_KEY = 'notion_show_ai_usage';
@@ -72,6 +74,7 @@ interface SettingsViewProps {
 }
 
 type Route =
+  | { kind: 'youtube-reader' }
   | { kind: 'ai-services' }
   | { kind: 'ai-service'; id: string }
   | { kind: 'ai-service-advanced'; id: string }
@@ -138,6 +141,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [backup, setBackup] = useState<File | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [backupProgress, setBackupProgress] = useState(0);
   const [importPreview, setImportPreview] = useState<ImportPreviewItem[] | null>(null);
   const [importing, setImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -218,9 +222,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const restoreBackup = async () => {
     if (!backup || backupBusy) return;
     setBackupBusy(true);
+    setBackupProgress(0);
     try {
-      if (backup.size > 35_000_000) throw new Error('备份文件太大（上限 35 MB）');
-      await api.restoreBackup(await backup.text());
+      await api.restoreBackup(backup, setBackupProgress);
       onImportCommitted();
       setBackup(null);
       onNotify('已从备份恢复');
@@ -343,6 +347,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         return '写作助手模型';
       case 'ai-telemetry':
         return '用量与成本';
+      case 'youtube-reader':
+        return 'YouTube 视频读取';
       case 'theme':
         return '主题';
       case 'font':
@@ -435,6 +441,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         );
       case 'ai-telemetry':
         return <CostObservabilityPage backLabel={backLabel} onBack={pop} onNotify={onNotify} />;
+      case 'youtube-reader':
+        return <YoutubeReaderPage onBack={pop} />;
       case 'theme':
         return <ThemePage theme={theme} onBack={pop} onChange={onChangeTheme} />;
       case 'font':
@@ -521,6 +529,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           chevron
           onClick={() => push({ kind: 'ai-telemetry' })}
         />
+        <SettingsRow icon={rowIcon(Youtube)} label="YouTube 视频读取" chevron onClick={() => push({ kind: 'youtube-reader' })} />
       </SettingsGroup>
 
       <SettingsGroup header="外观" inset="icon">
@@ -647,7 +656,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             disabled={backupBusy}
             className="w-full h-12 rounded-xl bg-[#FF3B30] text-white text-[16px] font-semibold disabled:opacity-50"
           >
-            {backupBusy ? '正在恢复…' : '恢复并替换'}
+            {backupBusy ? `正在恢复 ${backupProgress}%` : '恢复并替换'}
           </button>
           <button
             type="button"

@@ -15,7 +15,7 @@ import type { Block, ChatMessage, ContextScope, MessageAttachment, Page, PageWit
 import type { WorkspaceStore } from '../db/store';
 import { blockRefFormatter } from './blockRefs';
 import { buildWorkspaceOutline, renderPageForContext, renderSelection } from './context';
-import { findPagesHint, readMoreAttachmentHint, type ToolVocabulary } from './toolVocabulary';
+import { findPagesHint, readPagesHint, readMoreAttachmentHint, type ToolVocabulary } from './toolVocabulary';
 import { buildTimeLine } from './clock';
 
 export interface LedgerPageSnapshot {
@@ -593,6 +593,12 @@ export function buildLedgerContextFrame(params: {
 
   // 2. Scoped pages + High-precision Entity Prefetch
   const targetPageIds = [...explicitIds, ...prefetchedPageIds].slice(0, 5);
+  const deferredIds = scope.pageIds.filter((id) => !targetPageIds.includes(id));
+  if (deferredIds.length) {
+    parts.push(`[其余用户引用页面，尚未附带正文，必须按需读取，不得当成已读] 共 ${deferredIds.length} 页\n`
+      + deferredIds.map((id) => `${id}「${store.getPageMeta(id)?.title || '无标题'}」`).join('\n')
+      + `\n用 ${readPagesHint(vocabulary)} 按这些页面 ID 读取后再完成跨页比较或总结。`);
+  }
   let remainingChars = 24_000;
 
   for (const id of targetPageIds) {

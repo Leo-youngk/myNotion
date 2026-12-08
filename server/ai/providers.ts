@@ -508,21 +508,7 @@ export async function diagnoseGemini(modelRef: string, overrides: ProviderOverri
     totalMs: Date.now() - trace.started, failureStage: ok ? null : trace.stage, code: code ?? null, category: category ?? null, upstreamStatus: upstreamStatus ?? null, finishReason: stop || null, outputChars };
 }
 
-/**
- * Transport failures that happen BEFORE the response headers arrive are retried (twice, with backoff), whatever their error code or lack of one.
- *
- * Why not only "request never sent" codes: `fetch` rejects with a bare TypeError("fetch failed") whose `cause.code` differs by runtime. Node
- * gives ECONNRESET / UND_ERR_SOCKET (the classic stale pooled keep-alive socket), but on Cloudflare Workers (where the orchestrator also
- * runs, inside the Durable Object) it is `TypeError("Network connection lost.")` with no cause at all. Retrying only on a code allow-list
- * meant the retry never fired there and a harmless stale-socket reset surfaced as a failed run.
- *
- * Why it is not a double-billing risk worth the lost resilience: before headers nothing has been streamed, so no output tokens exist to pay
- * for twice; providers cancel generation when the client disconnects, and a repeated prompt prefix is billed as a cache hit. The only real
- * exposure is one more prefill of the same prompt in the rare case the first request had been fully received.
- *
- * What is never retried: anything after the headers (an HTTP 200 stream that dies, a malformed or stalled SSE body). That generation is
- * running and billed, and those errors are raised outside retryConnect. Local deadlines (ProviderStreamError) and aborts are not retried.
- */
+/** Classifies transport failures for diagnostics. A missing response does not prove a generation was never accepted. */
 export function failedBeforeResponseHeaders(error: unknown): boolean {
   if (error instanceof TypeError) return true;
   return error instanceof Error && !(error instanceof ProviderStreamError) && !('status' in error) && error.name !== 'AbortError' && error.name !== 'TimeoutError'
@@ -535,7 +521,10 @@ async function retryConnect(request: () => Promise<Response>, signal: AbortSigna
     catch (error) {
       const { status, retryAfter } = error as { status?: number; retryAfter?: number };
       const delay = retryAfter === undefined || !Number.isFinite(retryAfter) ? (500 + Math.random() * 200) * 2 ** attempt : Math.max(0, retryAfter);
-      const transient = status === 429 || (status !== undefined && status >= 500) || failedBeforeResponseHeaders(error);
+      // A 5xx or a lost response may follow an accepted, billable generation. Never submit that POST again blindly.
+      // A 429 explicitly rejected the request and may be retried with the provider's backoff.
+      const code = (error as { cause?: { code?: string } }).cause?.code;
+      const transient = status === 429 || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code ?? '');
       if (signal.aborted || !transient || attempt >= retries || delay > 45_000) throw error;
       await requestWithTimeout(new Promise<void>((resolve) => setTimeout(resolve, delay)), signal, delay + 1000, '等待重试超时');
     }

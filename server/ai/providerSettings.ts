@@ -57,6 +57,10 @@ export class ProviderSettings {
       models: modelList, modelSettings: models,
       apiKey: suppliedKey ?? keptKey,
     };
+    this.writeEncrypted(id, next, secret);
+  }
+
+  private writeEncrypted(id: string, next: unknown, secret: string): void {
     const nonce = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', this.key(secret), nonce);
     cipher.setAAD(Buffer.from(id));

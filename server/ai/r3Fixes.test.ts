@@ -162,7 +162,7 @@ test('A3: inline rewrite on OpenCode Go DeepSeek / GLM / Kimi disables thinking 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // A4: transport retry
 // ---------------------------------------------------------------------------------------------------------------------------------
-test('A4: failures before the response headers are retried twice whatever their code; nothing is retried once the stream has started', { timeout: 60_000 }, async (t) => {
+test('A4: only a provably unsent request retries; uncertain resets and started streams do not', { timeout: 60_000 }, async (t) => {
   const failures: Record<string, () => Error> = {
     'Workers: no cause code': () => new TypeError('Network connection lost.'),
     'Node: stale keep-alive socket': () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } }),
@@ -173,7 +173,7 @@ test('A4: failures before the response headers are retried twice whatever their 
     let calls = 0;
     t.mock.method(globalThis, 'fetch', async () => { calls++; throw make(); });
     await assert.rejects(streamCompletion({ modelRef: 'openai_compatible:custom', overrides: { openai_compatible: { apiKey: 'k', endpoint: base('retry') } }, system: 's', messages: [{ role: 'user', content: 'hi' }], signal: live, onDelta() {} }));
-    assert.equal(calls, 3, label);
+    assert.equal(calls, label.includes('ECONNREFUSED') ? 3 : 1, label);
     t.mock.restoreAll();
   }
   let calls = 0;

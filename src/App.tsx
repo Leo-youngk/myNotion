@@ -12,6 +12,7 @@ import type {
   ThemePreference,
 } from './types/workspace';
 import { api } from './lib/api';
+import { resetAfterCloudRestore } from './lib/workspaceReset';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
 import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, persistLocalPageDrafts, replayOfflineQueue, unsyncedDraftKeys } from './lib/offlineSync';
@@ -390,8 +391,17 @@ export default function App() {
   }, [bootstrapWriter]);
   const refreshBootstrap = useCallback((): Promise<boolean> => {
     if (refreshRef.current) return refreshRef.current;
-    refreshRef.current = api.getBootstrap().then((fresh) => {
+    refreshRef.current = api.getBootstrap().then(async (fresh) => {
       if (needsLoginRef.current) return false;
+      if (dataRef.current && (dataRef.current.workspaceEpoch ?? '0') !== (fresh.workspaceEpoch ?? '0')) {
+        commitStack([]);
+        setSideAi(null);
+        await resetAfterCloudRestore();
+        if (needsLoginRef.current) return false;
+        bootstrapWriter.cancel();
+        cursorRef.current = null;
+        notify('已载入恢复后的云端工作区。本地未同步编辑保留在草稿恢复中。');
+      }
       if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
       cursorRef.current = fresh.eventCursor ?? 0;
       try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
@@ -428,9 +438,9 @@ export default function App() {
     pageCache.clear();
     try {
       try { localStorage.removeItem('mynotion-cache-session'); } catch { /* storage unavailable */ }
-      await offlineStore.clearPrivate(await unsyncedDraftKeys().catch(() => new Set<string>()));
+      await offlineStore.clearPrivate(await unsyncedDraftKeys());
     } catch {
-      notify('本地缓存未能清理，请在 Safari 网站设置中删除本应用数据。');
+      notify('未同步草稿已保留。本地存储暂不可用，已暂停清理，请稍后重新登录。');
     }
   });
 
@@ -1007,9 +1017,9 @@ export default function App() {
   const handleWorkspaceMutated = useStableCallback((): Promise<void> => eventFetch.current.run(async () => {
     const after = cursorRef.current;
     if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
-    await api.getWorkspaceEvents(after).then(async ({ cursor, reset, events }) => {
+    await api.getWorkspaceEvents(after).then(async ({ cursor, reset, events, workspaceEpoch }) => {
       if (cursorRef.current !== after || !dataRef.current) return;
-      if (reset) {
+      if (reset || (workspaceEpoch ?? '0') !== (dataRef.current.workspaceEpoch ?? '0')) {
         cursorRef.current = null;
         await refreshBootstrap();
         return;

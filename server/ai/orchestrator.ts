@@ -351,7 +351,7 @@ export class AgentOrchestrator {
           opId,
           toolName: 'get_youtube_transcript',
           status: 'success',
-          summary: `已提取 YouTube 原文「${transcript.video.title}」（${transcript.formattedText.length} 字）`,
+          summary: `已读取 YouTube${transcript.source === 'gemini_transcription' ? ' AI 转写' : ' 原字幕'}「${transcript.video.title}」（${transcript.formattedText.length} 字）`,
         };
         if (!snapshot.receipts.some((item) => item.opId === receipt.opId)) snapshot.receipts.push(receipt);
         this.emit(run, { type: 'tool_result', receipt, messageId: snapshot.assistantMessageId });

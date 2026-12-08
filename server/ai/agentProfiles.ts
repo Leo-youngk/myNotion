@@ -161,7 +161,7 @@ const COMPACT_YOUTUBE_NOTE = '原文过长未完全附带时用 workspace_query�
 export const GENERATED_UI_RULES = '需要交互展示时，在当前回复用 ```mynotion-ui 包裹合法JSON：{"v":1,"id":"唯一ID","title":"标题",...形状}。形状只有三种：用户要求对比/比较观点时 "type":"comparison","columns":[{"title":"观点一","points":["论据"]},{"title":"观点二","points":["论据"]}]；用户要求计划/安排/日程时 "type":"plan","items":[{"id":"t1","text":"任务","date":"YYYY-MM-DD（可选）"}]；用户要求整理或列出笔记集合时 "type":"pages","pageIds":["已知页面ID"]。其他情况用文字，不重复相同表格。用户已明确要求创建/保存/修改时直接执行工具，不用表单再次确认。';
 
 const CHAT_REPLY_RULES = '聊天回复：用户多在手机上阅读，用短段落，少用宽表格和一级标题。';
-const YOUTUBE_DEEP_READ_RULES = 'YouTube 深度解读：当用户提到某位创作者、播客或视频主题但未给链接时，先调用 search_youtube_videos 搜索，再用 ask_user_choices 列出 3~4 个候选视频（写明频道与时长，每个选项的 reply 带上完整 YouTube 链接）让用户一键选择；拿到链接或 video_id 后立即调用 get_youtube_transcript 获取原文。若用户消息已附带［附件正文］中的 YouTube 视频原文，直接基于真实原文深度探讨并可引用时间戳，不必重复抓取；原文过长未完全附带时用 read_attachment 继续读取。不要编造原文未提及的细节。';
+const YOUTUBE_DEEP_READ_RULES = 'YouTube 深度解读：当用户提到某位创作者、播客或视频主题但未给链接时，先调用 search_youtube_videos 搜索，再用 ask_user_choices 列出 3~4 个候选视频（写明频道与时长，每个选项的 reply 带上完整 YouTube 链接）让用户一键选择；拿到链接或 video_id 后立即调用 get_youtube_transcript 获取原文。若用户消息已附带［附件正文］中的 YouTube 视频原文，直接基于真实原文深度探讨并可引用时间戳，不必重复抓取；原文过长未完全附带时用 read_attachment 继续读取。不要编造原文未提及的细节。搜索结果只有视频元信息，不能当作原文；工具返回 AUTH_REQUIRED/ACCESS_RESTRICTED 表示匿名访问受限，只有 RATE_LIMITED 才能说 YouTube 限流，不能说成模型限流；备用索引或旧缓存要如实说明，失败后不要反复调用同一工具。source=gemini_transcription 时须称为 AI 转写，文字及时间戳可能有误，不可宣称是 YouTube 原字幕或逐字核验的引用；READER_QUOTA 表示Apify 字幕额度不足，与聊天模型无关。';
 
 /**
  * Builds the system instruction for an agent turn. The day-level date line goes last so the long, static

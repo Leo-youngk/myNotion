@@ -182,6 +182,7 @@ export function hasBootstrapChanged(prev: BootstrapPayload | null, next: Bootstr
   if (!prev) return true;
   if (
     prev.eventCursor !== next.eventCursor ||
+    prev.workspaceEpoch !== next.workspaceEpoch ||
     prev.theme !== next.theme ||
     prev.defaultModelRef !== next.defaultModelRef ||
     prev.fastModelRef !== next.fastModelRef ||

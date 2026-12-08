@@ -10,6 +10,7 @@ import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type {
   AiAvatarId,
+  AttachmentRecord,
   ReasoningEffort,
   BlockOperation,
   BootstrapPayload,
@@ -24,6 +25,7 @@ import { isAiAvatarId } from '../src/lib/aiAvatar';
 import { buildImportPreview } from '../src/lib/workspaceLogic';
 import { PageUnavailableError, RevisionConflictError, WorkspacePersistenceError, type WorkspaceStore } from './db/store';
 import type { WorkspaceDatabase } from './db/seed';
+import { createSeedDatabase } from './db/seed';
 import { RevisionBoundResponseCache, buildInlineCacheKey } from './ai/responseCache';
 import { stableHash } from './ai/contextLedger';
 import { enrichUsageWithCost, computeCostBreakdown, estimateTokens } from './ai/telemetry';
@@ -48,6 +50,8 @@ export interface BlobStorage {
 }
 
 export interface AppDeps {
+  /** Capture a cloud recovery checkpoint immediately before replacing live data. */
+  beforeBackupRestore?: () => Promise<void>;
   store: WorkspaceStore;
   orchestrator: AgentOrchestrator;
   blobs: BlobStorage;
@@ -189,6 +193,7 @@ function sseHeaders(): HeadersInit {
 export function createApiApp(deps: AppDeps): Hono {
   const { store, orchestrator, blobs, providers, attachments } = deps;
   const app = new Hono();
+  let restoringBackup = false;
   const loginAttempts = new Map<string, number[]>();
   const providerTestTimestamps = new Map<string, number[]>();
   const confirmingOps = new Set<string>();
@@ -232,7 +237,7 @@ export function createApiApp(deps: AppDeps): Hono {
     c.header('Cache-Control', 'no-store');
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-MyNotion-Release', '2.5.0');
-    c.header('X-MyNotion-Backend', '20261208.1');
+    c.header('X-MyNotion-Backend', '20261208.3');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
       return c.json({ error: '请求来源无效' }, 403);
@@ -323,6 +328,11 @@ export function createApiApp(deps: AppDeps): Hono {
     return next();
   });
 
+  app.use('/api/*', async (c, next) => {
+    if (restoringBackup && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) return c.json({ error: '正在恢复云端备份，请稍后重试' }, 409);
+    return next();
+  });
+
   // ---- Bootstrap & settings ----
   app.get('/api/bootstrap', (c) => {
     const overrides = providers.read();
@@ -342,6 +352,7 @@ export function createApiApp(deps: AppDeps): Hono {
       fastModelRef: store.getFastModelRef(),
       aiAvatar: store.getAiAvatar(),
       eventCursor: store.eventCursor(),
+      workspaceEpoch: store.workspaceEpoch(),
     }));
   });
 
@@ -1165,6 +1176,8 @@ export function createApiApp(deps: AppDeps): Hono {
   // ---- YouTube search & transcript import (used by YouTube-enabled agents like 深度解读) ----
   const youtube = deps.youtube ?? defaultYoutubeService;
 
+  app.get('/api/youtube/reader', (c) => c.json({ configured: youtube.isVideoReaderConfigured() }));
+
   app.get('/api/youtube/search', async (c) => {
     if (rateLimited(providerTestTimestamps, 'yt-search:' + clientIp(c), 30)) {
       return c.json({ error: 'YouTube 搜索过于频繁，请稍后再试' }, 429);
@@ -1179,7 +1192,9 @@ export function createApiApp(deps: AppDeps): Hono {
     } catch (error) {
       if (error instanceof YoutubeError) {
         const status = error.code === 'INVALID_INPUT' ? 400 : error.code === 'RATE_LIMITED' ? 429 : 502;
-        return c.json({ error: error.message }, status);
+        console.warn('youtube_error', JSON.stringify({ operation: 'search', code: error.code }));
+        if (error.retryAfterSeconds) c.header('Retry-After', String(error.retryAfterSeconds));
+        return c.json({ error: error.message, source: 'youtube', code: error.code, retryAfterSeconds: error.retryAfterSeconds }, status);
       }
       return c.json({ error: errMessage(error, 'YouTube 搜索失败') }, 502);
     }
@@ -1214,6 +1229,8 @@ export function createApiApp(deps: AppDeps): Hono {
         segmentCount: result.segments.length,
         elapsedMs: result.elapsedMs,
         cached: result.cached,
+        source: result.source ?? 'youtube_captions',
+        warning: result.warning,
       });
     } catch (error) {
       if (error instanceof WorkspacePersistenceError) throw error;
@@ -1221,12 +1238,14 @@ export function createApiApp(deps: AppDeps): Hono {
         const status =
           error.code === 'INVALID_INPUT'
             ? 400
-            : error.code === 'RATE_LIMITED'
+            : error.code === 'RATE_LIMITED' || error.code === 'READER_QUOTA'
               ? 429
               : error.code === 'UNAVAILABLE' || error.code === 'NO_CAPTIONS'
                 ? 422
                 : 502;
-        return c.json({ error: error.message }, status);
+        console.warn('youtube_error', JSON.stringify({ operation: 'transcript', code: error.code }));
+        if (error.retryAfterSeconds) c.header('Retry-After', String(error.retryAfterSeconds));
+        return c.json({ error: error.message, source: error.source, code: error.code, retryAfterSeconds: error.retryAfterSeconds }, status);
       }
       return c.json({ error: errMessage(error, '提取 YouTube 原文失败') }, 502);
     }
@@ -1252,15 +1271,69 @@ export function createApiApp(deps: AppDeps): Hono {
   });
 
   /** Full backup restore (the JSON produced by /api/export). Replaces the whole workspace. */
+  app.post('/api/restore-uploads', (c) => c.json({ id: store.backupUploads.start() }, 201));
+  app.post('/api/restore-uploads/:id/parts', async (c) => {
+    try {
+      const { parts } = await readJsonWithLimit<{ parts: import('../src/lib/backupStream').BackupPart[] }>(c, 2_000_000, '备份分块超过上传上限');
+      if (!Array.isArray(parts) || !parts.length || parts.length > 40 || parts.some((p) => typeof p.text !== 'string' || typeof p.final !== 'boolean')) throw new Error('备份分块参数无效');
+      store.atomic(() => { for (const p of parts) store.backupUploads.put(c.req.param('id'), p.n, p.part, p.field, p.text, p.final); });
+      return c.json({ ok: true });
+    } catch (error) {
+      if (error instanceof WorkspacePersistenceError) throw error;
+      return c.json({ error: errMessage(error, '备份分块上传失败') }, error instanceof PayloadTooLargeError ? 413 : 400);
+    }
+  });
+  app.delete('/api/restore-uploads/:id', (c) => { store.backupUploads.remove(c.req.param('id')); return c.json({ ok: true }); });
+  app.post('/api/restore-uploads/:id/commit', async (c) => {
+    const id = c.req.param('id');
+    const written: string[] = [];
+    let ownsRestoreLock = false;
+    try {
+      const { count } = await c.req.json<{ count: number }>();
+      if (restoringBackup) return c.json({ error: '正在恢复云端备份，请稍后重试' }, 409);
+      const completed = store.backupUploads.completed(id, count);
+      if (completed) return c.json({ ok: true, workspaceEpoch: completed, deduplicated: true });
+      if (store.listRuns().some((run) => run.state === 'running' || run.state === 'queued') || attachments.isBusy() || attachments.hasPending()) return c.json({ error: '请等待当前 AI 任务及附件解析完成后恢复备份' }, 409);
+      const source = store.backupUploads.source(id, count);
+      restoringBackup = true;
+      ownsRestoreLock = true;
+      await deps.beforeBackupRestore?.();
+      for (const { n, value: record } of store.backupUploads.records<AttachmentRecord>(id, 'attachments')) {
+        const original = store.getAttachment(record.id);
+        const blob = store.backupUploads.get<{ id: string; data: string }>(id, 'blobs', record.id);
+        const prepared = await attachments.prepareRestore({ data: { ...createSeedDatabase(), pages: [], blocks: [], attachments: [record] }, blobs: blob ? [blob] : [] });
+        const next = prepared.attachments[0];
+        if (next.storagePath !== original?.storagePath) written.push(next.storagePath);
+        store.backupUploads.replace(id, n, next);
+      }
+      store.atomic(() => {
+        store.replaceDatabaseFromBackup(source);
+        store.backupUploads.complete(id, count, store.workspaceEpoch());
+      });
+      written.length = 0; // Ownership of these originals has transferred to the committed cloud workspace.
+      await deps.scheduleWork();
+      return c.json({ ok: true, pages: store.listActivePages().length, workspaceEpoch: store.workspaceEpoch() });
+    } catch (error) {
+      await Promise.allSettled(written.map((path) => blobs.delete(path)));
+      if (error instanceof WorkspacePersistenceError) throw error;
+      return c.json({ error: errMessage(error, '恢复备份失败') }, 400);
+    } finally { if (ownsRestoreLock) restoringBackup = false; }
+  });
+
   app.post('/api/restore-backup', async (c) => {
+    let ownsRestoreLock = false;
     try {
       const body = await readJsonWithLimit<{ data?: WorkspaceDatabase; blobs?: { id: string; data: string }[] }>(
         c,
         35_000_000,
         '单次备份恢复上限为 35 MB',
       );
+      if (restoringBackup) return c.json({ error: '正在恢复云端备份，请稍后重试' }, 409);
       if (store.listRuns().some((run) => run.state === 'running' || run.state === 'queued')) return c.json({ error: '请在当前 AI 任务完成后恢复工作区备份' }, 409);
       if (attachments.isBusy() || attachments.hasPending()) return c.json({ error: '请等待附件解析完成后恢复工作区备份' }, 409);
+      restoringBackup = true;
+      ownsRestoreLock = true;
+      await deps.beforeBackupRestore?.();
       const prepared = await attachments.prepareRestore(body);
       store.replaceDatabase(prepared);
       await deps.scheduleWork();
@@ -1269,7 +1342,7 @@ export function createApiApp(deps: AppDeps): Hono {
       if (err instanceof WorkspacePersistenceError) throw err;
       if (err instanceof PayloadTooLargeError) return c.json({ error: err.message }, 413);
       return c.json({ error: errMessage(err, '恢复备份失败') }, 400);
-    }
+    } finally { if (ownsRestoreLock) restoringBackup = false; }
   });
 
   app.get('/api/export', async (c) => {

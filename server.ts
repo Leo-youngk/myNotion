@@ -14,6 +14,7 @@ import { setProxiedFetch } from './server/ai/providers';
 import { createApiApp } from './server/app';
 import { ProviderSettings } from './server/ai/providerSettings';
 import { AttachmentService } from './server/files/attachments';
+import { YoutubeService } from './server/youtube/service';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), process.env.MYNOTION_DATA_DIR || '.data');
@@ -33,13 +34,14 @@ const blobs = new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments'));
 const accessCode = () => process.env.ACCESS_CODE?.trim() || undefined;
 const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode());
 const attachments = new AttachmentService(store, blobs, parseAttachment);
-const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments);
+const youtube = new YoutubeService({ videoReaderKey: () => process.env.APIFY_API_TOKEN?.trim(), cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
+const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments, youtube);
 const scheduleWork = async () => {
   setImmediate(() => {
     void Promise.all([attachments.process(), orchestrator.processQueue()]).catch((error) => console.error('Background task failed', error.name));
   });
 };
-const api = createApiApp({ store, orchestrator, blobs, providers, attachments, accessCode, scheduleWork });
+const api = createApiApp({ store, orchestrator, blobs, providers, attachments, accessCode, scheduleWork, youtube });
 void scheduleWork();
 if ((accessCode()?.length ?? Infinity) < 10) console.warn('ACCESS_CODE is shorter than 10 characters; anyone who can reach this server can guess it faster. Use a long random code.');
 
