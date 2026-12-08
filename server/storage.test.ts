@@ -123,6 +123,35 @@ test('the event cursor continues across migration so polling clients are not res
   assert.equal(store.eventsSince(cursor - 1).reset, false, 'migrated events keep older cursors valid');
 });
 
+test('a question always precedes its answer, across restarts and the v1 migration', () => {
+  // v1 listed messages with equal timestamps by id after every restart: "msg-assistant-…" < "msg-user-…".
+  const storage = recordingStorage();
+  const store = new WorkspaceStore(storage.sql);
+  const thread = store.createThread({ title: 't', modelRef: 'x:y', agentId: 'agent-personal', scope });
+  for (let i = 0; i < 20; i++) {
+    store.addMessage({ id: 'msg-user-req' + i, threadId: thread.id, role: 'user', content: 'q' + i, status: 'complete' });
+    store.addMessage({ id: 'msg-assistant-req' + i, threadId: thread.id, role: 'assistant', content: 'a' + i, status: 'complete' });
+  }
+  const restarted = new WorkspaceStore(storage.sql).getThread(thread.id)!.messages;
+  assert.equal(restarted.map((m) => m.role[0]).join(''), 'ua'.repeat(20));
+  for (let i = 1; i < restarted.length; i++) assert.ok(restarted[i].createdAt > restarted[i - 1].createdAt, 'timestamps strictly increase within a thread');
+  storage.close();
+
+  const legacy = fullDatabase(new WorkspaceStore());
+  const at = '2026-12-01T08:00:00.000Z';
+  legacy.threads = [{ id: 'thread-v1', title: 'v1', modelRef: 'x:y', agentId: 'agent-personal', scope, pinned: false, draft: '', state: 'idle', linkedPageId: null, createdAt: at, updatedAt: at }];
+  legacy.messages = [0, 1, 2].flatMap((i) => {
+    const createdAt = `2026-12-01T08:0${i}:00.000Z`;
+    return [
+      { id: 'msg-user-r' + i, threadId: 'thread-v1', role: 'user' as const, content: 'q' + i, status: 'complete' as const, createdAt },
+      { id: 'msg-assistant-r' + i, threadId: 'thread-v1', role: 'assistant' as const, content: 'a' + i, status: 'complete' as const, createdAt },
+    ];
+  });
+  const sql = memorySql();
+  writeLegacyRecords(sql, legacy);
+  assert.deepEqual(new WorkspaceStore(sql).getThread('thread-v1')!.messages.map((m) => m.content), ['q0', 'a0', 'q1', 'a1', 'q2', 'a2']);
+});
+
 test('request paths read only the rows they need: no whole-table scans of blocks, messages or history', () => {
   const storage = recordingStorage();
   const store = new WorkspaceStore(storage.sql);

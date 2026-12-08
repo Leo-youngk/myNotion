@@ -26,7 +26,7 @@ const DDL = [
   'CREATE INDEX IF NOT EXISTS revisions_by_page ON revisions(page_id, new_revision)',
   'CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, doc TEXT NOT NULL) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS thread_checkpoints(thread_id TEXT PRIMARY KEY, doc TEXT NOT NULL) WITHOUT ROWID',
-  'CREATE TABLE IF NOT EXISTS messages(rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, doc TEXT NOT NULL, search_text TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS messages(rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, created_at TEXT NOT NULL, role TEXT NOT NULL, doc TEXT NOT NULL, search_text TEXT NOT NULL)',
   'CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, created_at)',
   'CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, position INTEGER NOT NULL, doc TEXT NOT NULL) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, position INTEGER NOT NULL, doc TEXT NOT NULL) WITHOUT ROWID',
@@ -159,9 +159,16 @@ export function writeCheckpoint(sql: SqlDriver, threadId: string, checkpoint: Ch
 
 export function writeMessage(sql: SqlDriver, message: ChatMessage): void {
   const doc = putLarge(sql, 'messages:' + message.id, JSON.stringify(message));
-  sql.run('INSERT INTO messages(id, thread_id, created_at, doc, search_text) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id, created_at=excluded.created_at, doc=excluded.doc, search_text=excluded.search_text',
-    message.id, message.threadId, message.createdAt, doc, normalizeSearchText(message.content || ''));
+  sql.run('INSERT INTO messages(id, thread_id, created_at, role, doc, search_text) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id, created_at=excluded.created_at, role=excluded.role, doc=excluded.doc, search_text=excluded.search_text',
+    message.id, message.threadId, message.createdAt, message.role, doc, normalizeSearchText(message.content || ''));
 }
+
+/**
+ * Conversation order. New messages get strictly increasing timestamps per thread, so `created_at` alone orders
+ * them; v1 data often stored a question and its answer in the same millisecond (and v1 then listed them by id,
+ * answer first, after every restart), so a question always precedes an answer with the same timestamp.
+ */
+export const MESSAGE_ORDER = "created_at, CASE role WHEN 'assistant' THEN 1 ELSE 0 END, rid";
 
 export const readMessageDoc = (sql: SqlDriver, row: SqlRow): ChatMessage =>
   JSON.parse(getLarge(sql, 'messages:' + row.id, String(row.doc))) as ChatMessage;

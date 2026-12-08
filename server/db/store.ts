@@ -38,7 +38,7 @@ import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { memorySql, type SqlDriver, type SqlRow } from './sql';
 import {
-  SCHEMA_VERSION, deleteBlock, dropLarge, ensureSchema, getMeta, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
+  MESSAGE_ORDER, SCHEMA_VERSION, deleteBlock, dropLarge, ensureSchema, getMeta, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
   readMessageDoc, readRevisionDoc, setMeta, storageState, writeAgent, writeAppliedOp, writeAttachment, writeBlock, writeChange,
   writeCheckpoint, writeMessage, writePage, writeRevision, writeRun, writeSetting, writeThread, writeToolOperation,
   type AppliedOp, type SettingField,
@@ -1062,7 +1062,7 @@ export class WorkspaceStore {
     const thread = this.threadMap().get(threadId);
     if (!thread) return null;
     const checkpoint = this.checkpointOf(threadId);
-    const messages = this.sql.all('SELECT id, doc FROM messages WHERE thread_id=? ORDER BY created_at, rid', threadId).map((row) => readMessageDoc(this.sql, row));
+    const messages = this.sql.all('SELECT id, doc FROM messages WHERE thread_id=? ORDER BY ' + MESSAGE_ORDER, threadId).map((row) => readMessageDoc(this.sql, row));
     return { ...thread, ...(checkpoint !== undefined ? { contextCheckpoint: checkpoint } : {}), messages };
   }
 
@@ -1132,7 +1132,7 @@ export class WorkspaceStore {
   }
 
   addMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: string }): ChatMessage {
-    const record: ChatMessage = { ...msg, id: msg.id || this.nextId('msg'), createdAt: msg.createdAt || new Date().toISOString() };
+    const record: ChatMessage = { ...msg, id: msg.id || this.nextId('msg'), createdAt: msg.createdAt || this.nextMessageTime(msg.threadId) };
     this.atomic(() => {
       writeMessage(this.sql, record);
       this.bump('messages');
@@ -1140,6 +1140,14 @@ export class WorkspaceStore {
       if (thread) this.saveThread({ ...thread, updatedAt: record.createdAt });
     });
     return record;
+  }
+
+  /** Strictly increasing per thread, so a question and its answer never share a timestamp (clients sort by it). */
+  private nextMessageTime(threadId: string): string {
+    const now = Date.now();
+    const latest = this.sql.all('SELECT MAX(created_at) AS t FROM messages WHERE thread_id=?', threadId)[0]?.t;
+    const after = typeof latest === 'string' ? Date.parse(latest) + 1 : 0;
+    return new Date(Number.isFinite(after) && after > now ? after : now).toISOString();
   }
 
   getMessage(messageId: string): ChatMessage | null {
@@ -1548,7 +1556,7 @@ export class WorkspaceStore {
         blocks: [...blocksByPage.values()].flat(),
         revisions: this.sql.all('SELECT id, doc FROM revisions ORDER BY page_id, new_revision DESC').map((row) => readRevisionDoc(this.sql, row)),
         threads,
-        messages: this.sql.all('SELECT id, doc FROM messages ORDER BY created_at, rid').map((row) => readMessageDoc(this.sql, row)),
+        messages: this.sql.all('SELECT id, doc FROM messages ORDER BY thread_id, ' + MESSAGE_ORDER).map((row) => readMessageDoc(this.sql, row)),
         agents: this.listAgents(),
         attachments: [...this.attachmentMap().keys()].map((id) => this.getAttachment(id)!),
         recent: this.setting<RecentItem[]>('recent', []),
