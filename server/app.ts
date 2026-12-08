@@ -141,6 +141,19 @@ function legacySessionToken(code: string): string {
 const LOGIN_FAILURE_LIMIT = 10;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 
+/**
+ * If-None-Match uses weak comparison (RFC 9110 §13.1.2). Cloudflare turns a strong ETag into `W/"…"` whenever it
+ * compresses the response, so clients send the weak form back; an exact string comparison never matched in production.
+ */
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const opaque = etag.replace(/^W\//, '');
+  return header.split(',').some((candidate) => {
+    const value = candidate.trim();
+    return value === '*' || value.replace(/^W\//, '') === opaque;
+  });
+}
+
 function isLoopbackOrAllowedHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost')) return true;
@@ -369,7 +382,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const body = jsonCache.get('page:' + page.id, store.cacheVersion('pages', 'blocks'), () => JSON.stringify(store.getPage(page.id)));
     const etag = `"page-${crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27)}-${supportsSymbolIcons(c) ? 'symbol-v1' : 'legacy'}"`;
     c.header('ETag', etag);
-    if (c.req.header('If-None-Match') === etag) {
+    if (etagMatches(c.req.header('If-None-Match'), etag)) {
       return c.body(null, 304);
     }
     return c.body(body, 200, { 'Content-Type': 'application/json; charset=UTF-8' });

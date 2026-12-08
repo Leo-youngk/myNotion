@@ -10,7 +10,7 @@ import type { Hono } from 'hono';
 import { createApiApp, type BlobStorage } from '../server/app';
 import { WorkspaceStore } from '../server/db/store';
 import { durableObjectSql, type SqlDriver } from '../server/db/sql';
-import { ensureSchema, importDatabase, migrateLegacyRecords, setMeta, storageState, SCHEMA_VERSION } from '../server/db/schema';
+import { ensureSchema, getMeta, importDatabase, migrateLegacyRecords, setMeta, storageState, SCHEMA_VERSION } from '../server/db/schema';
 import type { WorkspaceDatabase } from '../server/db/seed';
 import { AgentOrchestrator } from '../server/ai/orchestrator';
 import { ProviderSettings } from '../server/ai/providerSettings';
@@ -110,7 +110,14 @@ export class WorkspaceDO extends DurableObject<Env> {
           const legacy = await loadLegacyKvWorkspace(ctx.storage);
           if (legacy) this.sql.transaction(() => { importDatabase(this.sql, legacy); setMeta(this.sql, 'schema_version', String(SCHEMA_VERSION)); });
         }
-        if (state === 'legacy' && !migrateLegacyRecords(this.sql, MIGRATION_SLICE_MS)) { this.migrating = true; return; }
+        if (state === 'legacy') {
+          // Point-in-time recovery handle for the state just before the one-time migration (kept 30 days by Cloudflare).
+          if (!getMeta(this.sql, 'pre_migration_bookmark')) {
+            const bookmark = await ctx.storage.getCurrentBookmark().catch(() => '');
+            if (bookmark) setMeta(this.sql, 'pre_migration_bookmark', bookmark);
+          }
+          if (!migrateLegacyRecords(this.sql, MIGRATION_SLICE_MS)) { this.migrating = true; return; }
+        }
         await this.boot();
       } catch (error) {
         this.bootError = error instanceof Error ? error.message : String(error);

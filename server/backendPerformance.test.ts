@@ -83,6 +83,9 @@ test('cached page responses and ETags follow children/backlinks and bootstrap fo
   let builds = 0;
   store.getPage = (id) => { builds++; return originalGet(id); };
   assert.equal((await app.request('/api/pages/' + page.id, { headers: { 'If-None-Match': etag } })).status, 304);
+  // Cloudflare weakens the ETag (W/"…") when it compresses a response; revalidation must still match.
+  assert.equal((await app.request('/api/pages/' + page.id, { headers: { 'If-None-Match': 'W/' + etag } })).status, 304);
+  assert.equal((await app.request('/api/pages/' + page.id, { headers: { 'If-None-Match': '"other", W/' + etag } })).status, 304);
   await app.request('/api/pages/' + page.id);
   assert.equal(builds, 0, 'cached/304 responses must skip page reconstruction');
   const source = store.createPage({ title: 'backlink', blocks: [{ type: 'paragraph', content: `[[${page.id}|parent]]`, parentBlockId: null, props: {} }] });
