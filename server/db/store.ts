@@ -711,6 +711,7 @@ export class WorkspaceStore {
         type: b.type, content: b.content ?? '', props: b.props ? { ...b.props } : {}, updatedAt: now,
       }))
       : [{ id: this.nextId('blk'), pageId: id, parentBlockId: null, orderKey: 1000, type: 'paragraph', content: '', props: {}, updatedAt: now }];
+    if (input.actor === 'ai') this.guardAiImages(initialBlocks);
     this.validateBlocks(initialBlocks, id, new Set());
     this.savePage(page);
     initialBlocks.forEach((block, index) => writeBlock(this.sql, block, (index + 1) * 1024));
@@ -769,6 +770,30 @@ export class WorkspaceStore {
         visited.add(cursor);
         cursor = index.get(cursor)!.parentBlockId;
       }
+    }
+  }
+
+  /**
+   * An image loads by itself when a page opens, so its URL is a request the AI could use to send note text to a
+   * third party (prompt injection from a web page or transcript). Images the AI writes may point at workspace
+   * attachments, YouTube thumbnails or URLs already present in this workspace (moving, copying or restoring the
+   * user's own images); any other external image becomes a link the user can choose to open.
+   */
+  private guardAiImages(blocks: Block[]): void {
+    for (const block of blocks) {
+      if (block.type !== 'image') continue;
+      const url = String(block.props.url ?? '').trim();
+      if (!/^(https?:)?\/\//i.test(url)) continue;
+      let host = '';
+      try { host = new URL(url, 'https://app.invalid').hostname; } catch { /* treated as external */ }
+      if (host === 'i.ytimg.com' && /^https:/i.test(url)) continue;
+      const known = this.sql.all('SELECT 1 AS one FROM blocks WHERE instr(doc, ?) > 0 LIMIT 1', url).length > 0
+        || this.sql.all('SELECT 1 AS one FROM revisions WHERE instr(doc, ?) > 0 LIMIT 1', url).length > 0;
+      if (known) continue;
+      const label = (block.props.caption || block.props.fileName || '图片').replace(/[[\]]/g, '');
+      block.type = 'paragraph';
+      block.content = `[${label}](${url})`;
+      block.props = {};
     }
   }
 
@@ -848,6 +873,7 @@ export class WorkspaceStore {
     const now = new Date().toISOString();
     const { blocks: existingBlocks, positions } = readBlocks(this.sql, pageId);
     const updatedBlocks = applyBlockOperations(existingBlocks, pageId, input.operations, now, () => this.nextId('blk'));
+    if (input.actor === 'ai') this.guardAiImages(updatedBlocks);
     this.validateBlocks(updatedBlocks, pageId, new Set(positions.keys()));
 
     // Write only what changed. A block whose fields are unchanged keeps its timestamp even if others moved.

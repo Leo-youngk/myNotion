@@ -130,6 +130,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [stack, setStack] = useState<Route[]>(() => (openTrash ? [{ kind: 'trash' }] : []));
   const [typography, setTypography] = useState(() => loadTypographyPreferences());
   const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof recoverableDrafts>>>([]);
+  const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
   const [envProviderIds, setEnvProviderIds] = useState<ReadonlySet<string>>(() => new Set());
   const [fetchedAuthRequired, setFetchedAuthRequired] = useState(false);
   const [showAiUsage, setShowAiUsage] = useState(readShowAiUsage);
@@ -578,7 +579,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {showLogout && (
         <SettingsGroup>
           <SettingsRow label="退出登录" tone="destructive" center onClick={() => void onLogout().catch(() => onNotify('退出失败'))} />
-          <SettingsRow label="退出所有设备" tone="destructive" center onClick={() => void api.logoutEverywhere().then(() => onLogout()).catch(() => onNotify('退出失败'))} />
+          <SettingsRow label="退出所有设备" tone="destructive" center onClick={() => setConfirmLogoutAll(true)} />
         </SettingsGroup>
       )}
     </SettingsPage>
@@ -613,6 +614,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       <SettingsStack root={root} screens={screens} onPop={pop} />
 
+      <ActionSheet open={confirmLogoutAll} title="退出所有设备？" onClose={() => setConfirmLogoutAll(false)}>
+        <div className="px-2 pb-2 space-y-2">
+          <p className="px-2 pt-1 text-[14.5px] leading-[1.5] text-[#6D6D72] dark:text-[#8D8D93]">
+            包括这台设备在内，所有已登录的设备都需要重新输入访问码。尚未同步的编辑会保留，重新登录后自动上传。
+          </p>
+          <button
+            type="button"
+            onClick={() => { setConfirmLogoutAll(false); void api.logoutEverywhere().then(() => onLogout()).catch(() => onNotify('退出失败')); }}
+            className="w-full h-12 rounded-xl bg-[#FF3B30] text-white text-[16px] font-semibold"
+          >
+            退出所有设备
+          </button>
+          <button
+            type="button"
+            onClick={() => setConfirmLogoutAll(false)}
+            className="w-full h-12 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-[16px] text-[#191919] dark:text-[#EBEBEB]"
+          >
+            取消
+          </button>
+        </div>
+      </ActionSheet>
       {/* Restore from backup: destructive confirm */}
       <ActionSheet open={Boolean(backup)} title="从备份恢复" onClose={() => { if (!backupBusy) setBackup(null); }}>
         <div className="px-2 pb-2 space-y-2">

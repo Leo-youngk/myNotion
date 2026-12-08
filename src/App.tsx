@@ -14,7 +14,7 @@ import type {
 import { api } from './lib/api';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
-import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
+import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, persistLocalPageDrafts, replayOfflineQueue, unsyncedDraftKeys } from './lib/offlineSync';
 import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCache';
 import { blocksToMarkdown } from './lib/workspaceLogic';
 import { clearPagePresentations } from './lib/pagePresentation';
@@ -421,12 +421,14 @@ export default function App() {
     setSideAi(null);
     setSearchQuery('');
     setOpenTrashOnSettings(false);
+    // Unsynced edits outlive the session: they are written out, kept through the clean-up and uploaded after sign-in.
+    await persistLocalPageDrafts().catch(() => {});
     clearPageSyncSessions();
     threadCache.clear();
     pageCache.clear();
     try {
       try { localStorage.removeItem('mynotion-cache-session'); } catch { /* storage unavailable */ }
-      await offlineStore.clearPrivate();
+      await offlineStore.clearPrivate(await unsyncedDraftKeys().catch(() => new Set<string>()));
     } catch {
       notify('本地缓存未能清理，请在 Safari 网站设置中删除本应用数据。');
     }
@@ -445,6 +447,8 @@ export default function App() {
     loadSearchView,
     loadSettingsView,
     loadNotionEditor,
+    // KaTeX and highlight.js: prepared before the first formula or code block, so it never paints as raw source.
+    () => import('./components/Markdown').then((module) => module.warmMarkdownPlugins()),
   ]), []);
 
   useEffect(() => {
@@ -1357,7 +1361,12 @@ export default function App() {
           onClose={() => { setOpenTrashOnSettings(false); handleCloseOverlay(); }}
           openTrash={openTrashOnSettings}
           onTrashHandled={() => setOpenTrashOnSettings(false)}
-          onLogout={async () => { await api.logout(); await endSession(); }}
+          onLogout={async () => {
+            // Upload pending edits while the session is still valid; whatever cannot be sent stays on the device.
+            await Promise.race([replayOfflineQueue().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 4000))]);
+            await api.logout();
+            await endSession();
+          }}
           onProvidersChanged={(providers) => setData((previous) => previous && { ...previous, providers })}
           onChangeTheme={(t) => void handleChangeTheme(t)}
           onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}

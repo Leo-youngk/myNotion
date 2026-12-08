@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STICK_THRESHOLD_PX, StickToBottom, USER_MOTION_QUIET_MS } from './chatStickToBottom';
+import { STICK_THRESHOLD_PX, StickToBottom, TOUCH_STALE_MS, USER_MOTION_QUIET_MS } from './chatStickToBottom';
 
 const Q = USER_MOTION_QUIET_MS;
 
@@ -143,4 +143,17 @@ test('model check: following only ever changes through scroll events, over rando
       }
     }
   }
+});
+
+test('a touch whose touchend never arrives expires instead of blocking the feed forever (review R2-4c)', () => {
+  const s = new StickToBottom();
+  s.touchStart(1_000);
+  assert.equal(s.canWrite(2_000), false, 'a resting finger is respected');
+  assert.equal(s.nextWriteAt(2_000), 1_000 + TOUCH_STALE_MS, 'a timer re-checks when the touch would go stale');
+  s.scrolled(400, 300, 5_000); // the finger moves: the touch is alive again
+  assert.equal(s.canWrite(5_000 + TOUCH_STALE_MS - 1), false);
+  assert.equal(s.canWrite(5_000 + TOUCH_STALE_MS + USER_MOTION_QUIET_MS), s.following, 'after the stale window the feed follows again if it was locked');
+  const lost = new StickToBottom();
+  lost.touchStart(0);
+  assert.equal(lost.canWrite(TOUCH_STALE_MS + USER_MOTION_QUIET_MS + 1), true, 'a lost touchend no longer stops following for good');
 });

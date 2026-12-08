@@ -214,6 +214,17 @@ function stabilizeInlineTail(input: string): string {
     }
     if (openCodeTicks > 0) continue;
 
+    if (ch === '$') {
+      // Inline math ($…$ or $$…$$, as remark-math parses it) is opaque: `$x^*$` or `$f*g$` hold no emphasis.
+      let run = 1;
+      while (tail[i + run] === '$') run++;
+      const delimiter = '$'.repeat(run);
+      const close = tail.indexOf(delimiter, i + run);
+      if (close < 0) break; // Formula still arriving: nothing after it can open or close emphasis yet.
+      i = close + run - 1;
+      continue;
+    }
+
     if (ch === '*') {
       let end = i;
       while (tail[end] === '*') end++;

@@ -1736,7 +1736,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
         onTouchStart={(e) => {
-          stick.touchStart();
+          stick.touchStart(performance.now());
           if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
             modalPullActiveRef.current = true;
             modalPullHandlers.onTouchStart(e);

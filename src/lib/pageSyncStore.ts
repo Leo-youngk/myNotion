@@ -36,13 +36,15 @@ const SNAPSHOT_PREFIX = 'page-sync-snapshot:';
 const KEPT_SUFFIX = ':kept';
 
 export const recordKey = (pageId: string) => RECORD_PREFIX + pageId;
-/** Holds a draft that had to be set aside (never discarded) when two drafts of one page could not be combined. */
-export const keptDraftKey = (pageId: string) => RECORD_PREFIX + pageId + KEPT_SUFFIX;
-const snapshotKey = (pageId: string) => SNAPSHOT_PREFIX + pageId;
-export const pageIdFromKey = (key: string) => {
-  const id = key.slice(RECORD_PREFIX.length);
-  return id.endsWith(KEPT_SUFFIX) ? id.slice(0, -KEPT_SUFFIX.length) : id;
-};
+/** A record that could not be decoded is copied here before anything can overwrite it. */
+export const UNREADABLE_PREFIX = 'page-sync-unreadable:';
+/**
+ * Holds a draft that had to be set aside (never discarded) when two drafts of one page could not be combined.
+ * Keyed by the draft's id, so a later overlap on the same page sets its own draft aside instead of replacing this one.
+ */
+export const keptDraftKey = (pageId: string, draftId: string) => RECORD_PREFIX + pageId + KEPT_SUFFIX + ':' + draftId;
+export const snapshotKey = (pageId: string) => SNAPSHOT_PREFIX + pageId;
+export const pageIdFromKey = (key: string) => key.slice(RECORD_PREFIX.length).replace(/:kept(?::[^:]*)?$/, '');
 
 type StoredDraftHead = Omit<LocalDraft, 'blocks' | 'base'> & { baseRevision: number; base?: PageWithBlocks };
 interface StoredRecord {
@@ -92,7 +94,7 @@ export function encodeRecord(
   const mark = snapshotMark(snapshot);
   if (snapshot && mark !== persistedSnapshotMark) entries.push([snapshotKey(pageId), snapshot]);
   entries.push([recordKey(pageId), stored]);
-  if (keptDraft) entries.push([keptDraftKey(pageId), { draft: keptDraft, blocked: 'conflict' } satisfies CacheRecord]);
+  if (keptDraft) entries.push([keptDraftKey(pageId, keptDraft.draftId), { draft: keptDraft, blocked: 'conflict' } satisfies CacheRecord]);
   return { entries, snapshotMark: snapshot ? mark : persistedSnapshotMark };
 }
 

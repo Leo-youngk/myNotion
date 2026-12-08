@@ -69,3 +69,12 @@ test('at every streaming prefix of a finished reply no marker the model did not 
   }
   assert.equal(stabilizeStreamingMarkdown(reply), reply, 'a finished reply is returned unchanged');
 });
+
+test('inline math is opaque to the stabilizer: a "*" inside $…$ never gains a closing star (review R2-4b)', () => {
+  for (const text of ['令 $x^*$ 为最优解，继续推导', '卷积 $f*g$ 的性质如下', '共轭 $A^*$', '这里 $a*b$', '块内 $$x^*$$ 公式']) {
+    assert.equal(stabilizeStreamingMarkdown(text), text, text);
+  }
+  // A formula still arriving holds back emphasis handling after it, and emphasis before it still closes.
+  assert.equal(stabilizeStreamingMarkdown('**重点** 令 $x^*'), '**重点** 令 $x^*');
+  assert.equal(stabilizeStreamingMarkdown('**重点 $x$ 继续'), '**重点 $x$ 继续**');
+});

@@ -114,7 +114,11 @@ export const offlineStore = {
   getThread: (threadId: string) => readCache<ChatThreadWithMessages>('thread:' + threadId),
   setThread: (thread: ChatThreadWithMessages) => write('thread:' + thread.id, thread).catch(() => undefined),
   removeThread: (threadId: string) => remove('thread:' + threadId).catch(() => undefined),
-  async clearPrivate() {
+  /**
+   * Removes everything stored for the signed-in workspace. Keys in `keep` (unsynced page drafts) survive, so an
+   * expired or revoked session never discards edits that have not reached the server yet.
+   */
+  async clearPrivate(keep: ReadonlySet<string> = new Set()) {
     cacheGeneration += 1;
     const generation = cacheGeneration;
     await runWithRetry(generation, (db) => new Promise<void>((resolve, reject) => {
@@ -124,7 +128,12 @@ export const offlineStore = {
         return;
       }
       const transaction = db.transaction(names, 'readwrite');
-      for (const name of names) transaction.objectStore(name).clear();
+      for (const name of names) {
+        const store = transaction.objectStore(name);
+        if (name !== STORE || keep.size === 0) { store.clear(); continue; }
+        const keys = store.getAllKeys();
+        keys.onsuccess = () => { for (const key of keys.result) if (!keep.has(String(key))) store.delete(key); };
+      }
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error ?? new Error('本地清理失败'));
       transaction.onerror = () => reject(transaction.error ?? new Error('本地清理失败'));

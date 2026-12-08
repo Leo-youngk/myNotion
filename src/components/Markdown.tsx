@@ -67,6 +67,11 @@ const codePlugins: LazyModule<{ rehype: PluginList }> = createLazyModule(
   (m) => ({ rehype: m.rehypeCode as unknown as PluginList }),
 );
 
+/** Loads the math and code renderers ahead of need (idle warm-up), so the first formula renders formatted. */
+export function warmMarkdownPlugins(): Promise<unknown> {
+  return Promise.allSettled([mathPlugins.load(), codePlugins.load()]);
+}
+
 /** Returns the loaded module once available (re-rendering the caller when it arrives); starts the fetch when `needed`. */
 function useLazyPlugins<T>(module: LazyModule<T>, needed: boolean): T | null {
   const [, rerender] = useReducer((count: number) => count + 1, 0);

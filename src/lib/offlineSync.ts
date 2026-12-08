@@ -3,7 +3,7 @@ import { api, ApiConflictError, ApiError } from './api';
 import { offlineStore } from './offlineStore';
 import { diffPageBlocks, editablePage, mergePageContent, sameEditingBlocks, type EditingBlock, type PageContent } from './pageMerge';
 import {
-  baseBlocksOf, encodeRecord, listRecordKeys, loadRecord, pageIdFromKey, recordKey, snapshotMark,
+  baseBlocksOf, encodeRecord, listRecordKeys, loadRecord, pageIdFromKey, recordKey, snapshotKey, snapshotMark, UNREADABLE_PREFIX,
   type CacheRecord, type LocalDraft,
 } from './pageSyncStore';
 import { generateUuid } from './uuid';
@@ -101,7 +101,7 @@ export class PageSync {
       this.hydrated = true;
       this.status = 'error';
       // A record that cannot be rebuilt would be overwritten by the next save: keep a copy of the raw bytes.
-      void offlineStore.read(recordKey(this.pageId)).then((raw) => raw && offlineStore.write('page-sync-unreadable:' + this.pageId, raw)).catch(() => {});
+      void offlineStore.read(recordKey(this.pageId)).then((raw) => raw && offlineStore.write(UNREADABLE_PREFIX + this.pageId, raw)).catch(() => {});
       const queued = this.queuedStage;
       this.queuedStage = null;
       if (queued) this.commitStage(queued.content, queued.summary, queued.basis);
@@ -294,12 +294,15 @@ export class PageSync {
   }
 
   flush(): Promise<void> {
-    if (this.active) return this.active;
+    // Leaving the page or going to the background asks for a flush. The coalesced local write must land now,
+    // even while a push is in flight: iOS may suspend the app before that push (or the timer) completes.
+    const persisted = this.persistTimer ? this.saveLocal().catch(() => {}) : null;
+    if (this.active) return persisted ? Promise.all([this.active, persisted]).then(() => undefined) : this.active;
     clearTimeout(this.timer);
     const run = async () => {
       await this.ready;
-      // Leaving the page or going to the background asks for a flush: do not leave a coalesced write waiting on a timer.
-      if (this.persistTimer) await this.saveLocal().catch(() => {});
+      if (persisted) await persisted;
+      else if (this.persistTimer) await this.saveLocal().catch(() => {});
       while (!this.disposed && this.record.draft && !this.record.blocked) {
         if (!await this.pushOne()) break;
       }
@@ -477,6 +480,23 @@ export async function recoverableDrafts(): Promise<{ draft: LocalDraft; reason: 
   const keys = await listRecordKeys();
   const stored = await Promise.all(keys.map((key) => loadRecord(key).catch(() => undefined)));
   return stored.flatMap((entry) => entry?.record.draft && entry.record.blocked ? [{ draft: entry.record.draft, reason: entry.record.blocked }] : []);
+}
+
+/**
+ * IndexedDB keys holding edits the server has not acknowledged: drafts, in-flight jobs, set-aside drafts and copies
+ * of unreadable records, plus the snapshots they are based on. Signing out keeps these, so nothing typed is lost.
+ */
+export async function unsyncedDraftKeys(): Promise<Set<string>> {
+  const keep = new Set<string>();
+  for (const key of await offlineStore.keys(UNREADABLE_PREFIX).catch(() => [] as IDBValidKey[])) keep.add(String(key));
+  for (const key of await listRecordKeys().catch(() => [] as string[])) {
+    const entry = await loadRecord(key).catch(() => null);
+    if (entry === null || entry?.record.draft || entry?.record.job) {
+      keep.add(key); // An unreadable record is kept as well: it may hold a draft.
+      keep.add(snapshotKey(pageIdFromKey(key)));
+    }
+  }
+  return keep;
 }
 
 export async function replayOfflineQueue(): Promise<void> {

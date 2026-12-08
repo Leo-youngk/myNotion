@@ -69,14 +69,15 @@ test('image policy edge cases: protocol-relative, backslash, plain http, look-al
   assert.equal(classifyImageSource('https://xn--80ak6aa92e.example/a.png', origin).kind === 'external' && (classifyImageSource('https://xn--80ak6aa92e.example/a.png', origin) as { host: string }).host, 'xn--80ak6aa92e.example', 'punycode is displayed, not the homograph');
 });
 
-test('every host the renderer auto-loads is allowed by the CSP, and the CSP allows no other remote image host', () => {
+test('every host the renderer auto-loads is allowed by the CSP; the CSP still loads images the user put in pages', () => {
+  // Model replies never auto-load remote images (classifyImageSource), and AI writes cannot add new remote image
+  // blocks (WorkspaceStore.guardAiImages). Images the user inserted into pages keep loading, so img-src allows https:.
   const headers = readFileSync(new URL('../../public/_headers', import.meta.url), 'utf8');
   const csp = /Content-Security-Policy:\s*(.+)/.exec(headers)?.[1] ?? '';
   const imgSrc = /img-src([^;]*)/.exec(csp)?.[1].trim().split(/\s+/) ?? [];
-  const remote = imgSrc.filter((token) => /^https?:/.test(token) || token === '*' || token.includes('*'));
-  assert.deepEqual(remote.sort(), AUTO_LOAD_IMAGE_HOSTS.map((host) => 'https://' + host).sort());
-  for (const token of ["'self'", 'data:', 'blob:']) assert.ok(imgSrc.includes(token), token);
-  assert.ok(!imgSrc.includes('https:') && !imgSrc.includes('http:'));
+  for (const host of AUTO_LOAD_IMAGE_HOSTS) assert.ok(imgSrc.includes('https:') || imgSrc.includes('https://' + host), host);
+  for (const token of ["'self'", 'data:', 'blob:', 'https:']) assert.ok(imgSrc.includes(token), token);
+  assert.ok(!imgSrc.includes('http:') && !imgSrc.includes('*'), 'no plain-http or wildcard image sources');
 });
 
 const nextFrame = () => new Promise<void>((resolve) => dom.requestAnimationFrame(() => resolve()));
@@ -114,6 +115,17 @@ test('highlight.js loads on first code block and stays out of the streaming tail
     await settle();
     assert.ok(done.host.querySelector('.hljs-keyword'), 'finished code is highlighted once the chunk loaded');
   } finally { await done.close(); }
+});
+
+test('after the idle warm-up the first formula and code block render formatted on the first commit (review R2-3a)', async () => {
+  const { warmMarkdownPlugins } = await import('../components/Markdown');
+  await warmMarkdownPlugins();
+  const view = await mount(React.createElement(Markdown, { text: '能量 $$E = mc^2$$ 与\n\n```js\nconst x = 1;\n```' }));
+  try {
+    assert.ok(view.host.querySelector('.katex'), 'math is rendered on the first commit');
+    assert.ok(!view.host.textContent!.includes('$$'), 'no raw $$ flash');
+    assert.ok(view.host.querySelector('.hljs-keyword'), 'code is highlighted on the first commit');
+  } finally { await view.close(); }
 });
 
 test('plain replies render without math or code output', async () => {
