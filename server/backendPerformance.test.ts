@@ -1,10 +1,9 @@
 import { parseAttachment } from './files/parse';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { WorkspaceStore, WorkspacePersistenceError } from './db/store';
 import { createSeedDatabase } from './db/seed';
-import { DurableWorkspacePersistence, type WorkspaceSqlStorage } from '../worker/persistence';
+import { recordingStorage } from './db/testing';
 import { AttachmentService } from './files/attachments';
 import { SseTransport } from './sseTransport';
 import parser from '../worker/parser';
@@ -13,59 +12,41 @@ import { ProviderSettings } from './ai/providerSettings';
 import { createApiApp } from './app';
 import { listProviderModels, setProxiedFetch } from './ai/providers';
 
-function sqliteStorage() {
-  const db = new DatabaseSync(':memory:');
-  const queries: { query: string; bindings: unknown[] }[] = [];
-  let fail = false;
-  const storage: WorkspaceSqlStorage = {
-    sql: { exec(query, ...bindings) {
-      queries.push({ query, bindings });
-      if (fail && query.startsWith('INSERT')) throw new Error('injected SQL failure');
-      return db.prepare(query).all(...bindings as never[]) as Record<string, unknown>[];
-    } },
-    transactionSync<T>(fn: () => T): T {
-      db.exec('BEGIN');
-      try { const result = fn(); db.exec('COMMIT'); return result; }
-      catch (error) { db.exec('ROLLBACK'); throw error; }
-    },
-    get: (async (key: string | string[]) => Array.isArray(key) ? new Map() : undefined) as WorkspaceSqlStorage['get'],
-  };
-  return { storage, queries, fail: () => { fail = true; }, close: () => db.close() };
-}
-
-test('one-block edits encode only the changed entity, survive reload/reorder/delete, and roll back atomically', async () => {
-  const sql = sqliteStorage();
+test('one-block edits write one row, Enter writes one row, reload is identical, and failures roll back atomically', () => {
+  const sql = recordingStorage();
   try {
-    const persistence = await DurableWorkspacePersistence.open(sql.storage);
-    const store = new WorkspaceStore(persistence);
+    const store = new WorkspaceStore(sql.sql);
     const pages = Array.from({ length: 20 }, (_, p) => store.createPage({ title: 'page ' + p,
       blocks: Array.from({ length: 10 }, (_, b) => ({ type: 'paragraph' as const, content: `${p}:${b}`, parentBlockId: null, props: {} })) }));
     const page = pages[0];
     const block = page.blocks[0];
-    sql.queries.length = 0;
-    let encodes = 0;
-    const stringify = JSON.stringify;
-    JSON.stringify = ((value: unknown, ...args: unknown[]) => {
-      if (value && typeof value === 'object' && 'pageId' in value && 'type' in value && 'orderKey' in value) encodes++;
-      return (stringify as (...args: unknown[]) => string)(value, ...args);
-    }) as typeof JSON.stringify;
-    try { store.applyPageOps(page.id, { baseRevision: 1, operations: [{ type: 'update', blockId: block.id, content: 'changed' }] }); }
-    finally { JSON.stringify = stringify; }
-    assert.equal(encodes, 1, 'unrelated blocks must not be serialized');
-    assert.deepEqual(sql.queries.filter((item) => item.query.startsWith('INSERT') && item.bindings[0] === 'blocks').map((item) => item.bindings[1]), [block.id]);
-    store.applyPageOps(page.id, { operations: [{ type: 'reorder', blockIds: page.blocks.map((b) => b.id).reverse() }] });
+    sql.statements.length = 0;
+    store.applyPageOps(page.id, { baseRevision: 1, operations: [{ type: 'update', blockId: block.id, content: 'changed' }] });
+    assert.deepEqual(sql.writes('blocks').map((item) => item.bindings[0]), [block.id], 'unrelated blocks are not rewritten');
+
+    // The client sends the whole page on structural edits; only the inserted block is new.
+    const current = store.getPage(page.id)!;
+    const withEnter = [...current.blocks.slice(0, 3), { id: 'enter-block', type: 'paragraph' as const, content: '', parentBlockId: null, props: {} }, ...current.blocks.slice(3)];
+    sql.statements.length = 0;
+    store.applyPageOps(page.id, { baseRevision: current.revision, operations: [{ type: 'replace_all', blocks: withEnter }] });
+    assert.deepEqual(sql.writes('blocks').map((item) => item.bindings[0]), ['enter-block'], 'an Enter key writes one block row');
+    assert.deepEqual(store.getPage(page.id)!.blocks.map((b) => b.id), withEnter.map((b) => b.id));
+    assert.deepEqual(store.getPage(page.id)!.blocks.map((b) => b.orderKey), withEnter.map((_, i) => (i + 1) * 1000), 'orderKey stays the public dense rank');
+
+    store.applyPageOps(page.id, { operations: [{ type: 'reorder', blockIds: store.getPage(page.id)!.blocks.map((b) => b.id).reverse() }] });
     store.applyPageOps(page.id, { operations: [{ type: 'delete', blockId: block.id }] });
-    const reopened = await DurableWorkspacePersistence.open(sql.storage);
-    sql.queries.length = 0;
-    const reloaded = new WorkspaceStore(reopened);
-    assert.ok(!sql.queries.some((item) => item.bindings[0] === 'blocks' || item.bindings[0] === 'revisions' || item.bindings[0] === 'messages'), 'large fields stay lazy at startup');
+    sql.statements.length = 0;
+    const reloaded = new WorkspaceStore(sql.sql);
+    assert.ok(!sql.statements.some((item) => /\b(blocks|revisions|messages|attachment_text)\b/.test(item.query) && /^\s*SELECT/i.test(item.query)), 'large tables are not read at startup');
     assert.deepEqual(reloaded.getPage(page.id), store.getPage(page.id));
     const before = reloaded.getPage(page.id)!;
-    const cursor = reloaded.eventsSince(0).cursor;
-    sql.fail();
+    const cursor = reloaded.eventCursor();
+    sql.fail((query) => /^\s*INSERT/i.test(query));
     assert.throws(() => reloaded.applyPageOps(page.id, { operations: [{ type: 'update', blockId: before.blocks[0].id, content: 'must roll back' }] }), WorkspacePersistenceError);
+    sql.fail(null);
     assert.deepEqual(reloaded.getPage(page.id), before);
-    assert.equal(reloaded.eventsSince(0).cursor, cursor);
+    assert.equal(reloaded.eventCursor(), cursor);
+    assert.deepEqual(new WorkspaceStore(sql.sql).getPage(page.id), before, 'nothing partial reached storage');
   } finally { sql.close(); }
 });
 

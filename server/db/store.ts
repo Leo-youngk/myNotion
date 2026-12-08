@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createEmptyTelemetryState, recordTelemetryEvent, summarizeTelemetry, type AiTelemetryEvent } from '../ai/telemetry';
+import { createEmptyTelemetryState, recordTelemetryEvent, summarizeTelemetry, type AiTelemetryEvent, type AiTelemetryState } from '../ai/telemetry';
 import type {
   AgentCapabilityProfile,
   AiAvatarId,
@@ -29,7 +29,6 @@ import {
   cloneBlocksWithFreshIds,
   isValidBlockType,
   blocksToMarkdown,
-  extractBacklinkIds,
   extractBlockPlainText,
   extractSnippet,
   normalizeSearchText,
@@ -37,7 +36,13 @@ import {
 } from '../../src/lib/workspaceLogic';
 import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
-import { WorkspaceEvents, type WorkspaceField } from './events';
+import { memorySql, type SqlDriver, type SqlRow } from './sql';
+import {
+  SCHEMA_VERSION, deleteBlock, dropLarge, ensureSchema, getMeta, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
+  readMessageDoc, readRevisionDoc, setMeta, storageState, writeAgent, writeAppliedOp, writeAttachment, writeBlock, writeChange,
+  writeCheckpoint, writeMessage, writePage, writeRevision, writeRun, writeSetting, writeThread, writeToolOperation,
+  type AppliedOp, type SettingField,
+} from './schema';
 import {
   BUILT_IN_AGENTS,
   DEEP_CHAT_AGENT_ID,
@@ -47,6 +52,9 @@ import {
   isYoutubeEnabledForAgent,
   resolveAgentCapabilityProfile,
 } from '../ai/agentProfiles';
+
+/** Names of workspace parts, as in the backup format; used for cache dependency versions. */
+export type WorkspaceField = keyof WorkspaceDatabase;
 
 export class WorkspacePersistenceError extends Error {
   constructor(cause: unknown) { super('保存工作区失败，请重试。', { cause }); }
@@ -65,66 +73,137 @@ export class RevisionConflictError extends Error {
   }
 }
 
-/** Where the workspace document lives: a JSON file on Node, Durable Object storage on Cloudflare. */
-export interface StorePersistence {
-  load(): WorkspaceDatabase | null;
-  /**
-   * `entities` (optional) lists, per field, the only entity keys that changed (message IDs, run IDs, event
-   * seqs). Fields absent from it changed arbitrarily. Implementations may ignore it and rewrite everything.
-   */
-  save(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, entities?: ReadonlyMap<WorkspaceField, ReadonlySet<string>>): void;
-}
+type EventContext = Pick<WorkspaceEvent, 'source' | 'operationId'>;
+type Tracked = 'page' | 'thread' | 'agent' | 'attachment';
+type AttachmentEntry = { record: AttachmentRecord; position: number; hasText: boolean };
 
 const EMPTY_VAULT: Record<string, string> = {};
+const DAY_MS = 86_400_000;
+/** Continuous typing folds into one history entry for this long; AI edits and restores never fold. */
+const AUTOSAVE_GROUP_MS = 5 * 60_000;
+/** History keeps at least the latest checkpoints per page, then one per day for 30 days, then one per month. */
+const RECENT_REVISIONS = 40;
+const RETAINED_EVENTS = 5000;
+const DEFAULT_USER_SUMMARY = '编辑页面内容';
+
+/** Every SQL failure surfaces as a persistence error; domain errors thrown by store logic pass through unchanged. */
+function guarded(sql: SqlDriver): SqlDriver {
+  const wrap = <T>(fn: () => T): T => {
+    try { return fn(); } catch (error) { throw error instanceof WorkspacePersistenceError ? error : new WorkspacePersistenceError(error); }
+  };
+  return {
+    all: (query, ...bindings) => wrap(() => sql.all(query, ...bindings)),
+    run: (query, ...bindings) => wrap(() => sql.run(query, ...bindings)),
+    transaction<T>(fn: () => T): T {
+      let completed = false;
+      try {
+        return sql.transaction(() => { const result = fn(); completed = true; return result; });
+      } catch (error) {
+        // A failure after fn returned is the commit itself.
+        if (completed && !(error instanceof WorkspacePersistenceError)) throw new WorkspacePersistenceError(error);
+        throw error;
+      }
+    },
+  };
+}
+
+/**
+ * Positions for blocks in their new order. Blocks on the longest already-increasing run keep their stored
+ * position; only inserted or moved blocks get new ones, so one Enter key writes one row instead of the page.
+ */
+export function planPositions(previous: ReadonlyMap<string, number>, order: readonly string[]): number[] {
+  const n = order.length;
+  const prior = order.map((id) => previous.get(id));
+  const tails: number[] = [];
+  const tailIndex: number[] = [];
+  const parent = new Array<number>(n).fill(-1);
+  for (let i = 0; i < n; i++) {
+    const p = prior[i];
+    if (p === undefined) continue;
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (tails[mid] < p) lo = mid + 1; else hi = mid; }
+    tails[lo] = p;
+    tailIndex[lo] = i;
+    parent[i] = lo > 0 ? tailIndex[lo - 1] : -1;
+  }
+  const keep = new Array<boolean>(n).fill(false);
+  for (let i = tails.length ? tailIndex[tails.length - 1] : -1; i >= 0; i = parent[i]) keep[i] = true;
+  const positions = new Array<number>(n);
+  for (let i = 0; i < n;) {
+    if (keep[i]) { positions[i] = prior[i]!; i++; continue; }
+    let end = i;
+    while (end < n && !keep[end]) end++;
+    const count = end - i;
+    const lo = i > 0 ? positions[i - 1] : null;
+    const hi = end < n ? prior[end]! : null;
+    for (let j = 0; j < count; j++) {
+      positions[i + j] = lo === null && hi === null ? (j + 1) * 1024
+        : lo === null ? hi! - 1024 * (count - j)
+          : hi === null ? lo + 1024 * (j + 1)
+            : lo + ((hi - lo) * (j + 1)) / (count + 1);
+    }
+    i = end;
+  }
+  for (let i = 1; i < n; i++) {
+    // Midpoints eventually run out of precision; renumbering the page is rare and always correct.
+    if (!(positions[i] > positions[i - 1]) || !Number.isFinite(positions[i])) return order.map((_, index) => (index + 1) * 1024);
+  }
+  return positions;
+}
+
+const sameContent = (a: Block, b: Block) => a.type === b.type && a.content === b.content && a.parentBlockId === b.parentBlockId
+  && JSON.stringify(a.props) === JSON.stringify(b.props);
 
 export class WorkspaceStore {
-  private db: WorkspaceDatabase;
-  private events: WorkspaceEvents;
-  private dirty = new Set<WorkspaceField>();
-  /** Per-field changed entity keys since the last flush; 'all' when a field changed in an untracked way. */
-  private dirtyEntities = new Map<WorkspaceField, Set<string> | 'all'>();
+  private readonly sql: SqlDriver;
+  private readonly fts: boolean;
   private depth = 0;
-  private eventContext: Pick<WorkspaceEvent, 'source' | 'operationId'> = { source: 'user' };
-  // Lazy O(1) read indexes, invalidated whenever the underlying field mutates or rolls back.
-  private pageIndex: Map<string, Page> | null = null;
-  private blocksByPageIndex: Map<string, Block[]> | null = null;
-  private blockIndex: Map<string, Block> | null = null;
-  private backlinksIndex: Map<string, Set<string>> | null = null;
-  private threadIndex: Map<string, ChatThread> | null = null;
-  private messagesByThreadIndex: Map<string, ChatMessage[]> | null = null;
-  private searchBlocks: Map<string, { block: Block; text: string; normalized: string }[]> | null = null;
-  private searchMessages: Map<string, { message: ChatMessage; normalized: string }[]> | null = null;
+  private eventContext: EventContext = { source: 'user' };
+  // Small, hot metadata stays in memory (write-through). Blocks, history, messages and text are read per request.
+  private pages: Map<string, Page> | null = null;
+  private threads: Map<string, ChatThread> | null = null;
+  private agents: PersonalAgent[] | null = null;
+  private attachments: Map<string, AttachmentEntry> | null = null;
+  private runs: AiRunSnapshot[] | null = null;
+  private settings: Map<string, unknown> | null = null;
+  private cursor: number | null = null;
+  private titleIndex = new Map<string, { title: string; normalized: string }>();
+  // Per-transaction bookkeeping.
+  private touched = new Map<string, { kind: Tracked; id: string; before: string | null }>();
+  private touchedSettings = new Set<string>();
+  private wrote = false;
   private searchResults = new VersionCache<{ titleMatches: SearchResultItem[]; contentMatches: SearchResultItem[] }>(32);
   private fieldVersions = new Map<WorkspaceField, number>();
 
-  /** Dependency versions also cover children/backlinks; a page revision alone does not. */
+  /** Dependency versions for in-memory caches built from store reads. Bumped on every write and on rollback. */
   cacheVersion(...fields: WorkspaceField[]): string {
     return fields.map((field) => this.fieldVersions.get(field) ?? 0).join(':');
   }
 
-  constructor(private readonly persistence: StorePersistence | null = null) {
-    const loaded = persistence?.load();
-    this.db = loaded ?? createSeedDatabase();
-    const migratedAgents = this.ensureBuiltInAgents();
-    this.events = new WorkspaceEvents(this.db);
-    if (!loaded && persistence) {
-      persistence.save(this.db, new Set(Object.keys(this.db) as WorkspaceField[]));
-    } else if (migratedAgents && persistence) {
-      persistence.save(this.db, new Set<WorkspaceField>(['agents']));
+  constructor(sql: SqlDriver = memorySql()) {
+    this.sql = guarded(sql);
+    this.fts = ensureSchema(this.sql);
+    const state = storageState(this.sql);
+    if (state === 'legacy') migrateLegacyRecords(this.sql);
+    if (state === 'empty') {
+      this.sql.transaction(() => {
+        importDatabase(this.sql, createSeedDatabase());
+        setMeta(this.sql, 'schema_version', String(SCHEMA_VERSION));
+      });
+    } else if (Number(getMeta(this.sql, 'schema_version') ?? 0) < SCHEMA_VERSION) {
+      setMeta(this.sql, 'schema_version', String(SCHEMA_VERSION));
     }
+    this.sql.transaction(() => { this.ensureBuiltInAgents(); });
+    this.wrote = false;
   }
 
   private ensureBuiltInAgents(): boolean {
+    const agents = this.agentList().map((agent) => ({ ...agent }));
     let changed = false;
-    if (!Array.isArray(this.db.agents)) {
-      this.db.agents = BUILT_IN_AGENTS.map((agent) => ({ ...agent }));
-      return true;
-    }
-
     const defaultBuiltIn = BUILT_IN_AGENTS.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID)!;
     const deepChatBuiltIn = BUILT_IN_AGENTS.find((a) => a.id === DEEP_CHAT_AGENT_ID)!;
-
-    for (const agent of this.db.agents) {
+    for (const agent of agents) {
       const resolved = resolveAgentCapabilityProfile(agent);
       if (agent.capabilityProfile !== resolved) {
         agent.capabilityProfile = resolved;
@@ -137,223 +216,265 @@ export class WorkspaceStore {
         agent.name = builtIn.name;
         agent.description = builtIn.description;
         if (legacy.icons.includes(agent.icon)) agent.icon = builtIn.icon;
-        if (agent.instructions === '按用户指令整理、查找和编辑工作区。') {
-          agent.instructions = builtIn.instructions;
-        }
+        if (agent.instructions === '按用户指令整理、查找和编辑工作区。') agent.instructions = builtIn.instructions;
         changed = true;
       }
     }
-
-    if (!this.db.agents.some((a) => a.id === DEFAULT_ADMIN_AGENT_ID)) {
-      this.db.agents.unshift({ ...defaultBuiltIn });
+    if (!agents.some((a) => a.id === DEFAULT_ADMIN_AGENT_ID)) {
+      agents.unshift({ ...defaultBuiltIn });
       changed = true;
     }
-
-    if (!this.db.agents.some((a) => a.id === DEEP_CHAT_AGENT_ID || a.capabilityProfile === 'dialogue_notes')) {
-      const defaultIdx = this.db.agents.findIndex((a) => a.id === DEFAULT_ADMIN_AGENT_ID);
-      const insertAt = defaultIdx >= 0 ? defaultIdx + 1 : 0;
-      this.db.agents.splice(insertAt, 0, { ...deepChatBuiltIn });
+    if (!agents.some((a) => a.id === DEEP_CHAT_AGENT_ID || a.capabilityProfile === 'dialogue_notes')) {
+      const defaultIdx = agents.findIndex((a) => a.id === DEFAULT_ADMIN_AGENT_ID);
+      agents.splice(defaultIdx >= 0 ? defaultIdx + 1 : 0, 0, { ...deepChatBuiltIn });
       changed = true;
     }
-
     const deepReadBuiltIn = BUILT_IN_AGENTS.find((a) => a.id === DEEP_READ_AGENT_ID);
-    if (deepReadBuiltIn && !this.db.agents.some((a) => a.id === DEEP_READ_AGENT_ID || isYoutubeEnabledForAgent(a))) {
-      const chatIdx = this.db.agents.findIndex((a) => a.id === DEEP_CHAT_AGENT_ID);
-      const insertAt = chatIdx >= 0 ? chatIdx + 1 : this.db.agents.length;
-      this.db.agents.splice(insertAt, 0, { ...deepReadBuiltIn });
+    if (deepReadBuiltIn && !agents.some((a) => a.id === DEEP_READ_AGENT_ID || isYoutubeEnabledForAgent(a))) {
+      const chatIdx = agents.findIndex((a) => a.id === DEEP_CHAT_AGENT_ID);
+      agents.splice(chatIdx >= 0 ? chatIdx + 1 : agents.length, 0, { ...deepReadBuiltIn });
       changed = true;
     }
-
+    if (changed) this.saveAgents(agents, false);
     return changed;
   }
 
-  atomic<T>(fn: () => T, context = this.eventContext): T {
+  // ---------------------------------------------------------------------------------------------
+  // Transactions, caches and change events
+  // ---------------------------------------------------------------------------------------------
+
+  /** Runs fn as one transaction: every write and its change events commit together or not at all. */
+  atomic<T>(fn: () => T, context: EventContext = this.eventContext): T {
     if (this.depth) return fn();
-    const memoryBackup = this.persistence ? null : structuredClone(this.db);
     this.depth = 1;
     this.eventContext = context;
     try {
-      const result = fn();
-      this.flush();
-      return result;
+      return this.sql.transaction(() => {
+        const result = fn();
+        this.flushChanges();
+        return result;
+      });
     } catch (error) {
-      this.restoreCommitted(memoryBackup);
+      if (this.wrote) this.dropCaches();
       throw error;
     } finally {
       this.depth = 0;
       this.eventContext = { source: 'user' };
+      this.touched.clear();
+      this.touchedSettings.clear();
+      this.wrote = false;
     }
   }
 
-  private invalidateIndexes(fields?: Iterable<WorkspaceField>): void {
-    if (!fields) {
-      this.pageIndex = null;
-      this.blocksByPageIndex = null;
-      this.blockIndex = null;
-      this.backlinksIndex = null;
-      this.threadIndex = null;
-      this.messagesByThreadIndex = null;
-      this.searchBlocks = null;
-      this.searchMessages = null;
-      for (const field of Object.keys(this.db) as WorkspaceField[]) this.fieldVersions.set(field, (this.fieldVersions.get(field) ?? 0) + 1);
-      return;
+  private dropCaches(): void {
+    this.pages = this.threads = this.attachments = this.settings = null;
+    this.agents = this.runs = null;
+    this.cursor = null;
+    this.titleIndex.clear();
+    for (const field of ['pages', 'blocks', 'revisions', 'threads', 'messages', 'agents', 'attachments', 'recent', 'theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar',
+      'providerVault', 'pendingBlobDeletes', 'aiTelemetry', 'aiRuns', 'toolOperations', 'appliedOps', 'workspaceEvents', 'eventCursor'] as WorkspaceField[]) this.bump(field);
+  }
+
+  private bump(field: WorkspaceField): void {
+    this.fieldVersions.set(field, (this.fieldVersions.get(field) ?? 0) + 1);
+    this.wrote = true;
+  }
+
+  private track(kind: Tracked, id: string, current: unknown): void {
+    const key = kind + ':' + id;
+    if (!this.touched.has(key)) this.touched.set(key, { kind, id, before: current === undefined || current === null ? null : this.trackedJson(kind, current) });
+  }
+
+  private trackedJson(kind: Tracked, value: unknown): string {
+    if (kind === 'attachment') {
+      const { id, parseStatus, parseError } = value as AttachmentRecord;
+      return JSON.stringify({ id, parseStatus, parseError });
     }
-    for (const field of fields) {
-      this.fieldVersions.set(field, (this.fieldVersions.get(field) ?? 0) + 1);
-      if (field === 'pages') {
-        this.pageIndex = null;
-      } else if (field === 'blocks') {
-        this.blocksByPageIndex = null;
-        this.blockIndex = null;
-        this.backlinksIndex = null;
-        this.searchBlocks = null;
-      } else if (field === 'threads') {
-        this.threadIndex = null;
-      } else if (field === 'messages') {
-        this.messagesByThreadIndex = null;
-        this.searchMessages = null;
+    return JSON.stringify(value);
+  }
+
+  private currentTracked(kind: Tracked, id: string): unknown {
+    if (kind === 'page') return this.pageMap().get(id);
+    if (kind === 'thread') return this.threadMap().get(id);
+    if (kind === 'agent') return this.agentList().find((agent) => agent.id === id);
+    return this.attachmentMap().get(id)?.record;
+  }
+
+  private flushChanges(): void {
+    const changes: Pick<WorkspaceEvent, 'type' | 'entityId'>[] = [];
+    for (const kind of ['page', 'thread', 'agent', 'attachment'] as Tracked[]) {
+      for (const item of this.touched.values()) {
+        if (item.kind !== kind) continue;
+        const current = this.currentTracked(kind, item.id);
+        const after = current === undefined ? null : this.trackedJson(kind, current);
+        if (after === item.before) continue;
+        if (kind === 'page') {
+          const page = current as Page | undefined;
+          const prior = item.before ? JSON.parse(item.before) as Page : null;
+          changes.push({ entityId: item.id, type: !page ? 'page.deleted' : !prior ? 'page.created' : page.deletedAt && !prior.deletedAt ? 'page.trashed'
+            : !page.deletedAt && prior.deletedAt ? 'page.restored' : page.parentId !== prior.parentId ? 'page.moved' : 'page.updated' } as WorkspaceEvent);
+        } else if (kind === 'thread') changes.push({ entityId: item.id, type: current ? 'thread.updated' : 'thread.deleted' } as WorkspaceEvent);
+        else if (kind === 'agent') changes.push({ entityId: item.id, type: current ? 'agent.updated' : 'agent.deleted' } as WorkspaceEvent);
+        else changes.push({ entityId: item.id, type: 'attachment.updated' } as WorkspaceEvent);
       }
     }
-  }
-
-  private getPageIndex(): Map<string, Page> {
-    if (!this.pageIndex) {
-      this.pageIndex = new Map(this.db.pages.map((p) => [p.id, p]));
+    if (['theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar'].some((field) => this.touchedSettings.has(field))) {
+      changes.push({ type: 'settings.updated', entityId: 'workspace' } as WorkspaceEvent);
     }
-    return this.pageIndex;
-  }
-
-  private getBlocksByPageIndex(): Map<string, Block[]> {
-    if (!this.blocksByPageIndex) {
-      const map = new Map<string, Block[]>();
-      for (const b of this.db.blocks) {
-        let list = map.get(b.pageId);
-        if (!list) {
-          list = [];
-          map.set(b.pageId, list);
-        }
-        list.push(b);
-      }
-      for (const list of map.values()) {
-        list.sort((a, b) => a.orderKey - b.orderKey);
-      }
-      this.blocksByPageIndex = map;
+    if (this.touchedSettings.has('recent')) changes.push({ type: 'recent.updated', entityId: 'workspace' } as WorkspaceEvent);
+    if (!changes.length) return;
+    let cursor = this.eventCursor();
+    for (const change of changes) writeChange(this.sql, { ...change, ...this.eventContext, seq: ++cursor });
+    if (Math.floor(cursor / 250) !== Math.floor((cursor - changes.length) / 250)) {
+      this.sql.run('DELETE FROM changes WHERE seq <= ?', cursor - RETAINED_EVENTS);
     }
-    return this.blocksByPageIndex;
+    this.cursor = cursor;
+    this.bump('workspaceEvents');
+    this.bump('eventCursor');
   }
 
-  private getBacklinksIndex(): Map<string, Set<string>> {
-    if (!this.backlinksIndex) {
-      const map = new Map<string, Set<string>>();
-      for (const block of this.db.blocks) {
-        const targets = extractBacklinkIds([block]);
-        if (!targets.length) continue;
-        for (const targetId of targets) {
-          if (targetId === block.pageId) continue;
-          let sources = map.get(targetId);
-          if (!sources) {
-            sources = new Set<string>();
-            map.set(targetId, sources);
-          }
-          sources.add(block.pageId);
-        }
-      }
-      this.backlinksIndex = map;
-    }
-    return this.backlinksIndex;
-  }
-
-  private getThreadIndex(): Map<string, ChatThread> {
-    if (!this.threadIndex) {
-      this.threadIndex = new Map(this.db.threads.map((t) => [t.id, t]));
-    }
-    return this.threadIndex;
-  }
-
-  private getMessagesByThreadIndex(): Map<string, ChatMessage[]> {
-    if (!this.messagesByThreadIndex) {
-      const map = new Map<string, ChatMessage[]>();
-      for (const m of this.db.messages) {
-        let list = map.get(m.threadId);
-        if (!list) {
-          list = [];
-          map.set(m.threadId, list);
-        }
-        list.push(m);
-      }
-      for (const list of map.values()) {
-        list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      }
-      this.messagesByThreadIndex = map;
-    }
-    return this.messagesByThreadIndex;
-  }
-
-  private persist(...fields: WorkspaceField[]): void {
-    fields.forEach((field) => {
-      this.dirty.add(field);
-      this.dirtyEntities.set(field, 'all');
-    });
-    this.invalidateIndexes(fields);
-    if (!this.depth) this.flush();
-  }
-
-  /** Like persist(), but records exactly which entities of an array field changed so storage can skip the rest. */
-  private persistEntities(field: WorkspaceField, keys: Iterable<string>): void {
-    this.dirty.add(field);
-    const current = this.dirtyEntities.get(field);
-    if (current !== 'all') {
-      const set = current ?? new Set<string>();
-      for (const key of keys) set.add(key);
-      this.dirtyEntities.set(field, set);
-    }
-    this.invalidateIndexes([field]);
-    if (!this.depth) this.flush();
-  }
-
-  flush(): void {
-    if (!this.dirty.size) return;
-    try {
-      const hints = new Map<WorkspaceField, ReadonlySet<string>>();
-      for (const [field, keys] of this.dirtyEntities) if (keys !== 'all' && this.dirty.has(field)) hints.set(field, keys);
-      const appended = this.events.append(this.db, this.dirty, this.eventContext, hints);
-      if (appended.length) {
-        this.dirty.add('eventCursor').add('workspaceEvents');
-        this.dirtyEntities.set('eventCursor', 'all');
-        const events = this.dirtyEntities.get('workspaceEvents');
-        if (events !== 'all') {
-          const set = events ?? new Set<string>();
-          for (const event of appended) set.add(String(event.seq));
-          this.dirtyEntities.set('workspaceEvents', set);
-        }
-      }
-      for (const [field, keys] of this.dirtyEntities) if (keys !== 'all' && this.dirty.has(field)) hints.set(field, keys);
-      this.persistence?.save(this.db, this.dirty, hints);
-      this.dirty.clear();
-      this.dirtyEntities.clear();
-    } catch (error) {
-      if (!this.depth) this.restoreCommitted(null);
-      throw new WorkspacePersistenceError(error);
-    }
-  }
-
-  private restoreCommitted(memoryBackup: WorkspaceDatabase | null) {
-    const committed = this.persistence?.load() ?? memoryBackup;
-    if (committed) {
-      this.db = committed;
-      this.events = new WorkspaceEvents(this.db);
-    }
-    this.invalidateIndexes();
-    this.dirty.clear();
-    this.dirtyEntities.clear();
+  /** The latest change sequence number; clients poll `eventsSince(cursor)`. */
+  eventCursor(): number {
+    if (this.cursor === null) this.cursor = Number(this.sql.all('SELECT MAX(seq) AS n FROM changes')[0]?.n ?? 0);
+    return this.cursor;
   }
 
   eventsSince(after: number): { cursor: number; reset: boolean; events: WorkspaceEvent[] } {
-    const cursor = this.db.eventCursor ?? 0;
-    const history = this.db.workspaceEvents ?? [];
-    const reset = after > cursor || after < (history[0]?.seq ?? cursor + 1) - 1;
-    return { cursor, reset, events: reset ? [] : history.filter((event) => event.seq > after) };
+    const cursor = this.eventCursor();
+    const oldest = Number(this.sql.all('SELECT MIN(seq) AS n FROM changes')[0]?.n ?? cursor + 1);
+    const reset = after > cursor || after < oldest - 1;
+    if (reset || after === cursor) return { cursor, reset, events: [] };
+    const events: WorkspaceEvent[] = [];
+    for (const row of this.sql.all("SELECT seq, type, entity_id, source, operation_id FROM changes WHERE seq > ? AND type <> 'marker' ORDER BY seq", after)) {
+      const event = this.hydrateEvent(row);
+      if (event) events.push(event);
+    }
+    return { cursor, reset, events };
   }
+
+  /** Change rows carry no payload; events describe the entity's current state (clients apply state, not deltas). */
+  private hydrateEvent(row: SqlRow): WorkspaceEvent | null {
+    const base = { seq: Number(row.seq), entityId: String(row.entity_id), source: String(row.source) as WorkspaceEvent['source'],
+      ...(row.operation_id === null || row.operation_id === undefined ? {} : { operationId: String(row.operation_id) }) };
+    const type = String(row.type);
+    if (type.startsWith('page.') && type !== 'page.deleted') {
+      const page = this.pageMap().get(base.entityId);
+      return page ? { ...base, type, revision: page.revision, page: { ...page } } as WorkspaceEvent : { ...base, type: 'page.deleted' };
+    }
+    if (type === 'thread.updated') {
+      const thread = this.threadMap().get(base.entityId);
+      return thread ? { ...base, type, thread: { ...thread } } : { ...base, type: 'thread.deleted' };
+    }
+    if (type === 'agent.updated') {
+      const agent = this.agentList().find((item) => item.id === base.entityId);
+      return agent ? { ...base, type, agent: { ...agent } } : { ...base, type: 'agent.deleted' };
+    }
+    if (type === 'settings.updated') {
+      return { ...base, type, settings: { theme: this.getTheme(), defaultModelRef: this.getDefaultModelRef(), fastModelRef: this.getFastModelRef(), aiAvatar: this.getAiAvatar() } };
+    }
+    if (type === 'recent.updated') return { ...base, type, recent: this.getRecent() };
+    if (type === 'page.deleted' || type === 'thread.deleted' || type === 'agent.deleted' || type === 'attachment.updated') return { ...base, type };
+    return null;
+  }
+
+  private pageMap(): Map<string, Page> {
+    if (!this.pages) {
+      const map = new Map<string, Page>();
+      for (const row of this.sql.all('SELECT doc FROM pages')) { const page = JSON.parse(String(row.doc)) as Page; map.set(page.id, page); }
+      this.pages = map;
+    }
+    return this.pages;
+  }
+
+  private savePage(page: Page): void {
+    const map = this.pageMap();
+    this.track('page', page.id, map.get(page.id));
+    writePage(this.sql, page);
+    map.set(page.id, page);
+    this.bump('pages');
+  }
+
+  private threadMap(): Map<string, ChatThread> {
+    if (!this.threads) {
+      const map = new Map<string, ChatThread>();
+      for (const row of this.sql.all('SELECT doc FROM threads')) { const thread = JSON.parse(String(row.doc)) as ChatThread; map.set(thread.id, thread); }
+      this.threads = map;
+    }
+    return this.threads;
+  }
+
+  private saveThread(thread: ChatThread): void {
+    const map = this.threadMap();
+    const { contextCheckpoint: _checkpoint, ...stored } = thread;
+    this.track('thread', thread.id, map.get(thread.id));
+    writeThread(this.sql, thread);
+    map.set(thread.id, stored);
+    this.bump('threads');
+  }
+
+  private checkpointOf(threadId: string): ChatThread['contextCheckpoint'] | undefined {
+    const row = this.sql.all('SELECT doc FROM thread_checkpoints WHERE thread_id=?', threadId)[0];
+    return row ? JSON.parse(String(row.doc)) : undefined;
+  }
+
+  private agentList(): PersonalAgent[] {
+    if (!this.agents) this.agents = this.sql.all('SELECT doc FROM agents ORDER BY position').map((row) => JSON.parse(String(row.doc)) as PersonalAgent);
+    return this.agents;
+  }
+
+  private saveAgents(next: PersonalAgent[], tracked = true): void {
+    const previous = this.agentList();
+    const ids = new Set(next.map((agent) => agent.id));
+    if (tracked) for (const agent of [...previous, ...next]) this.track('agent', agent.id, previous.find((item) => item.id === agent.id));
+    for (const agent of previous) if (!ids.has(agent.id)) this.sql.run('DELETE FROM agents WHERE id=?', agent.id);
+    next.forEach((agent, index) => writeAgent(this.sql, agent, index));
+    this.agents = next;
+    this.bump('agents');
+  }
+
+  private attachmentMap(): Map<string, AttachmentEntry> {
+    if (!this.attachments) {
+      const withText = new Set(this.sql.all('SELECT id FROM attachment_text').map((row) => String(row.id)));
+      const map = new Map<string, AttachmentEntry>();
+      for (const row of this.sql.all('SELECT id, position, doc FROM attachments ORDER BY position')) {
+        const record = JSON.parse(String(row.doc)) as AttachmentRecord;
+        map.set(record.id, { record, position: Number(row.position), hasText: withText.has(record.id) });
+      }
+      this.attachments = map;
+    }
+    return this.attachments;
+  }
+
+  private settingMap(): Map<string, unknown> {
+    if (!this.settings) {
+      this.settings = new Map(this.sql.all('SELECT key, value FROM settings').map((row) => [String(row.key), JSON.parse(String(row.value))]));
+    }
+    return this.settings;
+  }
+
+  private setting<T>(field: SettingField, fallback: T): T {
+    const map = this.settingMap();
+    return map.has(field) ? map.get(field) as T : fallback;
+  }
+
+  private saveSetting(field: SettingField, value: unknown): void {
+    writeSetting(this.sql, field, value);
+    if (value === undefined) this.settingMap().delete(field);
+    else this.settingMap().set(field, value);
+    this.touchedSettings.add(field);
+    this.bump(field);
+  }
+
+  private runList(): AiRunSnapshot[] {
+    if (!this.runs) this.runs = this.sql.all('SELECT doc FROM ai_runs ORDER BY run_id').map((row) => JSON.parse(String(row.doc)) as AiRunSnapshot);
+    return this.runs;
+  }
+
+  private nextId(prefix: string): string {
+    return prefix + '-' + crypto.randomUUID();
+  }
+
+  // ---- Backup restore ----
 
   replaceDatabase(db: WorkspaceDatabase, preserveThreadId?: string): void {
     if (!db || !Array.isArray(db.pages) || !Array.isArray(db.blocks)) throw new Error('备份数据格式无效');
@@ -371,9 +492,7 @@ export class WorkspaceStore {
 
     const assertNonEmptyIds = (items: Array<{ id?: unknown }>, label: string) => {
       for (const item of items) {
-        if (!item || typeof item.id !== 'string' || !item.id.trim()) {
-          throw new Error(`备份包含无效的 ${label} ID`);
-        }
+        if (!item || typeof item.id !== 'string' || !item.id.trim()) throw new Error(`备份包含无效的 ${label} ID`);
       }
     };
     assertNonEmptyIds(pages, 'page');
@@ -384,98 +503,91 @@ export class WorkspaceStore {
     assertNonEmptyIds(agents, 'agent');
     assertNonEmptyIds(attachments, 'attachment');
 
-    const previous = this.db;
-    const keptBlobPaths = new Set(attachments.map((a) => a.storagePath));
-    const orphanedBlobs = previous.attachments
-      .map((a) => a.storagePath)
-      .filter((path) => path && !keptBlobPaths.has(path));
-    const pendingBlobDeletes = [...new Set([...(previous.pendingBlobDeletes || []), ...orphanedBlobs])];
+    this.atomic(() => {
+      const previousAttachments = this.listAttachments();
+      const keptBlobPaths = new Set(attachments.map((a) => a.storagePath));
+      const orphanedBlobs = previousAttachments.map((a) => a.storagePath).filter((path) => path && !keptBlobPaths.has(path));
+      const pendingBlobDeletes = [...new Set([...this.pendingBlobDeletes(), ...orphanedBlobs])];
 
-    let aiRuns: AiRunSnapshot[] = [];
-    if (preserveThreadId) {
-      const keptThread = previous.threads.find((t) => t.id === preserveThreadId);
-      if (keptThread) {
-        threads = [keptThread, ...threads.filter((t) => t.id !== preserveThreadId)];
-        messages = [
-          ...messages.filter((m) => m.threadId !== preserveThreadId),
-          ...previous.messages.filter((m) => m.threadId === preserveThreadId),
-        ];
-        aiRuns = (previous.aiRuns || []).filter((r) => r.threadId === preserveThreadId);
+      let aiRuns: AiRunSnapshot[] = [];
+      if (preserveThreadId) {
+        const kept = this.getThread(preserveThreadId);
+        if (kept) {
+          const { messages: keptMessages, ...keptThread } = kept;
+          threads = [keptThread, ...threads.filter((t) => t.id !== preserveThreadId)];
+          messages = [...messages.filter((m) => m.threadId !== preserveThreadId), ...keptMessages];
+          aiRuns = this.runList().filter((r) => r.threadId === preserveThreadId);
+        }
       }
-    }
 
-    this.db = {
-      ...seed,
-      theme: cloned.theme === 'light' || cloned.theme === 'dark' || cloned.theme === 'system' ? cloned.theme : previous.theme,
-      defaultModelRef: typeof cloned.defaultModelRef === 'string' ? cloned.defaultModelRef : previous.defaultModelRef,
-      fastModelRef: typeof cloned.fastModelRef === 'string' ? cloned.fastModelRef : previous.fastModelRef,
-      aiAvatar: isAiAvatarId(cloned.aiAvatar) ? cloned.aiAvatar : normalizeAiAvatarId(previous.aiAvatar),
-      pages,
-      blocks,
-      revisions,
-      threads,
-      messages,
-      agents,
-      attachments,
-      recent,
-      aiRuns,
-      appliedOps: {},
-      toolOperations: {},
-      providerVault: previous.providerVault,
-      pendingBlobDeletes,
-      eventCursor: previous.eventCursor || 0,
-      workspaceEvents: previous.workspaceEvents || [],
-    };
-    this.ensureBuiltInAgents();
-    this.invalidateIndexes();
-    this.persist(...(Object.keys(this.db) as WorkspaceField[]));
-  }
+      // Record the before-state of everything visible to clients, so the change log describes the restore.
+      for (const page of this.pageMap().values()) this.track('page', page.id, page);
+      for (const page of pages) this.track('page', page.id, this.pageMap().get(page.id));
+      for (const thread of this.threadMap().values()) this.track('thread', thread.id, thread);
+      for (const thread of threads) this.track('thread', thread.id, this.threadMap().get(thread.id));
+      for (const agent of this.agentList()) this.track('agent', agent.id, agent);
+      for (const agent of agents) this.track('agent', agent.id, this.agentList().find((item) => item.id === agent.id));
+      for (const { record } of this.attachmentMap().values()) this.track('attachment', record.id, record);
+      for (const record of attachments) this.track('attachment', record.id, this.attachmentMap().get(record.id)?.record);
 
-  private nextId(prefix: string): string {
-    return prefix + '-' + crypto.randomUUID();
+      importDatabase(this.sql, {
+        ...seed,
+        theme: cloned.theme === 'light' || cloned.theme === 'dark' || cloned.theme === 'system' ? cloned.theme : this.getTheme(),
+        defaultModelRef: typeof cloned.defaultModelRef === 'string' ? cloned.defaultModelRef : this.getDefaultModelRef(),
+        fastModelRef: typeof cloned.fastModelRef === 'string' ? cloned.fastModelRef : this.getFastModelRef(),
+        aiAvatar: isAiAvatarId(cloned.aiAvatar) ? cloned.aiAvatar : this.getAiAvatar(),
+        pages, blocks, revisions, threads, messages, agents, attachments, recent, aiRuns,
+        appliedOps: {},
+        toolOperations: {},
+        providerVault: this.getProviderVault() === EMPTY_VAULT ? undefined : this.getProviderVault(),
+        pendingBlobDeletes,
+      });
+      this.pages = this.threads = this.attachments = this.settings = null;
+      this.agents = this.runs = null;
+      this.titleIndex.clear();
+      for (const field of ['pages', 'blocks', 'revisions', 'threads', 'messages', 'agents', 'attachments', 'aiRuns', 'toolOperations', 'appliedOps'] as WorkspaceField[]) this.bump(field);
+      for (const field of ['theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'recent', 'pendingBlobDeletes'] as SettingField[]) { this.touchedSettings.add(field); this.bump(field); }
+      this.ensureBuiltInAgents();
+    });
   }
 
   // ---- Theme & Settings ----
 
   getTheme(): ThemePreference {
-    return this.db.theme;
+    return this.setting<ThemePreference>('theme', 'system');
   }
 
   setTheme(theme: ThemePreference): ThemePreference {
-    this.db.theme = theme;
-    this.persist('theme');
+    this.atomic(() => this.saveSetting('theme', theme));
     return theme;
   }
 
   getDefaultModelRef(): string {
-    return this.db.defaultModelRef;
+    return this.setting('defaultModelRef', '');
   }
 
   setDefaultModelRef(modelRef: string): string {
-    this.db.defaultModelRef = modelRef;
-    this.persist('defaultModelRef');
+    this.atomic(() => this.saveSetting('defaultModelRef', modelRef));
     return modelRef;
   }
 
   /** Optional faster model used for inline AI editing; empty = use default model. */
   getFastModelRef(): string {
-    return this.db.fastModelRef || '';
+    return this.setting('fastModelRef', '') || '';
   }
 
   setFastModelRef(modelRef: string): string {
-    this.db.fastModelRef = modelRef;
-    this.persist('fastModelRef');
+    this.atomic(() => this.saveSetting('fastModelRef', modelRef));
     return modelRef;
   }
 
   getAiAvatar(): AiAvatarId {
-    return normalizeAiAvatarId(this.db.aiAvatar);
+    return normalizeAiAvatarId(this.setting<AiAvatarId | undefined>('aiAvatar', undefined));
   }
 
   setAiAvatar(avatar: AiAvatarId): AiAvatarId {
     const normalized = normalizeAiAvatarId(avatar);
-    this.db.aiAvatar = normalized;
-    this.persist('aiAvatar');
+    this.atomic(() => this.saveSetting('aiAvatar', normalized));
     return normalized;
   }
 
@@ -485,84 +597,83 @@ export class WorkspaceStore {
     let title = '';
     let icon: string | null = null;
     if (kind === 'page') {
-      const p = this.db.pages.find((x) => x.id === targetId && !x.deletedAt);
-      if (!p) return this.getRecent();
+      const p = this.pageMap().get(targetId);
+      if (!p || p.deletedAt) return this.getRecent();
       title = p.title || '无标题';
       icon = p.icon;
     } else {
-      const t = this.db.threads.find((x) => x.id === targetId);
+      const t = this.threadMap().get(targetId);
       if (!t) return this.getRecent();
       title = t.title || '新对话';
-      icon = null;
     }
     const now = new Date().toISOString();
-    this.db.recent = [
+    const recent = this.setting<RecentItem[]>('recent', []);
+    this.atomic(() => this.saveSetting('recent', [
       { kind, targetId, title, icon, lastOpenedAt: now },
-      ...this.db.recent.filter((r) => !(r.kind === kind && r.targetId === targetId)),
-    ].slice(0, 20);
-    this.persist('recent');
+      ...recent.filter((r) => !(r.kind === kind && r.targetId === targetId)),
+    ].slice(0, 20)));
     return this.getRecent();
   }
 
   getRecent(): RecentItem[] {
-    const activePageMap = new Map(
-      this.db.pages.filter((p) => !p.deletedAt).map((p) => [p.id, p])
-    );
-    const threadMap = new Map(this.db.threads.map((t) => [t.id, t]));
+    const pages = this.pageMap();
+    const threads = this.threadMap();
     const out: RecentItem[] = [];
-    for (const r of this.db.recent) {
+    for (const r of this.setting<RecentItem[]>('recent', [])) {
       if (r.kind === 'page') {
-        const p = activePageMap.get(r.targetId);
-        if (p) out.push({ ...r, title: p.title || '无标题', icon: p.icon });
+        const p = pages.get(r.targetId);
+        if (p && !p.deletedAt) out.push({ ...r, title: p.title || '无标题', icon: p.icon });
       } else {
-        const t = threadMap.get(r.targetId);
+        const t = threads.get(r.targetId);
         if (t) out.push({ ...r, title: t.title || '新对话', icon: null });
       }
     }
     return out.sort((a, b) => b.lastOpenedAt.localeCompare(a.lastOpenedAt));
   }
 
+  private removeRecent(match: (item: RecentItem) => boolean): void {
+    const recent = this.setting<RecentItem[]>('recent', []);
+    const kept = recent.filter((item) => !match(item));
+    if (kept.length !== recent.length) this.saveSetting('recent', kept);
+  }
+
   // ---- Pages ----
 
   listActivePages(): Page[] {
-    return this.db.pages
+    return [...this.pageMap().values()]
       .filter((p) => !p.deletedAt)
-      .slice()
       .sort((a, b) => a.orderKey - b.orderKey || a.createdAt.localeCompare(b.createdAt));
   }
 
   listTrashedPages(): Page[] {
-    return this.db.pages
+    return [...this.pageMap().values()]
       .filter((p) => !!p.deletedAt)
-      .slice()
       .sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''));
   }
 
   getPage(pageId: string): PageWithBlocks | null {
-    const pageMap = this.getPageIndex();
-    const page = pageMap.get(pageId);
+    const pages = this.pageMap();
+    const page = pages.get(pageId);
     if (!page) return null;
-    const blocks = (this.getBlocksByPageIndex().get(pageId) ?? []).slice();
-    const children = this.db.pages
-      .filter((p) => p.parentId === pageId && !p.deletedAt)
-      .sort((a, b) => a.orderKey - b.orderKey);
-
-    const linkedBy = this.getBacklinksIndex().get(pageId);
+    const { blocks } = readBlocks(this.sql, pageId);
+    const children = [...pages.values()].filter((p) => p.parentId === pageId && !p.deletedAt).sort((a, b) => a.orderKey - b.orderKey);
     const backlinks: { pageId: string; title: string; icon: string | null }[] = [];
-    if (linkedBy) {
-      for (const sourceId of linkedBy) {
-        const linkedPage = pageMap.get(sourceId);
-        if (linkedPage && !linkedPage.deletedAt) {
-          backlinks.push({ pageId: sourceId, title: linkedPage.title, icon: linkedPage.icon });
-        }
-      }
+    for (const row of this.sql.all('SELECT DISTINCT source_page_id FROM links WHERE target_page_id=? ORDER BY source_page_id', pageId)) {
+      const linked = pages.get(String(row.source_page_id));
+      if (linked && !linked.deletedAt && linked.id !== pageId) backlinks.push({ pageId: linked.id, title: linked.title, icon: linked.icon });
     }
     return { ...page, blocks, children, backlinks };
   }
 
   /** Metadata lookup without constructing blocks, children or backlinks. */
   getPageMeta(pageId: string): Page | null {
-    return this.getPageIndex().get(pageId) ?? null;
+    return this.pageMap().get(pageId) ?? null;
+  }
+
+  private activePage(pageId: string): Page {
+    const page = this.pageMap().get(pageId);
+    if (!page || page.deletedAt) throw new PageUnavailableError();
+    return page;
   }
 
   createPage(input: {
@@ -575,102 +686,54 @@ export class WorkspaceStore {
     actor?: 'user' | 'ai';
   }): PageWithBlocks {
     if (!this.depth) return this.atomic(() => this.createPage(input), { source: input.actor || 'user', operationId: input.opId });
-    if (input.opId && Object.hasOwn(this.db.appliedOps, input.opId)) {
-      const existing = this.getPage(this.db.appliedOps[input.opId].pageId);
+    if (input.opId) {
+      const existingOp = this.appliedOp(input.opId);
+      const existing = existingOp && this.getPage(existingOp.pageId);
       if (existing) return existing;
     }
-
     const parentId = input.parentId ?? null;
-    if (parentId) {
-      const parentExists = this.db.pages.some((p) => p.id === parentId && !p.deletedAt);
-      if (!parentExists) {
-        throw new Error('目标父页面不存在或已在回收站中');
-      }
-    }
-
-    const siblings = this.db.pages.filter((p) => p.parentId === parentId && !p.deletedAt);
+    const parent = parentId ? this.pageMap().get(parentId) : null;
+    if (parentId && (!parent || parent.deletedAt)) throw new Error('目标父页面不存在或已在回收站中');
+    const siblings = [...this.pageMap().values()].filter((p) => p.parentId === parentId && !p.deletedAt);
     const maxOrder = siblings.reduce((m, s) => Math.max(m, s.orderKey), 0);
     const now = new Date().toISOString();
     const id = this.nextId('page');
-
     const page: Page = {
-      id,
-      parentId,
-      title: input.title?.trim() || '',
-      icon: input.icon ?? null,
-      coverKey: input.coverKey ?? null,
-      orderKey: maxOrder + 1000,
-      favorite: false,
-      revision: 1,
-      deletedAt: null,
-      createdAt: now,
-      updatedAt: now,
+      id, parentId, title: input.title?.trim() || '', icon: input.icon ?? null, coverKey: input.coverKey ?? null,
+      orderKey: maxOrder + 1000, favorite: false, revision: 1, deletedAt: null, createdAt: now, updatedAt: now,
     };
-
-    const initialBlocks: Block[] =
-      input.blocks && input.blocks.length > 0
-        ? input.blocks.map((b, idx) => ({
-            id: b.id || this.nextId('blk'),
-            pageId: id,
-            parentBlockId: b.parentBlockId ?? null,
-            orderKey: (idx + 1) * 1000,
-            type: b.type,
-            content: b.content ?? '',
-            props: b.props ? { ...b.props } : {},
-            updatedAt: now,
-          }))
-        : [
-            {
-              id: this.nextId('blk'),
-              pageId: id,
-              parentBlockId: null,
-              orderKey: 1000,
-              type: 'paragraph',
-              content: '',
-              props: {},
-              updatedAt: now,
-            },
-          ];
-
-    this.validateBlocks(initialBlocks, id);
-    this.db.pages.push(page);
-    this.db.blocks.push(...initialBlocks);
-    this.persistEntities('pages', [page.id]);
-    this.persistEntities('blocks', initialBlocks.map((block) => block.id));
-
+    const initialBlocks: Block[] = input.blocks && input.blocks.length > 0
+      ? input.blocks.map((b, idx) => ({
+        id: b.id || this.nextId('blk'), pageId: id, parentBlockId: b.parentBlockId ?? null, orderKey: (idx + 1) * 1000,
+        type: b.type, content: b.content ?? '', props: b.props ? { ...b.props } : {}, updatedAt: now,
+      }))
+      : [{ id: this.nextId('blk'), pageId: id, parentBlockId: null, orderKey: 1000, type: 'paragraph', content: '', props: {}, updatedAt: now }];
+    this.validateBlocks(initialBlocks, id, new Set());
+    this.savePage(page);
+    initialBlocks.forEach((block, index) => writeBlock(this.sql, block, (index + 1) * 1024));
+    this.bump('blocks');
     if (parentId) this.addSubpageLink(parentId, page, input.actor);
-
-    this.db.revisions.unshift({
-      id: this.nextId('rev'),
-      pageId: id,
-      baseRevision: 0,
-      newRevision: 1,
-      title: page.title,
-      blocksSnapshot: initialBlocks.map((b) => ({ ...b, props: { ...b.props } })),
-      actor: input.actor || 'user',
-      summary: input.actor === 'ai' ? 'AI 创建页面' : '创建页面',
-      createdAt: now,
-    });
-    this.persistEntities('revisions', [this.db.revisions[0].id]);
-
-    if (input.opId) {
-      this.recordAppliedOp(input.opId, { pageId: id, revision: 1, createdAt: now });
-    }
-
+    writeRevision(this.sql, {
+      id: this.nextId('rev'), pageId: id, baseRevision: 0, newRevision: 1, title: page.title,
+      blocksSnapshot: initialBlocks.map((b) => ({ ...b, props: { ...b.props } })), actor: input.actor || 'user',
+      summary: input.actor === 'ai' ? 'AI 创建页面' : '创建页面', createdAt: now,
+    }, now, 'checkpoint');
+    this.bump('revisions');
+    if (input.opId) this.recordAppliedOp(input.opId, { pageId: id, revision: 1, createdAt: now });
     this.touchRecent('page', id);
-    this.persist('appliedOps');
     return this.getPage(id)!;
   }
 
-  private recordAppliedOp(opId: string, entry: { pageId: string; revision: number; createdAt: string; fingerprint?: string }) {
-    const next = { ...this.db.appliedOps, [opId]: entry };
-    const entries = Object.entries(next);
-    if (entries.length > 500) {
-      entries.sort((a, b) => b[1].createdAt.localeCompare(a[1].createdAt));
-      this.db.appliedOps = Object.fromEntries(entries.slice(0, 500));
-    } else {
-      this.db.appliedOps = next;
-    }
+  private appliedOp(opId: string): AppliedOp | undefined {
+    const row = this.sql.all('SELECT doc FROM applied_ops WHERE op_id=?', opId)[0];
+    return row ? JSON.parse(String(row.doc)) as AppliedOp : undefined;
+  }
+
+  private recordAppliedOp(opId: string, entry: AppliedOp) {
+    writeAppliedOp(this.sql, opId, entry);
+    // Retention by count, checked cheaply: retries and offline replays only need recent operation IDs.
+    this.sql.run('DELETE FROM applied_ops WHERE op_id IN (SELECT op_id FROM applied_ops ORDER BY created_at DESC LIMIT -1 OFFSET 2000)');
+    this.bump('appliedOps');
   }
 
   duplicatePage(pageId: string, title?: string, actor: 'user' | 'ai' = 'user', opId?: string): PageWithBlocks {
@@ -683,19 +746,21 @@ export class WorkspaceStore {
   }
 
   private addSubpageLink(parentId: string, page: Page, actor?: 'user' | 'ai') {
-    if (this.db.blocks.some((block) => block.pageId === parentId && block.type === 'subpage' && block.props.targetPageId === page.id)) return;
+    if (this.subpageLinkBlocks(parentId, page.id).length) return;
     this.applyPageOps(parentId, { operations: [{ type: 'insert', block: {
       type: 'subpage', content: page.title, parentBlockId: null, props: { targetPageId: page.id },
     } }], actor, summary: '新增子页面链接' });
   }
 
-  private validateBlocks(blocks: Block[], pageId: string) {
+  private validateBlocks(blocks: Block[], pageId: string, existingIds: ReadonlySet<string>) {
     const index = new Map(blocks.map((block) => [block.id, block]));
-    this.blockIndex ??= new Map(this.db.blocks.map((block) => [block.id, block]));
     if (index.size !== blocks.length) throw new Error('内容块 ID 重复');
     for (const block of blocks) {
-      const previous = this.blockIndex.get(block.id);
-      if ((previous && previous.pageId !== pageId) || !isValidBlockType(block.type) || typeof block.content !== 'string') throw new Error('内容块无效');
+      if (!isValidBlockType(block.type) || typeof block.content !== 'string') throw new Error('内容块无效');
+      if (!existingIds.has(block.id)) {
+        const owner = this.sql.all('SELECT page_id FROM blocks WHERE id=?', block.id)[0];
+        if (owner && String(owner.page_id) !== pageId) throw new Error('内容块无效');
+      }
       for (let cursor = block.parentBlockId, visited = new Set([block.id]); cursor;) {
         if (visited.has(cursor) || !index.has(cursor)) throw new Error('内容块层级无效');
         visited.add(cursor);
@@ -717,33 +782,40 @@ export class WorkspaceStore {
     }
   ): PageWithBlocks {
     if (!this.depth) return this.atomic(() => this.updatePageMetadata(pageId, patch), { source: patch.actor || 'user' });
-    const page = this.db.pages.find((p) => p.id === pageId && !p.deletedAt);
-    if (!page) throw new PageUnavailableError();
-    if (patch.baseRevision !== undefined && patch.baseRevision !== page.revision) throw new RevisionConflictError(this.getPage(pageId)!);
-
+    const current = this.activePage(pageId);
+    if (patch.baseRevision !== undefined && patch.baseRevision !== current.revision) throw new RevisionConflictError(this.getPage(pageId)!);
+    const page = { ...current };
     if (patch.title !== undefined) page.title = patch.title;
     if (patch.icon !== undefined) page.icon = patch.icon;
     if (patch.coverKey !== undefined) page.coverKey = patch.coverKey;
     if (patch.favorite !== undefined) page.favorite = patch.favorite;
-
     if (patch.parentId !== undefined && patch.parentId !== page.parentId) {
-      if (patch.parentId !== null && !this.db.pages.some((p) => p.id === patch.parentId && !p.deletedAt)) throw new Error('目标父页面不存在');
-      if (wouldCreateCycle(this.db.pages, pageId, patch.parentId)) throw new Error('不能将页面移动到自身或其子页面下');
+      const target = patch.parentId === null ? null : this.pageMap().get(patch.parentId);
+      if (patch.parentId !== null && (!target || target.deletedAt)) throw new Error('目标父页面不存在');
+      if (wouldCreateCycle(this.listAllPages(), pageId, patch.parentId)) throw new Error('不能将页面移动到自身或其子页面下');
       const oldParent = page.parentId;
       page.parentId = patch.parentId;
-      this.persistEntities('pages', [pageId]);
-      if (oldParent && this.db.pages.some((p) => p.id === oldParent && !p.deletedAt)) {
-        const links = this.db.blocks.filter((block) => block.pageId === oldParent && block.type === 'subpage' && block.props.targetPageId === pageId);
-        if (links.length) this.applyPageOps(oldParent, { operations: links.map((block) => ({ type: 'delete', blockId: block.id })), actor: patch.actor, summary: '移动子页面链接' });
+      this.savePage({ ...page });
+      const oldParentPage = oldParent ? this.pageMap().get(oldParent) : null;
+      if (oldParent && oldParentPage && !oldParentPage.deletedAt) {
+        const links = this.subpageLinkBlocks(oldParent, pageId);
+        if (links.length) this.applyPageOps(oldParent, { operations: links.map((blockId) => ({ type: 'delete', blockId })), actor: patch.actor, summary: '移动子页面链接' });
       }
       if (patch.parentId) this.addSubpageLink(patch.parentId, page, patch.actor);
     }
-
-    const now = new Date().toISOString();
-    page.revision += 1;
-    page.updatedAt = now;
-    this.persistEntities('pages', [pageId]);
+    page.revision = this.pageMap().get(pageId)!.revision + 1;
+    page.updatedAt = new Date().toISOString();
+    this.savePage(page);
     return this.getPage(pageId)!;
+  }
+
+  private listAllPages(): Page[] {
+    return [...this.pageMap().values()];
+  }
+
+  private subpageLinkBlocks(parentId: string, targetPageId: string): string[] {
+    return this.sql.all("SELECT b.id AS id FROM links l JOIN blocks b ON b.id = l.source_block_id WHERE l.target_page_id=? AND l.source_page_id=? AND json_extract(b.doc, '$.type')='subpage' AND json_extract(b.doc, '$.props.targetPageId')=?", targetPageId, parentId, targetPageId)
+      .map((row) => String(row.id));
   }
 
   applyPageOps(
@@ -758,144 +830,120 @@ export class WorkspaceStore {
     }
   ): { page: PageWithBlocks; deduplicated: boolean; previousRevision: number; appliedRevision: number } {
     if (!this.depth) return this.atomic(() => this.applyPageOps(pageId, input), { source: input.actor || 'user', operationId: input.opId });
-    const page = this.db.pages.find((p) => p.id === pageId && !p.deletedAt);
-    if (!page) throw new PageUnavailableError();
+    const current = this.activePage(pageId);
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify([input.baseRevision, input.title, input.operations])).digest('hex');
-    const previousOp = input.opId && Object.hasOwn(this.db.appliedOps, input.opId) ? this.db.appliedOps[input.opId] : undefined;
+    const previousOp = input.opId ? this.appliedOp(input.opId) : undefined;
     if (previousOp) {
       if (previousOp.pageId !== pageId || (previousOp.fingerprint && previousOp.fingerprint !== fingerprint)) {
         throw new Error('同一个操作 ID 不能用于不同的保存内容');
       }
       return { page: this.getPage(pageId)!, deduplicated: true, previousRevision: previousOp.revision - 1, appliedRevision: previousOp.revision };
     }
-    if (input.baseRevision !== undefined && input.baseRevision !== page.revision) throw new RevisionConflictError(this.getPage(pageId)!);
+    if (input.baseRevision !== undefined && input.baseRevision !== current.revision) throw new RevisionConflictError(this.getPage(pageId)!);
 
-    const prevRev = page.revision;
-    const touchedRevisions: string[] = [];
+    const prevRev = current.revision;
     const now = new Date().toISOString();
-    const existingBlocks = this.db.blocks.filter((b) => b.pageId === pageId).sort((a, b) => a.orderKey - b.orderKey);
-    const titleBefore = page.title;
-    const updatedBlocks = applyBlockOperations(
-      existingBlocks,
-      pageId,
-      input.operations,
-      now,
-      () => this.nextId('blk')
-    );
+    const { blocks: existingBlocks, positions } = readBlocks(this.sql, pageId);
+    const updatedBlocks = applyBlockOperations(existingBlocks, pageId, input.operations, now, () => this.nextId('blk'));
+    this.validateBlocks(updatedBlocks, pageId, new Set(positions.keys()));
 
-    this.validateBlocks(updatedBlocks, pageId);
-    const cachedIds = this.blockIndex;
-    const cachedByPage = this.blocksByPageIndex;
-    const cachedBacklinks = this.backlinksIndex;
-    const cachedSearch = this.searchBlocks;
-
-    // Replace blocks for this page atomically in memory
-    this.db.blocks = [
-      ...this.db.blocks.filter((b) => b.pageId !== pageId),
-      ...updatedBlocks,
-    ];
-
-    if (input.title !== undefined) page.title = input.title;
-
-    page.revision += 1;
-    page.updatedAt = now;
-
-    // Preserve a content checkpoint even when the preceding revision changed only metadata.
-    if (!this.db.revisions.some((revision) => revision.pageId === pageId && revision.newRevision === prevRev)) {
-      this.db.revisions.unshift({
-        id: this.nextId('rev'), pageId, baseRevision: Math.max(0, prevRev - 1), newRevision: prevRev,
-        title: titleBefore, blocksSnapshot: existingBlocks, actor: 'system', summary: '编辑前快照', createdAt: now,
-      });
-      touchedRevisions.push(this.db.revisions[0].id);
-    }
-    this.db.revisions.unshift({
-      id: this.nextId('rev'),
-      pageId,
-      baseRevision: prevRev,
-      newRevision: page.revision,
-      title: page.title,
-      blocksSnapshot: updatedBlocks.map((b) => ({ ...b, props: { ...b.props } })),
-      actor: input.actor || 'user',
-      summary: input.summary || (input.actor === 'ai' ? 'AI 编辑内容块' : '编辑页面内容'),
-      createdAt: now,
-    });
-    touchedRevisions.push(this.db.revisions[0].id);
-    const pageRevs = this.db.revisions.filter((r) => r.pageId === pageId);
-    if (pageRevs.length > 40) {
-      const keepIds = new Set(pageRevs.slice(0, 40).map((r) => r.id));
-      this.db.revisions = this.db.revisions.filter((r) => r.pageId !== pageId || keepIds.has(r.id));
-    }
-
-    if (input.opId) {
-      this.recordAppliedOp(input.opId, { pageId, revision: page.revision, createdAt: now, fingerprint });
-    }
-
+    // Write only what changed. A block whose fields are unchanged keeps its timestamp even if others moved.
     const beforeById = new Map(existingBlocks.map((block) => [block.id, block]));
-    const changedBlocks = updatedBlocks.filter((block) => {
+    const planned = planPositions(positions, updatedBlocks.map((block) => block.id));
+    let changedBlocks = 0;
+    updatedBlocks.forEach((block, index) => {
       const before = beforeById.get(block.id);
-      return !before || before.updatedAt !== block.updatedAt || before.orderKey !== block.orderKey
-        || before.parentBlockId !== block.parentBlockId || before.type !== block.type || before.content !== block.content
-        || JSON.stringify(before.props) !== JSON.stringify(block.props);
-    }).map((block) => block.id);
-    this.persistEntities('pages', [pageId]);
-    this.persistEntities('blocks', changedBlocks);
-    this.persistEntities('revisions', touchedRevisions);
-    this.persist('appliedOps');
-    // A single-page edit only changes that page's index entries. Bulk operations still invalidate all.
-    if (cachedIds) {
-      for (const block of existingBlocks) cachedIds.delete(block.id);
-      for (const block of updatedBlocks) cachedIds.set(block.id, block);
-      this.blockIndex = cachedIds;
-    }
-    if (cachedByPage) { cachedByPage.set(pageId, updatedBlocks); this.blocksByPageIndex = cachedByPage; }
-    if (cachedBacklinks) {
-      const oldTargets = new Set(extractBacklinkIds(existingBlocks));
-      const newTargets = new Set(extractBacklinkIds(updatedBlocks));
-      for (const target of oldTargets) if (!newTargets.has(target)) {
-        cachedBacklinks.get(target)?.delete(pageId);
-        if (!cachedBacklinks.get(target)?.size) cachedBacklinks.delete(target);
+      if (before && sameContent(before, block)) {
+        block.updatedAt = before.updatedAt;
+        if (positions.get(block.id) !== planned[index]) {
+          this.sql.run('UPDATE blocks SET position=? WHERE id=?', planned[index], block.id);
+          changedBlocks++;
+        }
+        return;
       }
-      for (const target of newTargets) if (target !== pageId) {
-        const sources = cachedBacklinks.get(target) ?? new Set<string>();
-        sources.add(pageId); cachedBacklinks.set(target, sources);
-      }
-      this.backlinksIndex = cachedBacklinks;
-    }
-    if (cachedSearch) {
-      cachedSearch.set(pageId, updatedBlocks.map((block) => { const text = extractBlockPlainText(block); return { block, text, normalized: normalizeSearchText(text) }; }));
-      this.searchBlocks = cachedSearch;
-    }
+      writeBlock(this.sql, block, planned[index]);
+      changedBlocks++;
+    });
+    const kept = new Set(updatedBlocks.map((block) => block.id));
+    for (const block of existingBlocks) if (!kept.has(block.id)) { deleteBlock(this.sql, block.id); changedBlocks++; }
+    if (changedBlocks) this.bump('blocks');
+
+    const page = { ...current, revision: prevRev + 1, updatedAt: now };
+    if (input.title !== undefined) page.title = input.title;
+    this.savePage(page);
+    this.recordHistory(page, current.title, prevRev, existingBlocks, updatedBlocks, input.actor || 'user',
+      input.summary || (input.actor === 'ai' ? 'AI 编辑内容块' : DEFAULT_USER_SUMMARY), now);
+    if (input.opId) this.recordAppliedOp(input.opId, { pageId, revision: page.revision, createdAt: now, fingerprint });
     return { page: this.getPage(pageId)!, deduplicated: false, previousRevision: prevRev, appliedRevision: page.revision };
   }
 
+  /**
+   * History checkpoints. A content checkpoint always exists for the revision before an edit (AI undo and
+   * "restore" depend on it). Continuous user autosaves fold into one entry per five minutes, so history spans
+   * days of editing instead of the last forty keystroke bursts; retention then thins old entries by age.
+   */
+  private recordHistory(page: Page, titleBefore: string, prevRev: number, existingBlocks: Block[], updatedBlocks: Block[], actor: 'user' | 'ai', summary: string, now: string) {
+    const pageId = page.id;
+    const latest = this.sql.all('SELECT id, new_revision, kind, group_at FROM revisions WHERE page_id=? ORDER BY new_revision DESC LIMIT 1', pageId)[0];
+    const hasPrevious = Number(latest?.new_revision) === prevRev
+      || this.sql.all('SELECT 1 AS one FROM revisions WHERE page_id=? AND new_revision=? LIMIT 1', pageId, prevRev).length > 0;
+    if (!hasPrevious) {
+      writeRevision(this.sql, {
+        id: this.nextId('rev'), pageId, baseRevision: Math.max(0, prevRev - 1), newRevision: prevRev,
+        title: titleBefore, blocksSnapshot: existingBlocks, actor: 'system', summary: '编辑前快照', createdAt: now,
+      }, now, 'checkpoint');
+    }
+    const autosave = actor === 'user' && summary === DEFAULT_USER_SUMMARY;
+    const snapshot: PageRevision = {
+      id: this.nextId('rev'), pageId, baseRevision: prevRev, newRevision: page.revision, title: page.title,
+      blocksSnapshot: updatedBlocks.map((b) => ({ ...b, props: { ...b.props } })), actor, summary, createdAt: now,
+    };
+    if (autosave && hasPrevious && latest && latest.kind === 'autosave' && Number(latest.new_revision) === prevRev
+      && Date.parse(now) - Date.parse(String(latest.group_at)) < AUTOSAVE_GROUP_MS) {
+      const prior = this.sql.all('SELECT id, doc FROM revisions WHERE id=?', String(latest.id))[0];
+      const base = prior ? readRevisionDoc(this.sql, prior).baseRevision : prevRev;
+      writeRevision(this.sql, { ...snapshot, id: String(latest.id), baseRevision: base }, String(latest.group_at), 'autosave');
+    } else {
+      writeRevision(this.sql, snapshot, now, autosave ? 'autosave' : 'checkpoint');
+      this.pruneHistory(pageId, now);
+    }
+    this.bump('revisions');
+  }
+
+  private pruneHistory(pageId: string, now: string): void {
+    const rows = this.sql.all('SELECT id, created_at FROM revisions WHERE page_id=? ORDER BY new_revision DESC', pageId);
+    if (rows.length <= RECENT_REVISIONS) return;
+    const keep = new Set(rows.slice(0, RECENT_REVISIONS).map((row) => String(row.id)));
+    const buckets = new Set<string>();
+    const nowMs = Date.parse(now);
+    for (const row of rows.slice(RECENT_REVISIONS)) {
+      const createdAt = String(row.created_at);
+      const bucket = nowMs - Date.parse(createdAt) <= 30 * DAY_MS ? createdAt.slice(0, 10) : createdAt.slice(0, 7);
+      if (!buckets.has(bucket)) { buckets.add(bucket); keep.add(String(row.id)); }
+    }
+    for (const row of rows) {
+      if (keep.has(String(row.id))) continue;
+      this.sql.run('DELETE FROM revisions WHERE id=?', String(row.id));
+      dropLarge(this.sql, 'revisions:' + row.id);
+    }
+  }
+
   listPageRevisions(pageId: string): PageRevision[] {
-    return this.db.revisions
-      .filter((r) => r.pageId === pageId)
-      .sort((a, b) => b.newRevision - a.newRevision);
+    return this.sql.all('SELECT id, doc FROM revisions WHERE page_id=? ORDER BY new_revision DESC', pageId).map((row) => readRevisionDoc(this.sql, row));
   }
 
   restorePageRevision(pageId: string, revisionNumber: number, baseRevision?: number, actor: 'user' | 'ai' = 'user', opId?: string): PageWithBlocks {
-    const rev = this.db.revisions.find((r) => r.pageId === pageId && r.newRevision === revisionNumber);
-    if (!rev) throw new Error('未找到指定历史版本');
+    const row = this.sql.all('SELECT id, doc FROM revisions WHERE page_id=? AND new_revision=? LIMIT 1', pageId, revisionNumber)[0];
+    if (!row) throw new Error('未找到指定历史版本');
+    const rev = readRevisionDoc(this.sql, row);
     const result = this.applyPageOps(pageId, {
       title: rev.title, baseRevision, opId,
-      operations: [
-        {
-          type: 'replace_all',
-          // Snapshots taken from storage-loaded state can list blocks in id order; replace_all numbers
-          // blocks by array position, so restore them in their recorded document order.
-          blocks: rev.blocksSnapshot
-            .slice()
-            .sort((a, b) => a.orderKey - b.orderKey)
-            .map((b) => ({
-              id: b.id,
-              parentBlockId: b.parentBlockId,
-              type: b.type,
-              content: b.content,
-              props: b.props,
-            })),
-        },
-      ],
+      operations: [{
+        type: 'replace_all',
+        // Restore blocks in their recorded document order; replace_all numbers blocks by array position.
+        blocks: rev.blocksSnapshot.slice().sort((a, b) => a.orderKey - b.orderKey)
+          .map((b) => ({ id: b.id, parentBlockId: b.parentBlockId, type: b.type, content: b.content, props: b.props })),
+      }],
       actor,
       summary: `恢复至版本 r${revisionNumber}`,
     });
@@ -903,57 +951,55 @@ export class WorkspaceStore {
   }
 
   trashPage(pageId: string, baseRevision?: number): Page {
-    const page = this.db.pages.find((p) => p.id === pageId);
-    if (!page) throw new PageUnavailableError();
-    if (baseRevision !== undefined && page.revision !== baseRevision) throw new RevisionConflictError(this.getPage(pageId)!);
-    if (page.deletedAt) return page;
-    const now = new Date().toISOString();
-    const pending = [page];
-    for (const target of pending) {
-      target.deletedAt = now;
-      target.trashRootId = pageId;
-      target.revision += 1;
-      target.updatedAt = now;
-      pending.push(...this.db.pages.filter((p) => p.parentId === target.id && !p.deletedAt));
-    }
-    this.persist('pages');
-    return page;
+    return this.atomic(() => {
+      const page = this.pageMap().get(pageId);
+      if (!page) throw new PageUnavailableError();
+      if (baseRevision !== undefined && page.revision !== baseRevision) throw new RevisionConflictError(this.getPage(pageId)!);
+      if (page.deletedAt) return page;
+      const now = new Date().toISOString();
+      const pending = [page];
+      for (const target of pending) {
+        this.savePage({ ...target, deletedAt: now, trashRootId: pageId, revision: target.revision + 1, updatedAt: now });
+        pending.push(...[...this.pageMap().values()].filter((p) => p.parentId === target.id && !p.deletedAt));
+      }
+      return this.pageMap().get(pageId)!;
+    });
   }
 
   restorePage(pageId: string): Page {
-    const page = this.db.pages.find((p) => p.id === pageId);
-    if (!page) throw new PageUnavailableError();
-    if (!page.deletedAt) return page;
-    if (page.parentId && !this.db.pages.some((parent) => parent.id === page.parentId && !parent.deletedAt)) page.parentId = null;
-    const now = new Date().toISOString();
-    const originalRoot = page.trashRootId;
-    const pending = [page];
-    for (const target of pending) {
-      if (originalRoot) pending.push(...this.db.pages.filter((p) => p.parentId === target.id && p.deletedAt && p.trashRootId === originalRoot));
-      target.deletedAt = null;
-      delete target.trashRootId;
-      target.revision += 1;
-      target.updatedAt = now;
-    }
-    this.persist('pages');
-    return page;
+    return this.atomic(() => {
+      const page = this.pageMap().get(pageId);
+      if (!page) throw new PageUnavailableError();
+      if (!page.deletedAt) return page;
+      const parent = page.parentId ? this.pageMap().get(page.parentId) : null;
+      const now = new Date().toISOString();
+      const originalRoot = page.trashRootId;
+      const pending: Page[] = [{ ...page, parentId: page.parentId && (!parent || parent.deletedAt) ? null : page.parentId }];
+      for (const target of pending) {
+        if (originalRoot) pending.push(...[...this.pageMap().values()].filter((p) => p.parentId === target.id && p.deletedAt && p.trashRootId === originalRoot));
+        const { trashRootId: _root, ...rest } = target;
+        this.savePage({ ...rest, deletedAt: null, revision: target.revision + 1, updatedAt: now });
+      }
+      return this.pageMap().get(pageId)!;
+    });
   }
 
   permanentlyDeletePage(pageId: string, allowActive = false, baseRevision?: number): void {
     if (!this.depth) return this.atomic(() => this.permanentlyDeletePage(pageId, allowActive, baseRevision));
-    const page = this.db.pages.find((p) => p.id === pageId);
+    const pages = this.pageMap();
+    const page = pages.get(pageId);
     if (!page || (!page.deletedAt && !allowActive)) throw new Error('目标页面不在回收站中');
     if (baseRevision !== undefined && page.revision !== baseRevision) throw new RevisionConflictError(this.getPage(pageId)!);
     const now = new Date().toISOString();
-    const parentId = this.db.pages.some((p) => p.id === page.parentId && !p.deletedAt) ? page.parentId : null;
-    for (const child of this.db.pages.filter((p) => p.parentId === pageId)) {
-      child.parentId = parentId;
-      child.revision += 1;
-      child.updatedAt = now;
+    const parent = page.parentId ? pages.get(page.parentId) : null;
+    const parentId = parent && !parent.deletedAt ? page.parentId : null;
+    for (const child of [...pages.values()].filter((p) => p.parentId === pageId)) {
+      this.savePage({ ...child, parentId, revision: child.revision + 1, updatedAt: now });
     }
     const referencing = new Map<string, BlockOperation[]>();
-    for (const block of this.db.blocks) {
-      if (block.pageId === pageId || !extractBacklinkIds([block]).includes(pageId)) continue;
+    for (const row of this.sql.all('SELECT b.page_id AS page_id, b.doc AS doc FROM links l JOIN blocks b ON b.id = l.source_block_id WHERE l.target_page_id=? ORDER BY b.page_id, b.position', pageId)) {
+      const block = JSON.parse(String(row.doc)) as Block;
+      if (block.pageId === pageId) continue;
       const commands = referencing.get(block.pageId) || [];
       if (block.props.targetPageId === pageId) {
         commands.push({ type: 'update', blockId: block.id, blockType: 'paragraph', props: {}, replaceProps: true });
@@ -963,19 +1009,26 @@ export class WorkspaceStore {
       }
       referencing.set(block.pageId, commands);
     }
-    this.db.pages = this.db.pages.filter((p) => p.id !== pageId);
-    this.db.blocks = this.db.blocks.filter((b) => b.pageId !== pageId);
-    this.db.revisions = this.db.revisions.filter((r) => r.pageId !== pageId);
-    this.db.recent = this.db.recent.filter((r) => !(r.kind === 'page' && r.targetId === pageId));
-    this.db.appliedOps = Object.fromEntries(Object.entries(this.db.appliedOps).filter(([, op]) => op.pageId !== pageId));
-    for (const thread of this.db.threads) {
-      if (thread.linkedPageId === pageId) thread.linkedPageId = null;
-      if (thread.scope?.pageIds.includes(pageId)) thread.scope = { ...thread.scope, pageIds: thread.scope.pageIds.filter((id) => id !== pageId) };
-      if (thread.scope?.selection?.pageId === pageId) thread.scope = { ...thread.scope, selection: undefined };
+    this.track('page', pageId, page);
+    this.sql.run('DELETE FROM pages WHERE id=?', pageId);
+    pages.delete(pageId);
+    this.sql.run('DELETE FROM links WHERE source_page_id=?', pageId);
+    this.sql.run('DELETE FROM blocks WHERE page_id=?', pageId);
+    this.sql.run("DELETE FROM overflow WHERE owner IN (SELECT 'revisions:' || id FROM revisions WHERE page_id=?)", pageId);
+    this.sql.run('DELETE FROM revisions WHERE page_id=?', pageId);
+    this.sql.run('DELETE FROM applied_ops WHERE page_id=?', pageId);
+    for (const field of ['pages', 'blocks', 'revisions', 'appliedOps'] as WorkspaceField[]) this.bump(field);
+    this.removeRecent((r) => r.kind === 'page' && r.targetId === pageId);
+    for (const thread of [...this.threadMap().values()]) {
+      let next = thread;
+      if (next.linkedPageId === pageId) next = { ...next, linkedPageId: null };
+      if (next.scope?.pageIds.includes(pageId)) next = { ...next, scope: { ...next.scope, pageIds: next.scope.pageIds.filter((id) => id !== pageId) } };
+      if (next.scope?.selection?.pageId === pageId) next = { ...next, scope: { ...next.scope, selection: undefined } };
+      if (next !== thread) this.saveThread(next);
     }
-    this.persist('pages', 'blocks', 'revisions', 'recent', 'threads', 'appliedOps');
     for (const [id, operations] of referencing) {
-      if (this.db.pages.some((p) => p.id === id && !p.deletedAt)) this.applyPageOps(id, {
+      const target = pages.get(id);
+      if (target && !target.deletedAt) this.applyPageOps(id, {
         operations, summary: '移除已删除页面引用', actor: this.eventContext.source === 'ai' ? 'ai' : 'user',
       });
     }
@@ -989,7 +1042,7 @@ export class WorkspaceStore {
       // A cascade may already have removed a child, so re-check each page right before deleting it.
       const deleted: string[] = [];
       for (const id of ids) {
-        if (!this.db.pages.some((page) => page.id === id && page.deletedAt)) continue;
+        if (!this.pageMap().get(id)?.deletedAt) continue;
         this.permanentlyDeletePage(id);
         deleted.push(id);
       }
@@ -1000,16 +1053,17 @@ export class WorkspaceStore {
   // ---- Chat Threads & Messages ----
 
   listThreads(): ChatThread[] {
-    return this.db.threads
-      .map(({ contextCheckpoint: _checkpoint, ...thread }) => thread)
+    return [...this.threadMap().values()]
+      .map((thread) => ({ ...thread }))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
   }
 
   getThread(threadId: string): ChatThreadWithMessages | null {
-    const thread = this.getThreadIndex().get(threadId);
+    const thread = this.threadMap().get(threadId);
     if (!thread) return null;
-    const messages = (this.getMessagesByThreadIndex().get(threadId) ?? []).slice();
-    return { ...thread, messages };
+    const checkpoint = this.checkpointOf(threadId);
+    const messages = this.sql.all('SELECT id, doc FROM messages WHERE thread_id=? ORDER BY created_at, rid', threadId).map((row) => readMessageDoc(this.sql, row));
+    return { ...thread, ...(checkpoint !== undefined ? { contextCheckpoint: checkpoint } : {}), messages };
   }
 
   createThread(input: {
@@ -1023,93 +1077,85 @@ export class WorkspaceStore {
     if (!this.depth) return this.atomic(() => this.createThread(input));
     const now = new Date().toISOString();
     const thread: ChatThread = {
-      id: input.id || this.nextId('thread'),
-      title: input.title.trim() || '新对话',
-      modelRef: input.modelRef,
-      agentId: input.agentId,
-      scope: input.scope,
-      pinned: false,
-      draft: '',
-      state: 'idle',
-      linkedPageId: input.linkedPageId ?? (input.scope.pageIds[0] || null),
-      createdAt: now,
-      updatedAt: now,
+      id: input.id || this.nextId('thread'), title: input.title.trim() || '新对话', modelRef: input.modelRef, agentId: input.agentId,
+      scope: input.scope, pinned: false, draft: '', state: 'idle', linkedPageId: input.linkedPageId ?? (input.scope.pageIds[0] || null),
+      createdAt: now, updatedAt: now,
     };
-    this.db.threads.unshift(thread);
+    this.saveThread(thread);
     this.touchRecent('thread', thread.id);
-    this.persistEntities('threads', [thread.id]);
-    return thread;
+    return { ...thread };
   }
 
   updateThread(
     threadId: string,
     patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'contextCheckpoint'>>
   ): ChatThread {
-    const thread = this.db.threads.find((t) => t.id === threadId);
-    if (!thread) throw new Error('对话不存在');
-    if (patch.title !== undefined) thread.title = patch.title;
-    if (patch.modelRef !== undefined && patch.modelRef !== thread.modelRef) { thread.modelRef = patch.modelRef; thread.reasoningEffort = 'auto'; }
-    if (patch.reasoningEffort !== undefined) thread.reasoningEffort = patch.reasoningEffort;
-    if (patch.agentId !== undefined) thread.agentId = patch.agentId;
-    if (patch.scope !== undefined) thread.scope = patch.scope;
-    if (patch.pinned !== undefined) thread.pinned = patch.pinned;
-    if (patch.draft !== undefined) thread.draft = patch.draft;
-    if (patch.contextCheckpoint !== undefined) thread.contextCheckpoint = structuredClone(patch.contextCheckpoint);
-    if (patch.state !== undefined) thread.state = patch.state;
-    if (patch.linkedPageId !== undefined) thread.linkedPageId = patch.linkedPageId;
-    thread.updatedAt = new Date().toISOString();
-    this.persistEntities('threads', [threadId]);
-    return thread;
+    return this.atomic(() => {
+      const current = this.threadMap().get(threadId);
+      if (!current) throw new Error('对话不存在');
+      const thread: ChatThread = { ...current };
+      if (patch.title !== undefined) thread.title = patch.title;
+      if (patch.modelRef !== undefined && patch.modelRef !== thread.modelRef) { thread.modelRef = patch.modelRef; thread.reasoningEffort = 'auto'; }
+      if (patch.reasoningEffort !== undefined) thread.reasoningEffort = patch.reasoningEffort;
+      if (patch.agentId !== undefined) thread.agentId = patch.agentId;
+      if (patch.scope !== undefined) thread.scope = patch.scope;
+      if (patch.pinned !== undefined) thread.pinned = patch.pinned;
+      if (patch.draft !== undefined) thread.draft = patch.draft;
+      if (patch.state !== undefined) thread.state = patch.state;
+      if (patch.linkedPageId !== undefined) thread.linkedPageId = patch.linkedPageId;
+      thread.updatedAt = new Date().toISOString();
+      this.saveThread(thread);
+      if (patch.contextCheckpoint !== undefined) writeCheckpoint(this.sql, threadId, structuredClone(patch.contextCheckpoint));
+      const checkpoint = patch.contextCheckpoint !== undefined ? structuredClone(patch.contextCheckpoint) : this.checkpointOf(threadId);
+      return { ...thread, ...(checkpoint !== undefined ? { contextCheckpoint: checkpoint } : {}) };
+    });
   }
 
   deleteThread(threadId: string): void {
     if (!this.depth) return this.atomic(() => this.deleteThread(threadId));
-    const deletedRunIds = new Set((this.db.aiRuns || []).filter((run) => run.threadId === threadId).map((run) => run.runId));
-    this.db.threads = this.db.threads.filter((t) => t.id !== threadId);
-    this.db.messages = this.db.messages.filter((m) => m.threadId !== threadId);
-    this.db.recent = this.db.recent.filter((r) => !(r.kind === 'thread' && r.targetId === threadId));
-    this.db.aiRuns = (this.db.aiRuns || []).filter((run) => run.threadId !== threadId);
-    if (deletedRunIds.size && this.db.toolOperations) {
-      this.db.toolOperations = Object.fromEntries(
-        Object.entries(this.db.toolOperations).filter(([, op]) => !deletedRunIds.has(op.taskId)),
-      );
+    const runs = this.runList();
+    const deletedRunIds = new Set(runs.filter((run) => run.threadId === threadId).map((run) => run.runId));
+    const thread = this.threadMap().get(threadId);
+    if (thread) this.track('thread', threadId, thread);
+    this.sql.run('DELETE FROM threads WHERE id=?', threadId);
+    this.sql.run('DELETE FROM thread_checkpoints WHERE thread_id=?', threadId);
+    this.threadMap().delete(threadId);
+    this.sql.run("DELETE FROM overflow WHERE owner IN (SELECT 'messages:' || id FROM messages WHERE thread_id=?)", threadId);
+    this.sql.run('DELETE FROM messages WHERE thread_id=?', threadId);
+    this.removeRecent((r) => r.kind === 'thread' && r.targetId === threadId);
+    for (const runId of deletedRunIds) {
+      this.sql.run('DELETE FROM ai_runs WHERE run_id=?', runId);
+      this.sql.run('DELETE FROM tool_operations WHERE task_id=?', runId);
     }
-    this.persist('threads', 'messages', 'recent', 'aiRuns', 'toolOperations');
+    this.runs = runs.filter((run) => run.threadId !== threadId);
+    for (const field of ['threads', 'messages', 'aiRuns', 'toolOperations'] as WorkspaceField[]) this.bump(field);
   }
 
   addMessage(msg: Omit<ChatMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: string }): ChatMessage {
-    const record: ChatMessage = {
-      ...msg,
-      id: msg.id || this.nextId('msg'),
-      createdAt: msg.createdAt || new Date().toISOString(),
-    };
-    this.db.messages.push(record);
-    const thread = this.db.threads.find((t) => t.id === msg.threadId);
-    if (thread) {
-      thread.updatedAt = record.createdAt;
-    }
-    // One flush for both fields: mark threads first, then persistEntities flushes.
-    this.dirty.add('threads');
-    if (this.dirtyEntities.get('threads') !== 'all') {
-      const keys = this.dirtyEntities.get('threads') as Set<string> | undefined ?? new Set<string>();
-      keys.add(msg.threadId);
-      this.dirtyEntities.set('threads', keys);
-    }
-    this.invalidateIndexes(['threads']);
-    this.persistEntities('messages', [record.id]);
+    const record: ChatMessage = { ...msg, id: msg.id || this.nextId('msg'), createdAt: msg.createdAt || new Date().toISOString() };
+    this.atomic(() => {
+      writeMessage(this.sql, record);
+      this.bump('messages');
+      const thread = this.threadMap().get(msg.threadId);
+      if (thread) this.saveThread({ ...thread, updatedAt: record.createdAt });
+    });
     return record;
   }
 
   getMessage(messageId: string): ChatMessage | null {
-    return this.db.messages.find((m) => m.id === messageId) ?? null;
+    const row = this.sql.all('SELECT id, doc FROM messages WHERE id=?', messageId)[0];
+    return row ? readMessageDoc(this.sql, row) : null;
   }
 
   updateMessage(messageId: string, patch: Partial<ChatMessage>): ChatMessage | null {
-    const msg = this.db.messages.find((m) => m.id === messageId);
-    if (!msg) return null;
-    Object.assign(msg, patch);
-    this.persistEntities('messages', [messageId]);
-    return msg;
+    return this.atomic(() => {
+      const msg = this.getMessage(messageId);
+      if (!msg) return null;
+      Object.assign(msg, patch);
+      writeMessage(this.sql, msg);
+      this.bump('messages');
+      return msg;
+    });
   }
 
   compactThread(threadId: string, summaryText: string): ChatThreadWithMessages {
@@ -1125,21 +1171,16 @@ export class WorkspaceStore {
         return [rest];
       });
     const original = flattenCompacted(thread.messages);
-    this.db.messages = this.db.messages.filter((m) => m.threadId !== threadId);
-    this.addMessage({
-      threadId,
-      role: 'system',
-      content: summaryText,
-      status: 'complete',
-      compactedMessages: original,
-    });
+    this.sql.run("DELETE FROM overflow WHERE owner IN (SELECT 'messages:' || id FROM messages WHERE thread_id=?)", threadId);
+    this.sql.run('DELETE FROM messages WHERE thread_id=?', threadId);
+    this.addMessage({ threadId, role: 'system', content: summaryText, status: 'complete', compactedMessages: original });
     return this.getThread(threadId)!;
   }
 
   // ---- Personal Agents ----
 
   listAgents(): PersonalAgent[] {
-    return this.db.agents.slice();
+    return this.agentList().slice();
   }
 
   upsertAgent(input: {
@@ -1153,52 +1194,37 @@ export class WorkspaceStore {
     enableYoutube?: boolean;
   }): PersonalAgent {
     const normalizedProfile: AgentCapabilityProfile | undefined =
-      input.capabilityProfile === 'dialogue_notes' || input.capabilityProfile === 'workspace_admin'
-        ? input.capabilityProfile
-        : undefined;
+      input.capabilityProfile === 'dialogue_notes' || input.capabilityProfile === 'workspace_admin' ? input.capabilityProfile : undefined;
     const enableYoutube = typeof input.enableYoutube === 'boolean' ? input.enableYoutube : undefined;
-
-    if (input.id) {
-      const existing = this.db.agents.find((a) => a.id === input.id);
-      if (existing) {
+    return this.atomic(() => {
+      const agents = this.agentList();
+      const index = input.id ? agents.findIndex((a) => a.id === input.id) : -1;
+      if (index >= 0) {
+        const existing = { ...agents[index] };
         existing.name = input.name.trim() || existing.name;
         existing.icon = input.icon || existing.icon;
         existing.description = input.description;
         existing.instructions = input.instructions;
         existing.defaultScope = input.defaultScope;
-        if (normalizedProfile) {
-          existing.capabilityProfile = existing.isDefault ? 'workspace_admin' : normalizedProfile;
-        }
-        if (enableYoutube !== undefined) {
-          existing.enableYoutube = enableYoutube;
-        }
-        this.persist('agents');
+        if (normalizedProfile) existing.capabilityProfile = existing.isDefault ? 'workspace_admin' : normalizedProfile;
+        if (enableYoutube !== undefined) existing.enableYoutube = enableYoutube;
+        this.saveAgents(agents.map((agent, i) => (i === index ? existing : agent)));
         return existing;
       }
-    }
-    const agent: PersonalAgent = {
-      id: this.nextId('agent'),
-      name: input.name.trim() || '自定义代理',
-      icon: input.icon || '✦',
-      description: input.description,
-      instructions: input.instructions,
-      defaultScope: input.defaultScope,
-      capabilityProfile: normalizedProfile ?? 'workspace_admin',
-      ...(enableYoutube !== undefined ? { enableYoutube } : {}),
-      createdAt: new Date().toISOString(),
-    };
-    this.db.agents.push(agent);
-    this.persist('agents');
-    return agent;
+      const agent: PersonalAgent = {
+        id: this.nextId('agent'), name: input.name.trim() || '自定义代理', icon: input.icon || '✦', description: input.description,
+        instructions: input.instructions, defaultScope: input.defaultScope, capabilityProfile: normalizedProfile ?? 'workspace_admin',
+        ...(enableYoutube !== undefined ? { enableYoutube } : {}), createdAt: new Date().toISOString(),
+      };
+      this.saveAgents([...agents, agent]);
+      return agent;
+    });
   }
 
   deleteAgent(agentId: string): void {
-    const target = this.db.agents.find((a) => a.id === agentId);
-    if (!target || target.isDefault) {
-      throw new Error('默认个人 AI 不能删除');
-    }
-    this.db.agents = this.db.agents.filter((a) => a.id !== agentId);
-    this.persist('agents');
+    const target = this.agentList().find((a) => a.id === agentId);
+    if (!target || target.isDefault) throw new Error('默认个人 AI 不能删除');
+    this.atomic(() => this.saveAgents(this.agentList().filter((a) => a.id !== agentId)));
   }
 
   // ---- Search (Pages + Blocks + Threads with CN Simplified/Traditional normalization) ----
@@ -1216,116 +1242,128 @@ export class WorkspaceStore {
     return { titleMatches: result.titleMatches.map(item => ({ ...item })), contentMatches: result.contentMatches.map(item => ({ ...item })) };
   }
 
+  private normalizedTitle(id: string, title: string): string {
+    const cached = this.titleIndex.get(id);
+    if (cached?.title === title) return cached.normalized;
+    const normalized = normalizeSearchText(title);
+    this.titleIndex.set(id, { title, normalized });
+    return normalized;
+  }
+
+  /**
+   * Rows whose normalized text contains `normalized`. Trigram FTS narrows candidates for 3+ character queries;
+   * `instr` keeps exact substring semantics for every query (and is the whole search on engines without FTS5).
+   */
+  private textMatches(table: 'blocks' | 'messages', owner: 'page_id' | 'thread_id', order: 'position' | 'created_at', normalized: string): SqlRow[] {
+    if (this.fts && [...normalized].length >= 3) {
+      return this.sql.all(`SELECT t.${owner} AS owner, t.id AS id, t.${order} AS ord, t.rid AS rid FROM ${table}_fts f JOIN ${table} t ON t.rid = f.rowid WHERE ${table}_fts MATCH ? AND instr(t.search_text, ?) > 0`,
+        '"' + normalized.replace(/"/g, '""') + '"', normalized);
+    }
+    return this.sql.all(`SELECT ${owner} AS owner, id, ${order} AS ord, rid FROM ${table} WHERE instr(search_text, ?) > 0`, normalized);
+  }
+
+  /** First match per owner in document order: (position or time, then insertion). */
+  private firstMatchPerOwner(rows: SqlRow[]): Map<string, string> {
+    const best = new Map<string, { ord: number | string; rid: number; id: string }>();
+    for (const row of rows) {
+      const owner = String(row.owner);
+      const ord = typeof row.ord === 'number' ? row.ord : String(row.ord);
+      const rid = Number(row.rid);
+      const prior = best.get(owner);
+      if (!prior || ord < prior.ord || (ord === prior.ord && rid < prior.rid)) best.set(owner, { ord, rid, id: String(row.id) });
+    }
+    return new Map([...best].map(([owner, { id }]) => [owner, id]));
+  }
+
   private computeSearch(query: string, kinds: ('page' | 'thread')[], limit: number) {
     const normQ = normalizeSearchText(query).trim();
-    if (!normQ) {
-      return { titleMatches: [], contentMatches: [] };
-    }
-
+    if (!normQ) return { titleMatches: [], contentMatches: [] };
     const titleMatches: SearchResultItem[] = [];
-    const contentMatches: SearchResultItem[] = [];
+    const contentCandidates: { item: Omit<SearchResultItem, 'snippet' | 'blockId'>; load: () => { snippet: string; blockId?: string } }[] = [];
 
     if (kinds.includes('page')) {
-      const activePages = this.listActivePages();
-      for (const page of activePages) {
-        const normTitle = normalizeSearchText(page.title);
-        if (normTitle.includes(normQ)) {
-          titleMatches.push({
-            kind: 'page',
-            id: page.id,
-            title: page.title || '无标题',
-            icon: page.icon,
-            matchedInTitle: true,
-            updatedAt: page.updatedAt,
+      const bodyMatches = this.firstMatchPerOwner(this.textMatches('blocks', 'page_id', 'position', normQ));
+      for (const page of this.listActivePages()) {
+        if (this.normalizedTitle(page.id, page.title).includes(normQ)) {
+          titleMatches.push({ kind: 'page', id: page.id, title: page.title || '无标题', icon: page.icon, matchedInTitle: true, updatedAt: page.updatedAt });
+        }
+        const blockId = bodyMatches.get(page.id);
+        if (blockId) {
+          contentCandidates.push({
+            item: { kind: 'page', id: page.id, title: page.title || '无标题', icon: page.icon, matchedInTitle: false, updatedAt: page.updatedAt },
+            load: () => {
+              const row = this.sql.all('SELECT doc FROM blocks WHERE id=?', blockId)[0];
+              const block = row ? JSON.parse(String(row.doc)) as Block : null;
+              return { blockId, snippet: block ? extractSnippet(extractBlockPlainText(block), query) : '' };
+            },
           });
-        }
-        if (!this.searchBlocks) {
-          this.searchBlocks = new Map();
-          for (const block of this.db.blocks) {
-            const text = extractBlockPlainText(block);
-            const list = this.searchBlocks.get(block.pageId) ?? [];
-            list.push({ block, text, normalized: normalizeSearchText(text) });
-            this.searchBlocks.set(block.pageId, list);
-          }
-        }
-        for (const { block: blk, text, normalized } of this.searchBlocks.get(page.id) ?? []) {
-          if (!text) continue;
-          if (normalized.includes(normQ)) {
-            contentMatches.push({
-              kind: 'page',
-              id: page.id,
-              title: page.title || '无标题',
-              icon: page.icon,
-              matchedInTitle: false,
-              blockId: blk.id,
-              snippet: extractSnippet(text, query),
-              updatedAt: page.updatedAt,
-            });
-            break; // one top snippet per page in body matches
-          }
         }
       }
     }
 
     if (kinds.includes('thread')) {
-      for (const thread of this.db.threads) {
+      let bodyMatches: Map<string, string> | null = null;
+      for (const thread of this.listThreads()) {
         if (normalizeSearchText(thread.title).includes(normQ)) {
-          titleMatches.push({
-            kind: 'thread',
-            id: thread.id,
-            title: thread.title,
-            icon: null,
-            matchedInTitle: true,
-            updatedAt: thread.updatedAt,
+          titleMatches.push({ kind: 'thread', id: thread.id, title: thread.title, icon: null, matchedInTitle: true, updatedAt: thread.updatedAt });
+          continue;
+        }
+        bodyMatches ??= this.firstMatchPerOwner(this.textMatches('messages', 'thread_id', 'created_at', normQ));
+        const messageId = bodyMatches.get(thread.id);
+        if (messageId) {
+          contentCandidates.push({
+            item: { kind: 'thread', id: thread.id, title: thread.title, icon: null, matchedInTitle: false, updatedAt: thread.updatedAt },
+            load: () => ({ snippet: extractSnippet(this.getMessage(messageId)?.content ?? '', query) }),
           });
-        } else {
-          if (!this.searchMessages) {
-            this.searchMessages = new Map();
-            for (const message of this.db.messages) {
-              const list = this.searchMessages.get(message.threadId) ?? [];
-              list.push({ message, normalized: normalizeSearchText(message.content) });
-              this.searchMessages.set(message.threadId, list);
-            }
-          }
-          for (const { message: m, normalized } of this.searchMessages.get(thread.id) ?? []) {
-            if (normalized.includes(normQ)) {
-              contentMatches.push({
-                kind: 'thread',
-                id: thread.id,
-                title: thread.title,
-                icon: null,
-                matchedInTitle: false,
-                snippet: extractSnippet(m.content, query),
-                updatedAt: thread.updatedAt,
-              });
-              break;
-            }
-          }
         }
       }
     }
 
     titleMatches.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    contentMatches.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-
+    contentCandidates.sort((a, b) => b.item.updatedAt.localeCompare(a.item.updatedAt));
     return {
       titleMatches: titleMatches.slice(0, limit),
-      contentMatches: contentMatches.slice(0, limit),
+      contentMatches: contentCandidates.slice(0, limit).map(({ item, load }) => ({ ...item, ...load() }) as SearchResultItem),
     };
   }
 
   // ---- Attachments ----
 
   saveAttachmentRecord(record: AttachmentRecord): AttachmentRecord {
-    const index = this.db.attachments.findIndex((item) => item.id === record.id);
-    if (index < 0) this.db.attachments.push(record);
-    else this.db.attachments[index] = record;
-    this.persistEntities('attachments', [record.id]);
-    return record;
+    return this.atomic(() => {
+      const map = this.attachmentMap();
+      const existing = map.get(record.id);
+      this.track('attachment', record.id, existing?.record);
+      const position = existing?.position ?? (map.size ? Math.max(...[...map.values()].map((entry) => entry.position)) + 1 : 0);
+      writeAttachment(this.sql, record, position);
+      const { extractedText, ...metadata } = record;
+      map.set(record.id, { record: metadata as AttachmentRecord, position, hasText: typeof extractedText === 'string' });
+      this.bump('attachments');
+      return record;
+    });
   }
 
   getAttachment(id: string): AttachmentRecord | null {
-    return this.db.attachments.find((a) => a.id === id) ?? null;
+    const entry = this.attachmentMap().get(id);
+    if (!entry) return null;
+    return entry.hasText ? { ...entry.record, extractedText: readAttachmentText(this.sql, id) } : { ...entry.record };
+  }
+
+  /** Attachment records; extracted text loads only when a caller reads it. */
+  listAttachments(): AttachmentRecord[] {
+    return [...this.attachmentMap().values()].map(({ record, hasText }) => {
+      const copy = { ...record };
+      if (hasText) {
+        let text: string | undefined;
+        let loaded = false;
+        Object.defineProperty(copy, 'extractedText', {
+          enumerable: true, configurable: true,
+          get: () => { if (!loaded) { text = readAttachmentText(this.sql, record.id); loaded = true; } return text; },
+          set: (value: string | undefined) => { text = value; loaded = true; },
+        });
+      }
+      return copy;
+    });
   }
 
   attachmentReferences(id: string): { pages: string[]; threads: string[]; revisions: string[] } {
@@ -1334,32 +1372,45 @@ export class WorkspaceStore {
     const referencedIn = (block: Block) => block.props.attachmentId === id || block.props.url === attachment.url;
     const readsAttachment = (message: ChatMessage): boolean => Boolean(message.attachments?.some((item) => item.id === id)
       || message.compactedMessages?.some(readsAttachment));
-    return {
-      pages: [...new Set(this.db.blocks.filter(referencedIn).map((block) => block.pageId))],
-      threads: [...new Set(this.db.messages.filter(readsAttachment).map((message) => message.threadId))],
-      revisions: this.db.revisions.filter((revision) => revision.blocksSnapshot.some(referencedIn)).map((revision) => revision.id),
-    };
+    const needle = (text: string) => text.length ? text : id;
+    const pages = new Set<string>();
+    for (const row of this.sql.all('SELECT page_id, doc FROM blocks WHERE instr(doc, ?) > 0 OR instr(doc, ?) > 0', id, needle(attachment.url || ''))) {
+      if (referencedIn(JSON.parse(String(row.doc)) as Block)) pages.add(String(row.page_id));
+    }
+    const threads = new Set<string>();
+    for (const row of this.sql.all('SELECT id, thread_id, doc FROM messages WHERE instr(doc, ?) > 0 OR doc LIKE \'{"$overflow":%\'', id)) {
+      if (readsAttachment(readMessageDoc(this.sql, row))) threads.add(String(row.thread_id));
+    }
+    const revisions: string[] = [];
+    for (const row of this.sql.all('SELECT id, doc FROM revisions WHERE instr(doc, ?) > 0 OR instr(doc, ?) > 0 OR doc LIKE \'{"$overflow":%\'', id, needle(attachment.url || ''))) {
+      if (readRevisionDoc(this.sql, row).blocksSnapshot.some(referencedIn)) revisions.push(String(row.id));
+    }
+    return { pages: [...pages], threads: [...threads], revisions };
   }
 
   queueAttachmentDeletion(id: string) {
     const attachment = this.getAttachment(id);
     if (!attachment) return;
     if (Object.values(this.attachmentReferences(id)).some((references) => references.length)) throw new Error('附件仍被页面、对话或历史版本引用');
-    this.db.attachments = this.db.attachments.filter((item) => item.id !== id);
-    this.db.pendingBlobDeletes = [...(this.db.pendingBlobDeletes || []), attachment.storagePath];
-    this.persist('attachments', 'pendingBlobDeletes');
+    this.atomic(() => {
+      this.track('attachment', id, this.attachmentMap().get(id)?.record);
+      this.sql.run('DELETE FROM attachments WHERE id=?', id);
+      this.sql.run('DELETE FROM attachment_text WHERE id=?', id);
+      dropLarge(this.sql, 'attachment_text:' + id);
+      this.attachmentMap().delete(id);
+      this.bump('attachments');
+      this.saveSetting('pendingBlobDeletes', [...this.pendingBlobDeletes(), attachment.storagePath]);
+    });
   }
 
-  pendingBlobDeletes(): string[] { return this.db.pendingBlobDeletes || []; }
+  pendingBlobDeletes(): string[] { return this.setting<string[]>('pendingBlobDeletes', []) || []; }
   completeBlobDeletion(path: string) {
-    this.db.pendingBlobDeletes = (this.db.pendingBlobDeletes || []).filter((item) => item !== path);
-    this.persist('pendingBlobDeletes');
+    this.atomic(() => this.saveSetting('pendingBlobDeletes', this.pendingBlobDeletes().filter((item) => item !== path)));
   }
 
-  getProviderVault(): Record<string, string> { return this.db.providerVault || EMPTY_VAULT; }
+  getProviderVault(): Record<string, string> { return this.setting<Record<string, string> | undefined>('providerVault', undefined) || EMPTY_VAULT; }
   setProviderVault(vault: Record<string, string>) {
-    this.db.providerVault = vault;
-    this.persist('providerVault');
+    this.atomic(() => this.saveSetting('providerVault', vault));
   }
 
   findResumedOperation(runId: string, fingerprint: string): ToolOperationRecord | undefined {
@@ -1374,57 +1425,62 @@ export class WorkspaceStore {
     return undefined;
   }
 
-  listAttachments(): AttachmentRecord[] {
-    return this.db.attachments.slice();
-  }
+  // ---- AI runs and tool operations ----
 
   listRuns(): AiRunSnapshot[] {
-    return this.db.aiRuns || [];
+    return this.runList();
   }
 
   saveRun(run: AiRunSnapshot): void {
-    const retained = (this.db.aiRuns || []).filter((prior) => prior.runId !== run.runId);
-    const active = retained.filter((prior) => prior.state === 'running' || prior.state === 'queued');
-    const terminal = retained
-      .filter((prior) => prior.state !== 'running' && prior.state !== 'queued')
-      .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-    this.db.aiRuns = [...terminal.slice(-399), ...active, structuredClone(run)];
-    // Only this run changed (evicted old runs are detected by storage as missing keys).
-    this.persistEntities('aiRuns', [run.runId]);
+    this.atomic(() => {
+      const previous = this.runList();
+      const retained = previous.filter((prior) => prior.runId !== run.runId);
+      const active = retained.filter((prior) => prior.state === 'running' || prior.state === 'queued');
+      const terminal = retained
+        .filter((prior) => prior.state !== 'running' && prior.state !== 'queued')
+        .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+      const next = [...terminal.slice(-399), ...active, structuredClone(run)];
+      const kept = new Set(next.map((item) => item.runId));
+      for (const prior of previous) if (!kept.has(prior.runId)) this.sql.run('DELETE FROM ai_runs WHERE run_id=?', prior.runId);
+      writeRun(this.sql, run);
+      this.runs = next;
+      this.bump('aiRuns');
+    });
   }
 
   updateRunReceipt(assistantMessageId: string, opId: string, receipt: ToolReceipt): void {
-    const runs = this.db.aiRuns || [];
-    const changed: string[] = [];
-    for (const run of runs) {
-      if (run.assistantMessageId !== assistantMessageId) continue;
-      const idx = run.receipts.findIndex((r) => r.opId === opId);
-      if (idx >= 0) {
+    this.atomic(() => {
+      let changed = false;
+      for (const run of this.runList()) {
+        if (run.assistantMessageId !== assistantMessageId) continue;
+        const idx = run.receipts.findIndex((r) => r.opId === opId);
+        if (idx < 0) continue;
         run.receipts[idx] = structuredClone(receipt);
-        changed.push(run.runId);
+        writeRun(this.sql, run);
+        changed = true;
       }
-    }
-    if (changed.length) this.persistEntities('aiRuns', changed);
+      if (changed) this.bump('aiRuns');
+    });
   }
 
   getToolOperation(id: string): ToolOperationRecord | undefined {
-    return Object.hasOwn(this.db.toolOperations || {}, id) ? this.db.toolOperations?.[id] : undefined;
+    const row = this.sql.all('SELECT doc FROM tool_operations WHERE id=?', id)[0];
+    return row ? JSON.parse(String(row.doc)) as ToolOperationRecord : undefined;
   }
 
   recordToolOperation(id: string, record: ToolOperationRecord): void {
-    const next = { ...this.db.toolOperations, [id]: structuredClone(record) };
-    const entries = Object.entries(next);
-    if (entries.length > 500) {
-      entries.sort((a, b) => b[1].executedAt.localeCompare(a[1].executedAt));
-      this.db.toolOperations = Object.fromEntries(entries.slice(0, 500));
-    } else {
-      this.db.toolOperations = next;
-    }
-    this.persist('toolOperations');
+    this.atomic(() => {
+      writeToolOperation(this.sql, id, structuredClone(record));
+      this.sql.run('DELETE FROM tool_operations WHERE id IN (SELECT id FROM tool_operations ORDER BY executed_at DESC LIMIT -1 OFFSET 500)');
+      this.bump('toolOperations');
+    });
   }
 
   listToolOperations(taskId?: string): ToolOperationRecord[] {
-    return Object.values(this.db.toolOperations || {}).filter((op) => !taskId || op.taskId === taskId);
+    const rows = taskId === undefined
+      ? this.sql.all('SELECT doc FROM tool_operations ORDER BY executed_at, id')
+      : this.sql.all('SELECT doc FROM tool_operations WHERE task_id=? ORDER BY executed_at, id', taskId);
+    return rows.map((row) => JSON.parse(String(row.doc)) as ToolOperationRecord);
   }
 
   // ---- Import / Export ----
@@ -1435,13 +1491,7 @@ export class WorkspaceStore {
     const tempToReal = new Map<string, string>();
     for (const item of items) {
       const resolvedParent = item.parentTempId ? tempToReal.get(item.parentTempId) ?? parentId : parentId;
-      const p = this.createPage({
-        parentId: resolvedParent,
-        title: item.title,
-        icon: item.icon,
-        blocks: item.blocks,
-        actor,
-      });
+      const p = this.createPage({ parentId: resolvedParent, title: item.title, icon: item.icon, blocks: item.blocks, actor });
       tempToReal.set(item.tempId, p.id);
       created.push(p);
     }
@@ -1449,45 +1499,65 @@ export class WorkspaceStore {
   }
 
   getAiTelemetry() {
-    return summarizeTelemetry(this.db.aiTelemetry);
+    return summarizeTelemetry(this.setting<AiTelemetryState | undefined>('aiTelemetry', undefined));
   }
 
   recordAiTelemetry(event: AiTelemetryEvent): void {
-    const state = this.db.aiTelemetry ?? createEmptyTelemetryState();
-    this.db.aiTelemetry = recordTelemetryEvent(state, event);
-    this.persist('aiTelemetry');
+    const state = this.setting<AiTelemetryState | undefined>('aiTelemetry', undefined) ?? createEmptyTelemetryState();
+    this.atomic(() => this.saveSetting('aiTelemetry', recordTelemetryEvent(state, event)));
   }
 
   resetAiTelemetry() {
-    this.db.aiTelemetry = createEmptyTelemetryState();
-    this.persist('aiTelemetry');
-    return summarizeTelemetry(this.db.aiTelemetry);
+    const state = createEmptyTelemetryState();
+    this.atomic(() => this.saveSetting('aiTelemetry', state));
+    return summarizeTelemetry(state);
   }
 
+  /** The whole workspace in the backup format (v1-compatible). Built on demand; nothing stays in memory. */
   exportWorkspace(): {
     exportedAt: string;
     version: string;
     data: WorkspaceDatabase;
     markdownFiles: { pageId: string; fileName: string; markdown: string }[];
   } {
-    const activePages = this.listActivePages();
-    const markdownFiles = activePages.map((p) => {
-      const pageBlocks = this.db.blocks.filter((b) => b.pageId === p.id).sort((a, b) => a.orderKey - b.orderKey);
-      const safeName = (p.title || p.id).replace(/[\\/:*?"<>|]/g, '_');
-      return {
-        pageId: p.id,
-        fileName: `${safeName}.md`,
-        markdown: blocksToMarkdown(p.title, pageBlocks),
-      };
+    const blocksByPage = new Map<string, Block[]>();
+    for (const row of this.sql.all('SELECT page_id, doc FROM blocks ORDER BY page_id, position, rid')) {
+      const pageId = String(row.page_id);
+      const list = blocksByPage.get(pageId) ?? [];
+      list.push({ ...(JSON.parse(String(row.doc)) as Block), orderKey: (list.length + 1) * 1000 });
+      blocksByPage.set(pageId, list);
+    }
+    const threads = [...this.threadMap().values()].map((thread) => {
+      const checkpoint = this.checkpointOf(thread.id);
+      return { ...thread, ...(checkpoint !== undefined ? { contextCheckpoint: checkpoint } : {}) };
     });
+    const markdownFiles = this.listActivePages().map((p) => ({
+      pageId: p.id,
+      fileName: `${(p.title || p.id).replace(/[\\/:*?"<>|]/g, '_')}.md`,
+      markdown: blocksToMarkdown(p.title, blocksByPage.get(p.id) ?? []),
+    }));
     return {
       exportedAt: new Date().toISOString(),
       version: '1.0',
       data: {
-        ...this.db, providerVault: undefined, pendingBlobDeletes: undefined, workspaceEvents: undefined,
+        theme: this.getTheme(),
+        defaultModelRef: this.getDefaultModelRef(),
+        fastModelRef: this.getFastModelRef(),
+        aiAvatar: this.getAiAvatar(),
+        pages: this.listAllPages().map((page) => ({ ...page })),
+        blocks: [...blocksByPage.values()].flat(),
+        revisions: this.sql.all('SELECT id, doc FROM revisions ORDER BY page_id, new_revision DESC').map((row) => readRevisionDoc(this.sql, row)),
+        threads,
+        messages: this.sql.all('SELECT id, doc FROM messages ORDER BY created_at, rid').map((row) => readMessageDoc(this.sql, row)),
+        agents: this.listAgents(),
+        attachments: [...this.attachmentMap().keys()].map((id) => this.getAttachment(id)!),
+        recent: this.setting<RecentItem[]>('recent', []),
+        eventCursor: this.eventCursor(),
+        providerVault: undefined, pendingBlobDeletes: undefined, workspaceEvents: undefined,
         aiRuns: undefined, toolOperations: undefined, aiTelemetry: undefined, appliedOps: {},
       },
       markdownFiles,
     };
   }
 }
+

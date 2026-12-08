@@ -1,4 +1,4 @@
-﻿import test, { after } from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
 import { Window } from 'happy-dom';

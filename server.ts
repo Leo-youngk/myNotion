@@ -7,7 +7,7 @@ import { getRequestListener } from '@hono/node-server';
 import { fetch as undiciFetch, ProxyAgent } from 'undici';
 import { createServer as createViteServer } from 'vite';
 import { WorkspaceStore } from './server/db/store';
-import { FileAttachmentBlobs, FilePersistence } from './server/db/filePersistence';
+import { FileAttachmentBlobs, openWorkspaceDatabase } from './server/db/filePersistence';
 import { AgentOrchestrator } from './server/ai/orchestrator';
 import { setProxiedFetch } from './server/ai/providers';
 import { createApiApp } from './server/app';
@@ -27,7 +27,7 @@ if (proxyUrl) {
   );
 }
 
-const store = new WorkspaceStore(new FilePersistence(path.join(DATA_DIR, 'workspace.json')));
+const store = new WorkspaceStore(openWorkspaceDatabase(DATA_DIR));
 const blobs = new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments'));
 const accessCode = () => process.env.ACCESS_CODE?.trim() || undefined;
 const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode());
@@ -89,11 +89,4 @@ bootstrapServer().catch((err) => {
   process.exit(1);
 });
 
-// Persist any debounced writes before the process goes away.
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
-  process.on(signal, () => {
-    store.flush();
-    process.exit(0);
-  });
-}
-process.on('beforeExit', () => store.flush());
+// Every store write commits its own SQLite transaction, so there is nothing to flush on exit.

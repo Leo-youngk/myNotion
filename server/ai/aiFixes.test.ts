@@ -1,7 +1,8 @@
 import { parseAttachment } from '../files/parse';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WorkspaceStore, type StorePersistence } from '../db/store';
+import { WorkspaceStore } from '../db/store';
+import { recordingStorage } from '../db/testing';
 import { executeWorkspaceTool } from './tools';
 import { AgentOrchestrator } from './orchestrator';
 import { ProviderSettings } from './providerSettings';
@@ -437,16 +438,13 @@ test('new pages keep an empty title instead of the literal 无标题', () => {
   assert.equal(store.createPage({}).title, '');
 });
 
-test('streaming run checkpoints tell storage exactly which run changed', () => {
-  const saves: { fields: string[]; hint?: string[] }[] = [];
-  const persistence: StorePersistence = {
-    load: () => null,
-    save: (_db, fields, entities) => { saves.push({ fields: [...fields], hint: entities?.get('aiRuns') ? [...entities.get('aiRuns')!] : undefined }); },
-  };
-  const store = new WorkspaceStore(persistence);
-  saves.length = 0;
+test('streaming run checkpoints write exactly the run that changed and no change event', () => {
+  const storage = recordingStorage();
+  const store = new WorkspaceStore(storage.sql);
+  storage.statements.length = 0;
   store.saveRun({ runId: 'run-a', requestId: 'r', threadId: 't', userMessageId: 'u', assistantMessageId: 'm', modelRef: MODEL, state: 'running', seq: 1, text: 'x', receipts: [], startedAt: 'a', updatedAt: 'a' });
-  assert.deepEqual(saves.at(-1)?.hint, ['run-a']);
-  assert.ok(!saves.at(-1)!.fields.includes('workspaceEvents'), 'no workspace events, so the event log is not rewritten');
+  assert.deepEqual(storage.writes('ai_runs').map((entry) => entry.bindings[0]), ['run-a']);
+  assert.equal(storage.writes('changes').length, 0, 'no workspace events, so the change log is untouched');
+  storage.close();
 });
 

@@ -10,6 +10,7 @@
  */
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -19,7 +20,6 @@ const scale = Number(args.find((arg) => arg.startsWith('--scale='))?.slice(8) ||
 const load = (path: string) => import(pathToFileURL(root + path).href);
 const { WorkspaceStore } = await load('/server/db/store.ts');
 const { createSeedDatabase } = await load('/server/db/seed.ts');
-const { DurableWorkspacePersistence } = await load('/worker/persistence.ts');
 const { createApiApp } = await load('/server/app.ts');
 const { AgentOrchestrator } = await load('/server/ai/orchestrator.ts');
 const { ProviderSettings } = await load('/server/ai/providerSettings.ts');
@@ -81,7 +81,7 @@ function buildFixture() {
 // SQLite stand-in with write accounting
 // ---------------------------------------------------------------------------------------------
 const sqlite = new DatabaseSync(':memory:');
-const io = { reads: 0, writes: 0, writtenBytes: 0 };
+const io = { reads: 0, writes: 0, rows: 0, writtenBytes: 0 };
 const statements = new Map<string, ReturnType<DatabaseSync['prepare']>>();
 const storage = {
   sql: {
@@ -91,7 +91,7 @@ const storage = {
       if (/^\s*(INSERT|UPDATE|DELETE|REPLACE)/i.test(query)) {
         io.writes++;
         for (const value of bindings) if (typeof value === 'string') io.writtenBytes += Buffer.byteLength(value);
-        statement.run(...(bindings as never[]));
+        io.rows += Number(statement.run(...(bindings as never[])).changes);
         return [];
       }
       if (/^\s*SELECT/i.test(query)) io.reads++;
@@ -105,12 +105,28 @@ const storage = {
   get: async (key: string | string[]) => (Array.isArray(key) ? new Map() : undefined),
 };
 
-const fixtureStarted = performance.now();
-{
-  const seeding = await DurableWorkspacePersistence.open(storage);
-  const data = buildFixture();
-  seeding.save(data, new Set(Object.keys(data)));
+/** Writes the fixture in the v1 row format (`workspace_records`), exactly as deployed workspaces store it today. */
+function seedV1Rows(data: Record<string, unknown>) {
+  const ids: Record<string, string> = { pages: 'id', blocks: 'id', revisions: 'id', threads: 'id', messages: 'id', agents: 'id', attachments: 'id', aiRuns: 'runId', workspaceEvents: 'seq' };
+  sqlite.exec('CREATE TABLE IF NOT EXISTS workspace_records (field TEXT, entity TEXT, part INTEGER, position INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (field, entity, part)) WITHOUT ROWID');
+  const insert = sqlite.prepare('INSERT INTO workspace_records VALUES (?, ?, ?, ?, ?)');
+  const put = (field: string, entity: string, position: number, json: string) => {
+    for (let start = 0, part = 0; start < json.length; start += 350_000, part++) insert.run(field, entity, start, position, json.slice(start, start + 350_000));
+  };
+  sqlite.exec('BEGIN');
+  for (const [field, value] of Object.entries(data)) {
+    const key = ids[field];
+    if (key && Array.isArray(value) && value.length) {
+      value.forEach((item: Record<string, unknown>, index) => put(field, String(item[key]), field === 'revisions' ? -Number(item.newRevision) : field === 'workspaceEvents' ? Number(item.seq) : ['agents', 'attachments'].includes(field) ? index : 0, JSON.stringify(item)));
+    } else if ((field === 'appliedOps' || field === 'toolOperations') && value && Object.keys(value).length) {
+      for (const [entity, item] of Object.entries(value)) put(field, entity, 0, JSON.stringify(item));
+    } else put(field, '', 0, JSON.stringify(value ?? null));
+  }
+  sqlite.exec('COMMIT');
 }
+
+const fixtureStarted = performance.now();
+seedV1Rows(buildFixture() as unknown as Record<string, unknown>);
 const fixtureMs = performance.now() - fixtureStarted;
 const storedBytes = Number((sqlite.prepare('SELECT SUM(LENGTH(CAST(value AS BLOB))) AS n FROM workspace_records').get() as { n: number }).n);
 global.gc?.();
@@ -126,7 +142,7 @@ const time = async <T>(name: string, fn: () => Promise<T> | T): Promise<T> => {
   const value = await fn();
   results[name + 'Ms'] = Number((performance.now() - started).toFixed(2));
   const writes = io.writes - before.writes;
-  if (writes) { results[name + 'SqlWrites'] = writes; results[name + 'WrittenKB'] = Number(((io.writtenBytes - before.writtenBytes) / 1024).toFixed(1)); }
+  if (writes) { results[name + 'SqlStatements'] = writes; results[name + 'RowsWritten'] = io.rows - before.rows; results[name + 'WrittenKB'] = Number(((io.writtenBytes - before.writtenBytes) / 1024).toFixed(1)); }
   return value;
 };
 const median = async (name: string, runs: number, fn: (index: number) => Promise<unknown>) => {
@@ -137,14 +153,26 @@ const median = async (name: string, runs: number, fn: (index: number) => Promise
   results[name + 'MedianMs'] = Number(samples[Math.floor(runs / 2)].toFixed(2));
   results[name + 'P95Ms'] = Number(samples[Math.min(runs - 1, Math.floor(runs * 0.95))].toFixed(2));
   const writes = io.writes - before.writes;
-  if (writes) { results[name + 'SqlWritesPerOp'] = Number((writes / runs).toFixed(1)); results[name + 'WrittenKBPerOp'] = Number(((io.writtenBytes - before.writtenBytes) / 1024 / runs).toFixed(1)); }
+  if (writes) { results[name + 'RowsWrittenPerOp'] = Number(((io.rows - before.rows) / runs).toFixed(1)); results[name + 'WrittenKBPerOp'] = Number(((io.writtenBytes - before.writtenBytes) / 1024 / runs).toFixed(1)); }
 };
+
+// v2 checkouts keep workspace data in SQLite tables and migrate v1 rows once; v1 checkouts load them into memory.
+const sqlModule = existsSync(root + '/server/db/sql.ts') ? await load('/server/db/sql.ts') : null;
+const openStore = async () => sqlModule
+  ? new WorkspaceStore(sqlModule.durableObjectSql(storage))
+  : new WorkspaceStore(await (await load('/worker/persistence.ts')).DurableWorkspacePersistence.open(storage));
+if (sqlModule) {
+  global.gc?.();
+  const heapBeforeMigration = process.memoryUsage().heapUsed;
+  await time('oneTimeMigration', openStore);
+  global.gc?.();
+  results.migrationHeapRetainedMB = Number(((process.memoryUsage().heapUsed - heapBeforeMigration) / 1048576).toFixed(1));
+}
 
 const compat = { openai_compatible: { endpoint: 'https://compatible.example.org/v1', apiKey: 'fixture' } };
 const blobs = { put: async () => {}, get: async () => null, delete: async () => {} };
 const { app, store, orchestrator } = await time('coldStart', async () => {
-  const persistence = await DurableWorkspacePersistence.open(storage);
-  const store = new WorkspaceStore(persistence);
+  const store = await openStore();
   const providers = new ProviderSettings(store, () => 'benchmark-secret');
   const attachments = new AttachmentService(store, blobs, async () => '');
   const orchestrator = new AgentOrchestrator(store, () => compat, blobs, attachments);
@@ -178,6 +206,17 @@ await median('warmSave', 31, async (i) => {
   if (!body.page) throw new Error('save failed: ' + JSON.stringify(body).slice(0, 200));
   page = body.page;
 });
+
+// Enter key: the editor sends the whole page (replace_all) with one new block in the middle.
+await median('enterKeySave', 11, async (i) => {
+  const blocks = page.blocks.map(({ id, type, content, props, parentBlockId }: Record<string, unknown>) => ({ id, type, content, props, parentBlockId }));
+  blocks.splice(5, 0, { id: `enter-${i}`, type: 'paragraph', content: '', props: {}, parentBlockId: null });
+  const response = await post('/api/pages/p1/ops', { baseRevision: page.revision, opId: 'enter-' + i, operations: [{ type: 'replace_all', blocks }] });
+  const body = await response.json();
+  if (!body.page) throw new Error('enter save failed: ' + JSON.stringify(body).slice(0, 200));
+  page = body.page;
+});
+results.historyEntriesForPageAfterSaves = (await (await get('/api/pages/p1/revisions')).json()).revisions.length;
 
 // Revalidating an unrelated, unchanged page after someone edited another page.
 const other = await get('/api/pages/p5');

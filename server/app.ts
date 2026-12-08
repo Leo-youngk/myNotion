@@ -268,7 +268,7 @@ export function createApiApp(deps: AppDeps): Hono {
     const overrides = providers.read();
     const metadata = getProvidersMetadata(overrides);
     const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault')
-      + ':' + store.eventsSince(0).cursor + ':' + JSON.stringify(metadata);
+      + ':' + store.eventCursor() + ':' + JSON.stringify(metadata);
     return cachedJson(c, 'bootstrap', version, (): BootstrapPayload => ({
       user: { initial: 'L', name: '个人工作区' },
       theme: store.getTheme(),
@@ -281,7 +281,7 @@ export function createApiApp(deps: AppDeps): Hono {
       defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), overrides),
       fastModelRef: store.getFastModelRef(),
       aiAvatar: store.getAiAvatar(),
-      eventCursor: store.eventsSince(0).cursor,
+      eventCursor: store.eventCursor(),
     }));
   });
 
@@ -319,13 +319,15 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/pages/:id', (c) => {
     const page = store.getPageMeta(c.req.param('id'));
     if (!page) return c.json({ error: '页面不存在' }, 404);
-    const version = store.cacheVersion('pages', 'blocks');
-    const etag = `"page-${page.id}-r${page.revision}-v${version}-${supportsSymbolIcons(c) ? 'symbol-v1' : 'legacy'}"`;
+    // The validator is a digest of the response itself, so it survives restarts and can never vouch for
+    // stale children or backlinks (in-memory counters did both).
+    const body = jsonCache.get('page:' + page.id, store.cacheVersion('pages', 'blocks'), () => JSON.stringify(store.getPage(page.id)));
+    const etag = `"page-${crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27)}-${supportsSymbolIcons(c) ? 'symbol-v1' : 'legacy'}"`;
     c.header('ETag', etag);
     if (c.req.header('If-None-Match') === etag) {
       return c.body(null, 304);
     }
-    return cachedJson(c, 'page:' + page.id, version, () => store.getPage(page.id));
+    return c.body(body, 200, { 'Content-Type': 'application/json; charset=UTF-8' });
   });
 
   app.post('/api/pages', async (c) => {

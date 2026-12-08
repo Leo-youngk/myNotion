@@ -1,35 +1,27 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkspaceDatabase } from './seed';
-import type { StorePersistence } from './store';
+import { nodeSql, openNodeDatabase, type SqlDriver } from './sql';
+import { ensureSchema, importDatabase, setMeta, storageState, SCHEMA_VERSION } from './schema';
 
-/** Node: atomic write of the whole workspace JSON (tmp file + rename). */
-export class FilePersistence implements StorePersistence {
-  private seq = 0;
-  constructor(private readonly filePath: string) {}
-
-  load(): WorkspaceDatabase | null {
-    if (!fs.existsSync(this.filePath)) return null;
-    return JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as WorkspaceDatabase;
+/**
+ * Node: the workspace lives in `<dataDir>/workspace.sqlite` with the same v2 schema as the Durable Object.
+ * A v1 `workspace.json` is imported once and kept beside it as `workspace.json.pre-v2`.
+ */
+export function openWorkspaceDatabase(dataDir: string): SqlDriver {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const sql = nodeSql(openNodeDatabase(path.join(dataDir, 'workspace.sqlite')));
+  ensureSchema(sql);
+  const legacyJson = path.join(dataDir, 'workspace.json');
+  if (storageState(sql) === 'empty' && fs.existsSync(legacyJson)) {
+    const legacy = JSON.parse(fs.readFileSync(legacyJson, 'utf-8')) as WorkspaceDatabase;
+    sql.transaction(() => {
+      importDatabase(sql, legacy);
+      setMeta(sql, 'schema_version', String(SCHEMA_VERSION));
+    });
+    fs.renameSync(legacyJson, legacyJson + '.pre-v2');
   }
-
-  save(db: WorkspaceDatabase): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    this.seq += 1;
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${this.seq}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(db), { encoding: 'utf-8', flush: true });
-      fs.renameSync(tmp, this.filePath);
-    } finally {
-      if (fs.existsSync(tmp)) {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
+  return sql;
 }
 
 /** Node: attachment blobs on disk under .data/attachments. */

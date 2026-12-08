@@ -1,14 +1,17 @@
 /// <reference types="@cloudflare/workers-types" />
 /**
  * Cloudflare deployment: static PWA from Workers Assets, API inside one Durable Object.
- * A single DO instance owns the workspace (same in-memory model as the Node server), which keeps
- * streaming AI runs, revisions and conflict checks consistent for one personal user.
+ * A single DO instance owns the workspace, which keeps streaming AI runs, revisions and conflict checks
+ * consistent for one personal user. Workspace data lives in the DO's SQLite tables (server/db/schema.ts);
+ * memory holds only small metadata, so the object stays far below the 128 MB isolate limit as data grows.
  */
 import { DurableObject } from 'cloudflare:workers';
 import type { Hono } from 'hono';
 import { createApiApp, type BlobStorage } from '../server/app';
 import { WorkspaceStore } from '../server/db/store';
-import { DurableWorkspacePersistence } from './persistence';
+import { durableObjectSql, type SqlDriver } from '../server/db/sql';
+import { ensureSchema, importDatabase, migrateLegacyRecords, setMeta, storageState, SCHEMA_VERSION } from '../server/db/schema';
+import type { WorkspaceDatabase } from '../server/db/seed';
 import { AgentOrchestrator } from '../server/ai/orchestrator';
 import { ProviderSettings } from '../server/ai/providerSettings';
 import { AttachmentService } from '../server/files/attachments';
@@ -22,6 +25,8 @@ interface Env {
 }
 
 const BLOB_CHUNK_BYTES = 1_000_000;
+/** A one-time v1 → v2 migration runs in slices that fit comfortably inside one invocation. */
+const MIGRATION_SLICE_MS = 20_000;
 
 class DurableObjectBlobs implements BlobStorage {
   constructor(private readonly storage: DurableObjectStorage) {}
@@ -56,40 +61,86 @@ class DurableObjectBlobs implements BlobStorage {
   }
 }
 
+/** The oldest deployments stored the workspace as chunked JSON in the KV API (`db:manifest`). */
+async function loadLegacyKvWorkspace(storage: DurableObjectStorage): Promise<WorkspaceDatabase | null> {
+  const manifest = await storage.get<Record<string, number>>('db:manifest');
+  if (!manifest) return null;
+  const legacy = {} as WorkspaceDatabase;
+  for (const [field, count] of Object.entries(manifest)) {
+    const keys = Array.from({ length: count }, (_, index) => 'db:' + field + ':' + index);
+    const parts: string[] = [];
+    for (let start = 0; start < keys.length; start += 128) {
+      const batch = keys.slice(start, start + 128);
+      const values = await storage.get<string>(batch);
+      for (const key of batch) {
+        const value = values.get(key);
+        if (value === undefined) throw new Error('Workspace storage is missing a committed chunk');
+        parts.push(value);
+      }
+    }
+    Object.assign(legacy, { [field]: JSON.parse(parts.join('')) });
+  }
+  return legacy;
+}
+
+const unavailable = (body: Record<string, unknown>, retryAfter = 5) => new Response(JSON.stringify(body), {
+  status: 503, headers: { 'Content-Type': 'application/json; charset=UTF-8', 'Retry-After': String(retryAfter), 'Cache-Control': 'no-store' },
+});
+
 export class WorkspaceDO extends DurableObject<Env> {
   private app: Hono | null = null;
+  private sql: SqlDriver;
   private orchestrator!: AgentOrchestrator;
   private attachments!: AttachmentService;
+  private migrating = false;
+  private bootError: string | null = null;
   private alarmActive = false;
   private backgroundWork: Promise<void> | null = null;
   private inlineJobs = new Set<Promise<unknown>>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.sql = durableObjectSql(ctx.storage);
     ctx.blockConcurrencyWhile(async () => {
-      const persistence = await DurableWorkspacePersistence.open(ctx.storage);
-      const store = new WorkspaceStore(persistence);
-      const blobs = new DurableObjectBlobs(ctx.storage);
-      const accessCode = () => this.env.ACCESS_CODE?.trim() || undefined;
-      const providers = new ProviderSettings(store, () => this.env.MYNOTION_CONFIG_KEY || accessCode());
-      this.attachments = new AttachmentService(store, blobs, async (bytes, mimeType) => {
-        const response = await this.env.PARSER.fetch('https://parser.internal/parse', {
-          method: 'POST', headers: { 'Content-Type': mimeType }, body: bytes as unknown as BodyInit,
-          signal: AbortSignal.timeout(60_000),
-        });
-        const result = await response.json<{ text?: string; error?: string }>();
-        if (!response.ok || typeof result.text !== 'string') throw new Error(result.error || '附件解析服务暂时不可用');
-        return result.text;
-      });
-      this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments);
-      this.app = createApiApp({
-        store, orchestrator: this.orchestrator, providers, attachments: this.attachments, blobs, accessCode,
-        requireAuthentication: true,
-        scheduleWork: () => this.scheduleWork(),
-        keepAlive: (promise) => this.trackInlineJob(promise),
-      });
-      if (this.attachments.hasPending() || this.orchestrator.hasActive()) await this.scheduleWork();
+      // Never let a startup failure crash-loop the object: report it and keep the stored data untouched.
+      try {
+        ensureSchema(this.sql);
+        const state = storageState(this.sql);
+        if (state === 'empty') {
+          const legacy = await loadLegacyKvWorkspace(ctx.storage);
+          if (legacy) this.sql.transaction(() => { importDatabase(this.sql, legacy); setMeta(this.sql, 'schema_version', String(SCHEMA_VERSION)); });
+        }
+        if (state === 'legacy' && !migrateLegacyRecords(this.sql, MIGRATION_SLICE_MS)) { this.migrating = true; return; }
+        await this.boot();
+      } catch (error) {
+        this.bootError = error instanceof Error ? error.message : String(error);
+        console.error('workspace_boot_failed', JSON.stringify({ error: this.bootError }));
+      }
     });
+  }
+
+  private async boot(): Promise<void> {
+    const store = new WorkspaceStore(this.sql);
+    const blobs = new DurableObjectBlobs(this.ctx.storage);
+    const accessCode = () => this.env.ACCESS_CODE?.trim() || undefined;
+    const providers = new ProviderSettings(store, () => this.env.MYNOTION_CONFIG_KEY || accessCode());
+    this.attachments = new AttachmentService(store, blobs, async (bytes, mimeType) => {
+      const response = await this.env.PARSER.fetch('https://parser.internal/parse', {
+        method: 'POST', headers: { 'Content-Type': mimeType }, body: bytes as unknown as BodyInit,
+        signal: AbortSignal.timeout(60_000),
+      });
+      const result = await response.json<{ text?: string; error?: string }>();
+      if (!response.ok || typeof result.text !== 'string') throw new Error(result.error || '附件解析服务暂时不可用');
+      return result.text;
+    });
+    this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments);
+    this.app = createApiApp({
+      store, orchestrator: this.orchestrator, providers, attachments: this.attachments, blobs, accessCode,
+      requireAuthentication: true,
+      scheduleWork: () => this.scheduleWork(),
+      keepAlive: (promise) => this.trackInlineJob(promise),
+    });
+    if (this.attachments.hasPending() || this.orchestrator.hasActive()) await this.scheduleWork();
   }
 
   private hasBackgroundWork(): boolean {
@@ -132,6 +183,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    if (!this.app) return;
     this.alarmActive = true;
     try {
       if (this.backgroundWork) {
@@ -151,6 +203,13 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    if (this.bootError) return unavailable({ error: '工作区暂时无法启动，数据未改动，请稍后重试或回滚版本。', bootFailed: true }, 30);
+    if (this.migrating) {
+      await this.ctx.blockConcurrencyWhile(async () => {
+        if (this.migrating && migrateLegacyRecords(this.sql, MIGRATION_SLICE_MS)) { this.migrating = false; await this.boot(); }
+      });
+      if (this.migrating) return unavailable({ error: '正在升级工作区数据，请稍候…', migrating: true });
+    }
     const response = await this.app!.fetch(request);
     if (response.ok && request.method !== 'GET') await this.ctx.storage.sync();
     return response;
