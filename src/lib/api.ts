@@ -392,9 +392,7 @@ export const api = {
       cached: boolean;
     }>(`/api/youtube/search?q=${encodeURIComponent(q)}&limit=${limit}`, { signal, timeoutMs: 15_000 }),
 
-  youtubeReader: () => requestJson<{ configured: boolean; model: string }>('/api/youtube/reader'),
-  saveYoutubeReader: (apiKey: string) => requestJson<{ configured: boolean; model: string }>('/api/youtube/reader', { method: 'PUT', body: JSON.stringify({ apiKey }) }),
-  removeYoutubeReader: () => requestJson<{ configured: boolean; model: string }>('/api/youtube/reader', { method: 'DELETE' }),
+  youtubeReader: () => requestJson<{ configured: boolean }>('/api/youtube/reader'),
   importYoutubeTranscript: (payload: { videoIdOrUrl: string; lang?: string }, signal?: AbortSignal) =>
       requestJson<import('../types/workspace').YoutubeTranscriptImportResult>('/api/youtube/transcript', {
         method: 'POST',

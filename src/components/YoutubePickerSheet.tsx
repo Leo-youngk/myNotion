@@ -141,7 +141,7 @@ export const YoutubePickerSheet: React.FC<YoutubePickerSheetProps> = ({
     <ActionSheet
       open={open}
       title="YouTube 视频原文"
-      subtitle="搜索视频或粘贴链接，读取字幕；受限时可使用 Google AI 转写"
+      subtitle="搜索视频或粘贴链接，读取视频的公开字幕"
       autoFocusInput
       onClose={onClose}
     >

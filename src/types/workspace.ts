@@ -262,7 +262,7 @@ export interface YoutubeTranscriptLanguage {
 }
 
 export interface YoutubeTranscriptImportResult {
-  source?: 'youtube_captions' | 'gemini_transcription';
+  source?: 'youtube_captions' | 'apify_captions' | 'gemini_transcription';
   warning?: string;
   video: YoutubeVideoSummary;
   attachment: MessageAttachment;

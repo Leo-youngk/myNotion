@@ -34,7 +34,7 @@ const blobs = new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments'));
 const accessCode = () => process.env.ACCESS_CODE?.trim() || undefined;
 const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode());
 const attachments = new AttachmentService(store, blobs, parseAttachment);
-const youtube = new YoutubeService({ videoReaderKey: providers.youtubeReaderKey, cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
+const youtube = new YoutubeService({ videoReaderKey: () => process.env.APIFY_API_TOKEN?.trim(), cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
 const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments, youtube);
 const scheduleWork = async () => {
   setImmediate(() => {

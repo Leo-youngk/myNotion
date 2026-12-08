@@ -22,6 +22,7 @@ interface Env {
   ASSETS: Fetcher;
   PARSER: Fetcher;
   ACCESS_CODE?: string;
+  APIFY_API_TOKEN?: string;
   MYNOTION_CONFIG_KEY?: string;
 }
 
@@ -148,7 +149,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (!response.ok || typeof result.text !== 'string') throw new Error(result.error || '附件解析服务暂时不可用');
       return result.text;
     });
-    const youtube = new YoutubeService({ videoReaderKey: providers.youtubeReaderKey, cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
+    const youtube = new YoutubeService({ videoReaderKey: () => this.env.APIFY_API_TOKEN?.trim(), cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
     const recovery = async (reason: string) => { store.recordCloudRecovery(await this.ctx.storage.getCurrentBookmark(), reason); await this.ctx.storage.sync(); };
     this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments, youtube);
     this.app = createApiApp({

@@ -37,7 +37,6 @@ import type { ProviderSettings } from './ai/providerSettings';
 import type { AttachmentService } from './files/attachments';
 import { executeWorkspaceTool, CONFIRMATION_TTL_MS } from './ai/tools';
 import { defaultYoutubeService, YoutubeError, type YoutubeService } from './youtube/service';
-import { YOUTUBE_GEMINI_MODEL } from './youtube/gemini';
 import { buildYoutubeAttachmentFileName } from '../src/lib/youtube';
 import { VersionCache } from './cache';
 import { SseTransport } from './sseTransport';
@@ -238,7 +237,7 @@ export function createApiApp(deps: AppDeps): Hono {
     c.header('Cache-Control', 'no-store');
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-MyNotion-Release', '2.5.0');
-    c.header('X-MyNotion-Backend', '20261208.2');
+    c.header('X-MyNotion-Backend', '20261208.3');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
       return c.json({ error: '请求来源无效' }, 403);
@@ -1177,19 +1176,7 @@ export function createApiApp(deps: AppDeps): Hono {
   // ---- YouTube search & transcript import (used by YouTube-enabled agents like 深度解读) ----
   const youtube = deps.youtube ?? defaultYoutubeService;
 
-  app.get('/api/youtube/reader', (c) => c.json({ configured: Boolean(providers.youtubeReaderKey()), model: YOUTUBE_GEMINI_MODEL }));
-  app.put('/api/youtube/reader', async (c) => {
-    try {
-      const body = await readJsonWithLimit<{ apiKey?: string }>(c, 8192, 'Key 长度超出限制');
-      if (typeof body.apiKey !== 'string') return c.json({ error: '请输入 Google AI Studio Key' }, 400);
-      providers.saveYoutubeReaderKey(body.apiKey);
-      return c.json({ configured: true, model: YOUTUBE_GEMINI_MODEL });
-    } catch (error) {
-      if (error instanceof WorkspacePersistenceError) throw error;
-      return c.json({ error: errMessage(error, '保存视频读取 Key 失败') }, 400);
-    }
-  });
-  app.delete('/api/youtube/reader', (c) => { providers.removeYoutubeReaderKey(); return c.json({ configured: false, model: YOUTUBE_GEMINI_MODEL }); });
+  app.get('/api/youtube/reader', (c) => c.json({ configured: youtube.isVideoReaderConfigured() }));
 
   app.get('/api/youtube/search', async (c) => {
     if (rateLimited(providerTestTimestamps, 'yt-search:' + clientIp(c), 30)) {

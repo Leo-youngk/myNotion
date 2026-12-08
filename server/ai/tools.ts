@@ -1399,7 +1399,7 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     const result: ToolExecutionResult = { receipt: { opId, toolName: name, status: 'error', summary: message, error: message }, modelOutput: { ok: false, error: message } };
     if (error instanceof YoutubeError) {
       Object.assign(result.modelOutput, { source: error.source, error_code: error.code, retry_after_seconds: error.retryAfterSeconds,
-        instruction: '这是视频读取服务的结果。AUTH_REQUIRED/ACCESS_RESTRICTED 表示 YouTube 匿名访问被拦截；RATE_LIMITED 是 YouTube 限流；READER_QUOTA 是专用 Google 视频读取额度不足，与当前聊天模型额度无关。搜索元信息不等于已读取字幕；不要重复同一失败调用或声称已读到正文。' });
+        instruction: '这是视频读取服务的结果。AUTH_REQUIRED/ACCESS_RESTRICTED 表示 YouTube 匿名访问被拦截；RATE_LIMITED 是 YouTube 限流；READER_QUOTA 是Apify 字幕额度不足，与当前聊天模型额度无关。搜索元信息不等于已读取字幕；不要重复同一失败调用或声称已读到正文。' });
       console.warn('youtube_error', JSON.stringify({ tool: name, code: error.code, retryAfterSeconds: error.retryAfterSeconds }));
     }
     if (error instanceof RevisionConflictError) result.modelOutput.current_revision = error.currentPage.revision;

@@ -3,65 +3,54 @@ import assert from 'node:assert/strict';
 import { YoutubeService, YoutubeError } from './youtube/service';
 import { WorkspaceStore } from './db/store';
 import { memorySql } from './db/sql';
-import { ProviderSettings } from './ai/providerSettings';
-import { transcribeYoutubeWithGemini, VideoReaderError } from './youtube/gemini';
+import { fetchApifyCaptions, VideoReaderError } from './youtube/apify';
 
 const result = { videoRenderer: { videoId: 'dQw4w9WgXcQ', title: { runs: [{ text: 'Real result' }] } } };
 const feed = '<rss><channel><item><title>Indexed video - YouTube</title><link>https://www.youtube.com/watch?v=dQw4w9WgXcQ</link></item><item><title>Not YouTube</title><link>https://example.com/watch?v=bad</link></item></channel></rss>';
 
-const googleOutput = (finishReason = 'STOP', complete = true) => Response.json({ candidates: [{ finishReason, content: { parts: [{ text: JSON.stringify({ complete, languageCode: 'en', segments: [{ startMs: 0, durationMs: 1500, text: 'Actual audible words' }] }) }] } }] });
+const apifyOutput = () => Response.json([{
+  found: true, videoId: 'dQw4w9WgXcQ', title: 'Fixture', language: 'en',
+  segments: [{ start: 1.24, duration: 1.5, text: 'Actual caption words' }],
+}]);
 const restrictedYoutube = (url: string) => url.includes('visitor_id') ? Response.json({ responseContext: { visitorData: 'fixture' } })
   : url.includes('/player') ? Response.json({ playabilityStatus: { status: 'LOGIN_REQUIRED' } }) : new Response('');
 
-test('Google reads a blocked public video once, labels AI provenance and serves the result after cloud restart', async () => {
+test('Apify reads a blocked public video once, preserves caption timestamps and serves the result after cloud restart', async () => {
   const sql = memorySql();
   const store = new WorkspaceStore(sql);
   const cache = (s: WorkspaceStore) => ({ get: <T>(key: string) => s.getExternalCache<T>(key), set: (key: string, value: unknown, ttl: number) => s.setExternalCache(key, value, ttl) });
-  let google = 0;
+  let apify = 0;
   const service = new YoutubeService({ videoReaderKey: () => 'test-only-key', cache: cache(store), fetchFn: async (input, init) => {
     const url = String(input);
-    if (!url.startsWith('https://generativelanguage.googleapis.com/')) { assert.equal(new Headers(init?.headers).has('x-goog-api-key'), false); return restrictedYoutube(url); }
-    google++;
-    assert.equal(new Headers(init?.headers).get('x-goog-api-key'), 'test-only-key');
-    assert.equal(JSON.parse(String(init?.body)).contents[0].parts[0].fileData.fileUri, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-    return googleOutput();
+    if (!url.startsWith('https://api.apify.com/')) { assert.equal(new Headers(init?.headers).has('Authorization'), false); return restrictedYoutube(url); }
+    apify++;
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-only-key');
+    assert.equal(JSON.parse(String(init?.body)).videos[0], 'dQw4w9WgXcQ');
+    return apifyOutput();
   } });
   const [first, second] = await Promise.all([service.fetchTranscript('dQw4w9WgXcQ'), service.fetchTranscript('dQw4w9WgXcQ')]);
-  assert.equal(google, 1);
-  assert.equal(first.source, 'gemini_transcription');
-  assert.match(second.formattedText, /并非 YouTube 原字幕/);
+  assert.equal(apify, 1);
+  assert.equal(first.source, 'apify_captions');
+  assert.equal(second.segments[0].startMs, 1240);
   const restarted = new YoutubeService({ cache: cache(new WorkspaceStore(sql)), fetchFn: async () => { throw new Error('must use cache'); } });
-  assert.equal((await restarted.fetchTranscript('dQw4w9WgXcQ')).source, 'gemini_transcription');
+  assert.equal((await restarted.fetchTranscript('dQw4w9WgXcQ')).source, 'apify_captions');
   assert.equal((await restarted.fetchTranscript('dQw4w9WgXcQ')).cached, true);
 });
 
-test('Google quota errors are attributed to the video reader and cool down without another generation POST', async () => {
+test('Apify quota errors are attributed to the video reader and cool down without another Actor POST', async () => {
   let calls = 0;
   const service = new YoutubeService({ videoReaderKey: () => 'test-only-key', fetchFn: async (input) => {
-    if (!String(input).startsWith('https://generativelanguage.googleapis.com/')) return restrictedYoutube(String(input));
+    if (!String(input).startsWith('https://api.apify.com/')) return restrictedYoutube(String(input));
     calls++; return new Response('private upstream detail', { status: 429, headers: { 'Retry-After': '120' } });
   } });
-  for (let i = 0; i < 2; i++) await assert.rejects(service.fetchTranscript('dQw4w9WgXcQ'), (e: unknown) => e instanceof YoutubeError && e.code === 'READER_QUOTA' && e.source === 'google_video_reader' && !e.message.includes('private upstream'));
+  for (let i = 0; i < 2; i++) await assert.rejects(service.fetchTranscript('dQw4w9WgXcQ'), (e: unknown) => e instanceof YoutubeError && e.code === 'READER_QUOTA' && e.source === 'apify' && !e.message.includes('private upstream'));
   assert.equal(calls, 1);
 });
 
-test('partial or truncated AI transcription is rejected instead of being saved as full subtitles', async () => {
-  for (const response of [googleOutput('MAX_TOKENS'), googleOutput('STOP', false)]) {
-    await assert.rejects(transcribeYoutubeWithGemini(async () => response, 'test-only-key', 'dQw4w9WgXcQ'), (e: unknown) => e instanceof VideoReaderError && e.code === 'READER_FAILED');
-  }
-});
-
-test('the video reader key is encrypted, isolated from the paid chat key and can be removed', () => {
-  const store = new WorkspaceStore();
-  const providers = new ProviderSettings(store, () => 'encryption-secret');
-  providers.save('gemini', { apiKey: 'chat-test-key' });
-  assert.equal(providers.youtubeReaderKey(), undefined);
-  providers.saveYoutubeReaderKey('video-test-key');
-  assert.equal(providers.youtubeReaderKey(), 'video-test-key');
-  assert.equal(JSON.stringify(store.getProviderVault()).includes('video-test-key'), false);
-  providers.removeYoutubeReaderKey();
-  assert.equal(providers.youtubeReaderKey(), undefined);
-  assert.equal(providers.read().gemini?.apiKey, 'chat-test-key');
+test('Apify returns no caption result for a missing requested language', async () => {
+  const fetchFn = async () => Response.json([{ videoId: 'dQw4w9WgXcQ', found: false, status: 'LANGUAGE_NOT_AVAILABLE' }]);
+  await assert.rejects(fetchApifyCaptions(fetchFn, 'test-only-key', 'dQw4w9WgXcQ', 'ja'),
+    (e: unknown) => e instanceof VideoReaderError && e.code === 'NO_CAPTIONS');
 });
 
 test('a genuine 429 opens the cooldown and searches an independent index without hammering YouTube again', async () => {
