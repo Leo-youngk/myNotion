@@ -37,10 +37,11 @@ import {
 import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { memorySql, type SqlDriver, type SqlRow } from './sql';
+import { BackupUploads, type BackupSource } from './backupUpload';
 import {
   MESSAGE_ORDER, SCHEMA_VERSION, bigramTokens, deleteBlock, deleteRun, readBlockDoc, readRunDoc, readToolOperationDoc, dropLarge, ensureSchema, getMeta, hasBigramIndex, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
   readMessageDoc, readRevisionDoc, setMeta, storageState, writeAgent, writeAppliedOp, writeAttachment, writeBlock, writeChange,
-  writeCheckpoint, writeMessage, writePage, writeRevision, writeRun, writeSetting, writeThread, writeToolOperation,
+  writeCheckpoint, writeMessage, writePage, writeRevision, writeRun, writeSetting, writeThread, writeToolOperation, getLarge, putLarge,
   type AppliedOp, type SettingField,
 } from './schema';
 import {
@@ -160,6 +161,7 @@ const sameContent = (a: Block, b: Block) => a.type === b.type && a.content === b
   && JSON.stringify(a.props) === JSON.stringify(b.props);
 
 export class WorkspaceStore {
+  readonly backupUploads: BackupUploads;
   private readonly sql: SqlDriver;
   private readonly fts: boolean;
   private depth = 0;
@@ -187,6 +189,8 @@ export class WorkspaceStore {
   constructor(sql: SqlDriver | null = null) {
     this.sql = guarded(sql ?? memorySql());
     this.fts = ensureSchema(this.sql);
+    this.backupUploads = new BackupUploads(this.sql);
+    this.sql.run('CREATE TABLE IF NOT EXISTS external_cache(key TEXT PRIMARY KEY, expires INTEGER NOT NULL, doc TEXT NOT NULL)');
     const state = storageState(this.sql);
     if (state === 'legacy') migrateLegacyRecords(this.sql);
     if (state === 'empty') {
@@ -341,11 +345,41 @@ export class WorkspaceStore {
     return this.cursor;
   }
 
-  eventsSince(after: number): { cursor: number; reset: boolean; events: WorkspaceEvent[] } {
+  workspaceEpoch(): string { return getMeta(this.sql, 'workspace_epoch') ?? '0'; }
+
+  getExternalCache<T>(key: string): T | undefined {
+    const row = this.sql.all('SELECT doc FROM external_cache WHERE key=? AND expires>?', key, Date.now())[0];
+    return row ? JSON.parse(getLarge(this.sql, 'external_cache:' + key, String(row.doc))) as T : undefined;
+  }
+
+  setExternalCache(key: string, value: unknown, ttlMs: number): void {
+    const text = JSON.stringify(value);
+    if (text.length > 2_000_000) return; // Oversized public transcripts remain in the bounded memory cache.
+    this.atomic(() => {
+      const doc = putLarge(this.sql, 'external_cache:' + key, text);
+      this.sql.run('INSERT INTO external_cache(key,expires,doc) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET expires=excluded.expires,doc=excluded.doc', key, Date.now() + ttlMs, doc);
+      for (const row of this.sql.all('SELECT key FROM external_cache ORDER BY expires DESC LIMIT -1 OFFSET 128')) {
+        this.sql.run('DELETE FROM external_cache WHERE key=?', row.key);
+        dropLarge(this.sql, 'external_cache:' + row.key);
+      }
+    });
+  }
+
+  recordCloudRecovery(bookmark: string, reason: string): void {
+    const previous = JSON.parse(getMeta(this.sql, 'cloud_recovery_bookmarks') ?? '[]') as { at: string; bookmark: string; reason: string }[];
+    setMeta(this.sql, 'cloud_recovery_bookmarks', JSON.stringify([...previous, { at: new Date().toISOString(), bookmark, reason }].slice(-60)));
+  }
+
+  needsDailyRecovery(): boolean {
+    const records = JSON.parse(getMeta(this.sql, 'cloud_recovery_bookmarks') ?? '[]') as { at: string }[];
+    return !records.some((r) => r.at.slice(0, 10) === new Date().toISOString().slice(0, 10));
+  }
+
+  eventsSince(after: number): { cursor: number; reset: boolean; events: WorkspaceEvent[]; workspaceEpoch: string } {
     const cursor = this.eventCursor();
     const oldest = Number(this.sql.all('SELECT MIN(seq) AS n FROM changes')[0]?.n ?? cursor + 1);
     const reset = after > cursor || after < oldest - 1;
-    if (reset || after === cursor) return { cursor, reset, events: [] };
+    if (reset || after === cursor) return { cursor, reset, events: [], workspaceEpoch: this.workspaceEpoch() };
     // Events carry current state, so only the last change per entity (and source) matters to a client catching up.
     // A device that was away for days gets one event per changed entity instead of one per keystroke burst.
     const latest = new Map<string, SqlRow>();
@@ -359,7 +393,7 @@ export class WorkspaceStore {
       const event = this.hydrateEvent(row);
       if (event) events.push(event);
     }
-    return { cursor, reset, events };
+    return { cursor, reset, events, workspaceEpoch: this.workspaceEpoch() };
   }
 
   /** Change rows carry no payload; events describe the entity's current state (clients apply state, not deltas). */
@@ -514,6 +548,11 @@ export class WorkspaceStore {
     assertNonEmptyIds(attachments, 'attachment');
 
     this.atomic(() => {
+      // Existing clients also understand monotone page revisions. A restored cloud timeline must supersede their caches.
+      for (const page of pages) {
+        const previous = this.pageMap().get(page.id);
+        if (previous) { page.revision = Math.max(previous.revision, page.revision) + 1; }
+      }
       const previousAttachments = this.listAttachments();
       const keptBlobPaths = new Set(attachments.map((a) => a.storagePath));
       const orphanedBlobs = previousAttachments.map((a) => a.storagePath).filter((path) => path && !keptBlobPaths.has(path));
@@ -558,10 +597,80 @@ export class WorkspaceStore {
       for (const field of ['pages', 'blocks', 'revisions', 'threads', 'messages', 'agents', 'attachments', 'aiRuns', 'toolOperations', 'appliedOps'] as WorkspaceField[]) this.bump(field);
       for (const field of ['theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'recent', 'pendingBlobDeletes'] as SettingField[]) { this.touchedSettings.add(field); this.bump(field); }
       this.ensureBuiltInAgents();
+      setMeta(this.sql, 'workspace_epoch', crypto.randomUUID());
     });
   }
 
   // ---- Theme & Settings ----
+
+  /** Commit a durably staged archive without materializing its blocks, messages, history or blobs in memory. */
+  replaceDatabaseFromBackup(source: BackupSource): void {
+    const pages = [...source.rows<Page>('pages')];
+    const threads = [...source.rows<ChatThread>('threads')];
+    const agents = [...source.rows<PersonalAgent>('agents')];
+    const recent = [...source.rows<RecentItem>('recent')];
+    this.atomic(() => {
+      const beforePages = this.pageMap();
+      const beforeThreads = this.threadMap();
+      for (const p of beforePages.values()) this.track('page', p.id, p);
+      for (const p of pages) {
+        this.track('page', p.id, beforePages.get(p.id));
+        const previous = beforePages.get(p.id);
+        if (previous) { p.revision = Math.max(previous.revision, p.revision) + 1; }
+      }
+      for (const t of beforeThreads.values()) this.track('thread', t.id, t);
+      for (const t of threads) this.track('thread', t.id, beforeThreads.get(t.id));
+      for (const a of this.agentList()) this.track('agent', a.id, a);
+      for (const a of agents) this.track('agent', a.id, this.agentList().find((v) => v.id === a.id));
+      const oldAttachments = this.listAttachments();
+      const pendingDeletes = this.pendingBlobDeletes();
+      for (const a of oldAttachments) this.track('attachment', a.id, a);
+      const vault = this.getProviderVault();
+      const theme = source.value<ThemePreference>('theme');
+      importDatabase(this.sql, {
+        ...createSeedDatabase(), pages, blocks: [], revisions: [], threads, messages: [], agents, attachments: [], recent,
+        theme: ['light', 'dark', 'system'].includes(theme!) ? theme! : this.getTheme(),
+        defaultModelRef: source.value<string>('defaultModelRef') ?? this.getDefaultModelRef(),
+        fastModelRef: source.value<string>('fastModelRef') ?? this.getFastModelRef(),
+        aiAvatar: normalizeAiAvatarId(source.value<string>('aiAvatar')),
+        providerVault: vault === EMPTY_VAULT ? undefined : vault,
+        appliedOps: {},
+      });
+      for (const block of source.rows<Block>('blocks')) {
+        if (!isValidBlockType(block.type) || typeof block.content !== 'string' || !block.props || !Number.isFinite(block.orderKey)) throw new Error('备份包含无效内容块');
+        writeBlock(this.sql, block, block.orderKey);
+      }
+      for (const rev of source.rows<PageRevision>('revisions')) writeRevision(this.sql, rev);
+      for (const msg of source.rows<ChatMessage>('messages')) writeMessage(this.sql, msg);
+      const keptPaths = new Set<string>();
+      let position = 0;
+      for (const attachment of source.rows<AttachmentRecord>('attachments')) {
+        this.track('attachment', attachment.id, oldAttachments.find((a) => a.id === attachment.id));
+        writeAttachment(this.sql, attachment, position++);
+        keptPaths.add(attachment.storagePath);
+      }
+      if (this.sql.all('SELECT 1 FROM blocks b LEFT JOIN pages p ON p.id=b.page_id WHERE p.id IS NULL LIMIT 1').length
+        || this.sql.all('SELECT 1 FROM messages m LEFT JOIN threads t ON t.id=m.thread_id WHERE t.id IS NULL LIMIT 1').length) throw new Error('备份包含失去所属页面或对话的记录');
+      const pageIds = new Set(pages.map((p) => p.id));
+      const parents = new Map(pages.map((p) => [p.id, p.parentId]));
+      const checked = new Set<string>();
+      for (const page of pages) {
+        const chain = new Set<string>();
+        for (let id: string | null = page.id; id && !checked.has(id); id = parents.get(id) ?? null) {
+          if (chain.has(id) || !pageIds.has(id)) throw new Error('备份的页面层级不完整或存在循环');
+          chain.add(id);
+        }
+        for (const id of chain) checked.add(id);
+        const { blocks } = readBlocks(this.sql, page.id);
+        this.validateBlocks(blocks, page.id, new Set(blocks.map((b) => b.id)));
+      }
+      this.dropCaches();
+      this.saveSetting('pendingBlobDeletes', [...new Set([...pendingDeletes, ...oldAttachments.map((a) => a.storagePath)])].filter((p) => !keptPaths.has(p)));
+      for (const field of ['theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'recent'] as SettingField[]) this.touchedSettings.add(field);
+      this.ensureBuiltInAgents();
+      setMeta(this.sql, 'workspace_epoch', crypto.randomUUID());
+    });
+  }
 
   getTheme(): ThemePreference {
     return this.setting<ThemePreference>('theme', 'system');

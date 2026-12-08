@@ -15,6 +15,7 @@ import type { WorkspaceDatabase } from '../server/db/seed';
 import { AgentOrchestrator } from '../server/ai/orchestrator';
 import { ProviderSettings } from '../server/ai/providerSettings';
 import { AttachmentService } from '../server/files/attachments';
+import { YoutubeService } from '../server/youtube/service';
 
 interface Env {
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
@@ -147,13 +148,18 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (!response.ok || typeof result.text !== 'string') throw new Error(result.error || '附件解析服务暂时不可用');
       return result.text;
     });
-    this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments);
+    const youtube = new YoutubeService({ videoReaderKey: providers.youtubeReaderKey, cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
+    const recovery = async (reason: string) => { store.recordCloudRecovery(await this.ctx.storage.getCurrentBookmark(), reason); await this.ctx.storage.sync(); };
+    this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments, youtube);
     this.app = createApiApp({
       store, orchestrator: this.orchestrator, providers, attachments: this.attachments, blobs, accessCode,
+      youtube,
+      beforeBackupRestore: () => recovery('before-restore'),
       requireAuthentication: true,
       scheduleWork: () => this.scheduleWork(),
       keepAlive: (promise) => this.trackInlineJob(promise),
     });
+    if (store.needsDailyRecovery()) this.ctx.waitUntil(recovery('daily').catch((error) => console.error('cloud_recovery_checkpoint_failed', { name: error instanceof Error ? error.name : 'Error' })));
     if (this.attachments.hasPending() || this.orchestrator.hasActive()) await this.scheduleWork();
   }
 

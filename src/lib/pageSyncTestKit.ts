@@ -31,6 +31,7 @@ export function installStore() {
   // Code that predates multi-key writes stores one key at a time.
   offlineStore.write = (async (key: string, value: unknown) => { await offlineStore.writeMany([[key, value]]); return key; }) as typeof offlineStore.write;
   offlineStore.keys = (async (prefix: string) => [...data.keys()].filter((k) => k.startsWith(prefix))) as typeof offlineStore.keys;
+  offlineStore.remove = (async (key: string) => { data.delete(key); }) as typeof offlineStore.remove;
   return {
     data, stats,
     holdReads(gate: Promise<void> | null) { readGate = gate; },

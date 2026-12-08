@@ -38,6 +38,7 @@ const DDL = [
   'CREATE INDEX IF NOT EXISTS applied_ops_by_age ON applied_ops(created_at)',
   'CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, type TEXT NOT NULL, entity_id TEXT NOT NULL, source TEXT NOT NULL, operation_id TEXT)',
   'CREATE TABLE IF NOT EXISTS overflow(owner TEXT NOT NULL, part INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(owner, part)) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS external_cache(key TEXT PRIMARY KEY, expires INTEGER NOT NULL, doc TEXT NOT NULL)',
   // Login sessions: random tokens stored as hashes. Not workspace data, so backups never include or replace them.
   'CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, code_fp TEXT NOT NULL, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, label TEXT NOT NULL) WITHOUT ROWID',
 ];
@@ -305,7 +306,7 @@ export type SettingField = typeof SETTING_FIELDS[number];
 // ---------------------------------------------------------------------------------------------
 // Whole-database import (seed, legacy KV manifest, Node JSON file, backup restore)
 // ---------------------------------------------------------------------------------------------
-const DATA_TABLES = ['settings', 'pages', 'blocks', 'links', 'revisions', 'threads', 'thread_checkpoints', 'messages', 'agents', 'attachments', 'attachment_text', 'ai_runs', 'tool_operations', 'applied_ops', 'overflow'];
+const DATA_TABLES = ['settings', 'pages', 'blocks', 'links', 'revisions', 'threads', 'thread_checkpoints', 'messages', 'agents', 'attachments', 'attachment_text', 'ai_runs', 'tool_operations', 'applied_ops', 'external_cache', 'overflow'];
 
 /** Replaces all workspace rows with `db`. `changes` is kept so event cursors stay monotonic. Call inside a transaction. */
 export function importDatabase(sql: SqlDriver, db: WorkspaceDatabase): void {

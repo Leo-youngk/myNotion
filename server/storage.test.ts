@@ -115,7 +115,7 @@ test('the event cursor continues across migration so polling clients are not res
   writeLegacyRecords(sql, original);
   const store = new WorkspaceStore(sql);
   assert.equal(store.eventCursor(), cursor);
-  assert.deepEqual(store.eventsSince(cursor), { cursor, reset: false, events: [] });
+  assert.deepEqual(store.eventsSince(cursor), { cursor, reset: false, events: [], workspaceEpoch: '0' });
   const page = store.createPage({ title: 'after migration' });
   const next = store.eventsSince(cursor);
   assert.equal(next.reset, false);

@@ -12,7 +12,7 @@ import { getAllowedToolNames, YOUTUBE_TOOL_NAMES } from './agentProfiles';
 import { resolveModelRef } from './providers';
 import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
-import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
+import { defaultYoutubeService, YoutubeError, type YoutubeService } from '../youtube/service';
 import { buildYoutubeAttachmentFileName } from '../../src/lib/youtube';
 import { describePageChanges } from './toolOutcomes';
 import { expandBlockRefs } from './blockRefs';
@@ -1191,6 +1191,10 @@ async function runYoutubeTool(
         ok: true,
         query,
         count: result.videos.length,
+        source: result.source ?? 'youtube',
+        cached: result.cached,
+        stale: result.stale ?? false,
+        ...(result.warning ? { warning: result.warning } : {}),
         elapsed_ms: result.elapsedMs,
         videos: result.videos.map((v) => ({
           video_id: v.videoId,
@@ -1222,11 +1226,13 @@ async function runYoutubeTool(
       opId,
       toolName: name,
       status: 'success',
-      summary: `已提取 YouTube 原文「${result.video.title}」（${fullText.length} 字）`,
+      summary: `已读取 YouTube${result.source === 'gemini_transcription' ? ' AI 转写' : ' 原字幕'}「${result.video.title}」（${fullText.length} 字）`,
     },
     modelOutput: {
       ok: true,
       video_id: result.video.videoId,
+      source: result.source ?? 'youtube_captions',
+      warning: result.warning,
       title: result.video.title,
       channel: result.video.channel,
       duration: result.video.duration,
@@ -1263,11 +1269,14 @@ function rollBackPageEdit(store: WorkspaceStore, before: PageWithBlocks, opId: s
 }
 
 export async function executeWorkspaceTool(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): Promise<ToolExecutionResult> {
+  // Idempotency belongs to the original request, not to a resolution against mutable page contents.
+  // A short reference stops resolving after its block is deleted; its retry must still find the first receipt.
+  const requestFingerprint = crypto.createHash('sha256').update(JSON.stringify([name, args])).digest('hex');
   // Context frames show block ids in short form (blockRefs.ts); resolve them against the page(s) of this call before anything reads the arguments.
   args = expandBlockRefs(args, (pageId) => store.getPage(pageId)?.blocks);
   const opId = context.runId + ':' + context.toolCallId;
   if (HIGH_LEVEL_TOOL_NAMES.has(name)) {
-    const fingerprint = crypto.createHash('sha256').update(JSON.stringify([name,args])).digest('hex');
+    const fingerprint = requestFingerprint;
     const existing = store.getToolOperation(opId);
     if (existing?.fingerprint === fingerprint) return {receipt:existing.receipt,modelOutput:existing.modelOutput};
     if (existing) return {receipt:{opId,toolName:name,status:'error',summary:'操作 ID 已用于不同参数'},modelOutput:{ok:false,error:'操作 ID 已用于不同参数'}};
@@ -1311,7 +1320,7 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     return result;
   }
   const tool = toolsByName.get(name);
-  const fingerprint = crypto.createHash('sha256').update(JSON.stringify([name, args])).digest('hex');
+  const fingerprint = requestFingerprint;
   const existing = store.getToolOperation(opId);
   const resumed = tool?.write && context.resumeFrom ? store.findResumedOperation(context.resumeFrom, fingerprint) : undefined;
   if (resumed) return { receipt: resumed.receipt, modelOutput: resumed.modelOutput };
@@ -1388,6 +1397,11 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     }
     const message = error instanceof Error ? error.message : '工具执行失败';
     const result: ToolExecutionResult = { receipt: { opId, toolName: name, status: 'error', summary: message, error: message }, modelOutput: { ok: false, error: message } };
+    if (error instanceof YoutubeError) {
+      Object.assign(result.modelOutput, { source: error.source, error_code: error.code, retry_after_seconds: error.retryAfterSeconds,
+        instruction: '这是视频读取服务的结果。AUTH_REQUIRED/ACCESS_RESTRICTED 表示 YouTube 匿名访问被拦截；RATE_LIMITED 是 YouTube 限流；READER_QUOTA 是专用 Google 视频读取额度不足，与当前聊天模型额度无关。搜索元信息不等于已读取字幕；不要重复同一失败调用或声称已读到正文。' });
+      console.warn('youtube_error', JSON.stringify({ tool: name, code: error.code, retryAfterSeconds: error.retryAfterSeconds }));
+    }
     if (error instanceof RevisionConflictError) result.modelOutput.current_revision = error.currentPage.revision;
     if (!existing && tool?.write) finish(result);
     return result;

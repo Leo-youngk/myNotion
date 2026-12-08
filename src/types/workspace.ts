@@ -262,6 +262,8 @@ export interface YoutubeTranscriptLanguage {
 }
 
 export interface YoutubeTranscriptImportResult {
+  source?: 'youtube_captions' | 'gemini_transcription';
+  warning?: string;
   video: YoutubeVideoSummary;
   attachment: MessageAttachment;
   language: YoutubeTranscriptLanguage;
@@ -337,6 +339,8 @@ export interface AttachmentRecord {
 }
 
 export interface BootstrapPayload {
+  /** Changes only when a backup replaces the cloud workspace. */
+  workspaceEpoch?: string;
   user: {
     initial: string;
     name: string;

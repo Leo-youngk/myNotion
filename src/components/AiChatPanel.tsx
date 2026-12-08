@@ -1094,7 +1094,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           ? `${(result.totalChars / 10_000).toFixed(1)} 万字`
           : `${result.totalChars} 字`;
       const secLabel = result.elapsedMs < 1000 ? `${Math.max(1, result.elapsedMs)}ms` : `${(result.elapsedMs / 1000).toFixed(1)}秒`;
-      onNotify(`已提取「${result.video.title}」原文（${charLabel} · ${secLabel}）`);
+      onNotify(`已读取「${result.video.title}」${result.source === 'gemini_transcription' ? ' AI 转写' : '原字幕'}（${charLabel} · ${secLabel}）`);
     },
     [onNotify],
   );

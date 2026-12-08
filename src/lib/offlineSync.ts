@@ -3,7 +3,7 @@ import { api, ApiConflictError, ApiError } from './api';
 import { offlineStore } from './offlineStore';
 import { diffPageBlocks, editablePage, mergePageContent, sameEditingBlocks, type EditingBlock, type PageContent } from './pageMerge';
 import {
-  baseBlocksOf, encodeRecord, listRecordKeys, loadRecord, pageIdFromKey, recordKey, snapshotKey, snapshotMark, UNREADABLE_PREFIX,
+  baseBlocksOf, encodeRecord, keptDraftKey, listRecordKeys, loadRecord, pageIdFromKey, recordKey, snapshotKey, snapshotMark, UNREADABLE_PREFIX,
   type CacheRecord, type LocalDraft,
 } from './pageSyncStore';
 import { generateUuid } from './uuid';
@@ -56,6 +56,7 @@ export class PageSync {
   private retryDelay = 1_500;
   private sequence = 0;
   private disposed = false;
+  private suspended = false;
 
   constructor(readonly pageId: string) {
     this.ready = this.hydrate();
@@ -289,6 +290,7 @@ export class PageSync {
   }
 
   private schedule(delay: number) {
+    if (this.suspended || this.disposed) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => { void this.flush(); }, delay);
   }
@@ -303,7 +305,7 @@ export class PageSync {
       await this.ready;
       if (persisted) await persisted;
       else if (this.persistTimer) await this.saveLocal().catch(() => {});
-      while (!this.disposed && this.record.draft && !this.record.blocked) {
+      while (!this.disposed && !this.suspended && this.record.draft && !this.record.blocked) {
         if (!await this.pushOne()) break;
       }
     };
@@ -355,7 +357,7 @@ export class PageSync {
         operations: job.operations,
         summary: job.draft.summary,
       });
-      if (this.disposed) return false;
+      if (this.disposed || this.suspended) return false;
       const latest = this.record.draft;
       const snapshot = this.record.snapshot && this.record.snapshot.revision > result.page.revision ? this.record.snapshot : result.page;
       const appliedRevision = result.appliedRevision ?? result.page.revision;
@@ -379,7 +381,7 @@ export class PageSync {
       window.dispatchEvent(new CustomEvent(PAGE_SYNC_EVENT, { detail: snapshot }));
       return true;
     } catch (error) {
-      if (this.disposed) return false;
+      if (this.disposed || this.suspended) return false;
       if (error instanceof ApiConflictError) {
         const current = this.record.draft!;
         const server = error.currentPage;
@@ -441,6 +443,8 @@ export class PageSync {
     clearTimeout(this.persistTimer);
     this.listeners.clear();
   }
+
+  suspend() { this.suspended = true; clearTimeout(this.timer); }
 }
 
 function evictIdleSessions() {
@@ -488,8 +492,9 @@ export async function recoverableDrafts(): Promise<{ draft: LocalDraft; reason: 
  */
 export async function unsyncedDraftKeys(): Promise<Set<string>> {
   const keep = new Set<string>();
-  for (const key of await offlineStore.keys(UNREADABLE_PREFIX).catch(() => [] as IDBValidKey[])) keep.add(String(key));
-  for (const key of await listRecordKeys().catch(() => [] as string[])) {
+  // An unreadable inventory is not an empty inventory. Callers must abort destructive cache cleanup on failure.
+  for (const key of await offlineStore.keys(UNREADABLE_PREFIX)) keep.add(String(key));
+  for (const key of await listRecordKeys()) {
     const entry = await loadRecord(key).catch(() => null);
     if (entry === null || entry?.record.draft || entry?.record.job) {
       keep.add(key); // An unreadable record is kept as well: it may hold a draft.
@@ -497,6 +502,22 @@ export async function unsyncedDraftKeys(): Promise<Set<string>> {
     }
   }
   return keep;
+}
+
+/** A restore starts a new cloud timeline. Old offline edits survive for recovery, but must never replay over it. */
+export async function quarantineLocalPageDrafts(): Promise<void> {
+  sessions.forEach((session) => session.suspend());
+  await persistLocalPageDrafts();
+  for (const key of await listRecordKeys()) {
+    const pageId = pageIdFromKey(key);
+    if (key !== recordKey(pageId)) continue; // Already quarantined, never replayed.
+    const entry = await loadRecord(key);
+    if (!entry?.record.draft && !entry?.record.job) continue;
+    const draft = entry.record.draft ?? entry.record.job!.draft;
+    // Keep the complete base with the recovery copy. A new timeline's snapshot can now replace the live key safely.
+    await offlineStore.write(keptDraftKey(pageId, draft.draftId), { draft, blocked: 'conflict' });
+    await offlineStore.remove(key);
+  }
 }
 
 export async function replayOfflineQueue(): Promise<void> {

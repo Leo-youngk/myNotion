@@ -155,7 +155,7 @@ test('F14: OpenRouter reasoning_details are merged by index and replayed unmodif
 // disabled the retry there, and Node's stale keep-alive socket reset (UND_ERR_SOCKET / ECONNRESET) went from 3 attempts to 1.)
 // ---------------------------------------------------------------------------
 
-test('F13: a transport failure before the response headers is retried up to main\'s count, with or without an error code; a stream that dies after headers is not', async (t) => {
+test('F13: uncertain generation failures are never resubmitted; a stream that dies after headers is not retried', async (t) => {
   const refused = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
   const reset = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
   const socket = Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } });
@@ -167,13 +167,13 @@ test('F13: a transport failure before the response headers is retried up to main
   t.mock.method(globalThis, 'fetch', async () => { calls++; throw reset; });
   const params = { modelRef: 'openai_compatible:custom', overrides: { openai_compatible: { apiKey: 'k', endpoint: base('reset') } }, system: 's', messages: [{ role: 'user' as const, content: 'x' }], signal: live, onDelta() {} };
   await assert.rejects(streamCompletion(params), /fetch failed/);
-  assert.equal(calls, 3, 'one attempt plus two retries, as on main');
+  assert.equal(calls, 1, 'a reset may follow an accepted generation');
   t.mock.restoreAll();
 
   calls = 0;
   t.mock.method(globalThis, 'fetch', async () => { if (++calls === 1) throw new TypeError('Network connection lost.'); return text('OK'); });
-  assert.equal(await streamCompletion(params), 'OK');
-  assert.equal(calls, 2);
+  await assert.rejects(streamCompletion(params), /Network connection lost/);
+  assert.equal(calls, 1);
   t.mock.restoreAll();
 
   // Headers arrived (HTTP 200) and the body then breaks: the provider is generating and billing, so there is no second request.
