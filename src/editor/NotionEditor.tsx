@@ -19,10 +19,12 @@ import type { Block } from '../types/workspace';
 import { api } from '../lib/api';
 import { AiInlinePanel, type AiSession, type AiTarget } from './AiInlinePanel';
 import { MobileEditorToolbar } from './MobileEditorToolbar';
-import { blockNoteToBlocks, blocksToBlockNote, createDocumentSnapshot } from './convert';
+import { blockNoteToBlocks, blocksToBlockNote, createDocumentSnapshot, extraProps, type ExtraProps } from './convert';
+import { reconcileEditor, withOrder } from './editorReconcile';
+import { applyToolbarScrollInsets } from './editorScroll';
 import { consumeBlockNavigation, getRegisteredPages, INSERT_MARKDOWN_EVENT, OPEN_BLOCK_EVENT } from './pagesRegistry';
-import { canonicalEqual, editableBlock, mergePageContent, sameEditingBlocks } from '../lib/pageMerge';
-import { notionSchema, type NotionBlock, type NotionEditor as Editor, type NotionPartialBlock } from './schema';
+import { editableBlock, mergePageContent, sameEditingBlocks, type EditingBlock } from '../lib/pageMerge';
+import { notionSchema, type NotionBlock, type NotionEditor as Editor } from './schema';
 
 export type EditorBlocks = ReturnType<typeof blockNoteToBlocks>;
 export type EditorSelectionBookmark = ReturnType<Editor['prosemirrorView']['state']['selection']['getBookmark']>;
@@ -34,8 +36,14 @@ export interface OutlineHeading {
 }
 
 export interface NotionEditorHandle {
-  /** Replace the whole document (e.g. after an AI agent edited the page on the server). */
-  replaceContent: (blocks: Block[]) => void;
+  /**
+   * Take over the page content published by PageSync (a merge with the server, an AI edit, another device).
+   * Edits typed since the last emit are kept: the incoming blocks are merged with the live document against the
+   * content the editor last exchanged with PageSync, then applied as minimal block transactions that keep the caret,
+   * and the merged result is emitted. Deferred while an IME composition is running.
+   * Returns the blocks the editor shows afterwards, or null when deferred.
+   */
+  applyRemote: (blocks: Block[]) => EditorBlocks | null;
   /** Emit pending debounced changes immediately. */
   flush: () => void;
   isComposing: () => boolean;
@@ -57,43 +65,12 @@ interface NotionEditorProps {
   initialBlocks: Block[];
   editable?: boolean;
   portalContainer?: HTMLElement | null;
-  onBlocksChange: (blocks: EditorBlocks) => void;
+  /** `basis` is the content the editor had last exchanged with PageSync, which `blocks` was derived from. */
+  onBlocksChange: (blocks: EditorBlocks, basis: EditorBlocks) => void;
   onCreateSubpage: () => void;
   onNotify: (msg: string) => void;
   onFocusChange?: (focused: boolean) => void;
   onCompositionSettled?: () => void;
-}
-
-const TEXT_PROP_DEFAULTS = {
-  textColor: 'default',
-  backgroundColor: 'default',
-  textAlignment: 'left',
-} as const;
-
-function withBlockNoteDefaults(block: NotionPartialBlock): NotionPartialBlock {
-  const b = block as unknown as { type?: string; props?: Record<string, unknown> };
-  const props = b.props || {};
-  switch (b.type) {
-    case 'paragraph':
-    case 'bulletListItem':
-    case 'numberedListItem':
-    case 'toggleListItem':
-    case 'quote':
-      return { ...block, props: { ...TEXT_PROP_DEFAULTS, ...props } } as NotionPartialBlock;
-    case 'heading':
-      return { ...block, props: { ...TEXT_PROP_DEFAULTS, isToggleable: false, ...props } } as NotionPartialBlock;
-    case 'checkListItem':
-      return { ...block, props: { ...TEXT_PROP_DEFAULTS, checked: false, ...props } } as NotionPartialBlock;
-    case 'callout':
-      return { ...block, props: { icon: '💡', textColor: 'default', backgroundColor: 'default', ...props } } as NotionPartialBlock;
-    case 'image':
-      return {
-        ...block,
-        props: { backgroundColor: 'default', textAlignment: 'left', url: '', caption: '', name: '', ...props },
-      } as NotionPartialBlock;
-    default:
-      return block;
-  }
 }
 
 function useIsDark(): boolean {
@@ -199,7 +176,21 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     const isDark = useIsDark();
     const isMobile = useIsMobile();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
-    const lastEmittedBlocksRef = useRef<EditorBlocks>([]);
+    /** What the editor showed when it last exchanged content with PageSync, in the editor's own form. Merge base for remote content. */
+    const syncedBlocksRef = useRef<EditorBlocks>([]);
+    /** The content PageSync holds as far as the editor knows (last sent or received, exactly as it was). Reported as `basis` when emitting. */
+    const pageSyncBlocksRef = useRef<EditorBlocks>([]);
+    /** Props the editor cannot represent, by block id, so that they are written back untouched. */
+    const extrasRef = useRef(new Map<string, ExtraProps>());
+    const rememberExtras = useCallback((blocks: ReadonlyArray<Pick<Block, 'id' | 'type' | 'props'>>) => {
+      for (const block of blocks) {
+        const next = extraProps(block);
+        const previous = extrasRef.current.get(block.id);
+        if (!next) extrasRef.current.delete(block.id);
+        else if (!previous || previous.type !== next.type || JSON.stringify(previous.props) !== JSON.stringify(next.props)) extrasRef.current.set(block.id, next);
+      }
+    }, []);
+    const firstBlocksRef = useRef(initialBlocks);
     const changeTimerRef = useRef<number | null>(null);
     const compositionEndRafRef = useRef<number | null>(null);
     const composingRef = useRef(false);
@@ -212,10 +203,14 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
     editableRef.current = editable;
     const [aiSession, setAiSession] = useState<AiSession | null>(null);
     const [isFocused, setIsFocused] = useState(false);
+    const [toolbarHeight, setToolbarHeight] = useState(0);
     const sessionCounter = useRef(0);
     const focusOnCloseRef = useRef(true);
 
-    const initialContent = useMemo(() => blocksToBlockNote(initialBlocks), [initialBlocks]);
+    const initialContent = useMemo(() => {
+      rememberExtras(initialBlocks);
+      return blocksToBlockNote(initialBlocks);
+    }, [initialBlocks, rememberExtras]);
     const editor = useCreateBlockNote(
       {
         schema: notionSchema,
@@ -242,11 +237,12 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       []
     ) as Editor;
 
-    const readDocument = useMemo(() => createDocumentSnapshot(), [editor]);
+    const readDocument = useMemo(() => createDocumentSnapshot((id) => extrasRef.current.get(id)), [editor]);
     // Baseline fingerprint so the initial render doesn't trigger a save.
     useEffect(() => {
       const initial = readDocument(editor.document as NotionBlock[]);
-      lastEmittedBlocksRef.current = initial.blocks;
+      syncedBlocksRef.current = initial.blocks;
+      pageSyncBlocksRef.current = firstBlocksRef.current.map(editableBlock);
     }, [editor, readDocument]);
 
     // Close inline AI and reset focus state if the page becomes read-only (e.g. moved to trash).
@@ -257,6 +253,11 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         setIsFocused(false);
       }
     }, [editable]);
+
+    // ProseMirror ignores CSS scroll-padding: tell it how much of the scroller the mobile toolbar covers.
+    useEffect(() => {
+      if (editor.prosemirrorView) applyToolbarScrollInsets(editor.prosemirrorView, toolbarHeight);
+    }, [editor, toolbarHeight]);
 
     // Keep parent edit mode active while inline AI sheet is open so mobile reading dock stays hidden.
     const effectiveActive = editable && (isFocused || Boolean(aiSession));
@@ -274,9 +275,11 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
         }
         if (!force && editor.prosemirrorView.composing) return;
         const { blocks } = readDocument(editor.document as NotionBlock[]);
-        if (sameEditingBlocks(blocks, lastEmittedBlocksRef.current)) return;
-        lastEmittedBlocksRef.current = blocks;
-        onBlocksChangeRef.current(blocks);
+        if (sameEditingBlocks(blocks, syncedBlocksRef.current)) return;
+        const basis = pageSyncBlocksRef.current;
+        syncedBlocksRef.current = blocks;
+        pageSyncBlocksRef.current = blocks;
+        onBlocksChangeRef.current(blocks, basis);
       },
       [editor, readDocument]
     );
@@ -463,58 +466,60 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
       return () => window.removeEventListener(OPEN_BLOCK_EVENT, navigate);
     }, [pageId, scrollToBlock]);
 
-    const replaceContent = useCallback((blocks: Block[]) => {
+    const applyRemote = useCallback((incoming: Block[]): EditorBlocks | null => {
       if (editor.prosemirrorView.composing) {
-        pendingRemote.current = blocks;
-        return;
+        // Typing into the composition must not be disturbed. The latest incoming content wins; the merge base does not
+        // move while composing (nothing is emitted), so it is still right when the composition ends.
+        pendingRemote.current = incoming;
+        return null;
+      }
+      pendingRemote.current = null;
+      const remote = incoming.map(editableBlock);
+      rememberExtras(remote);
+      // The editor shows blocks in its own normalized form (for example lower-case code languages). Compare like with like.
+      const incomingBlocks = createDocumentSnapshot((id) => extrasRef.current.get(id))(blocksToBlockNote(withOrder(remote)) as NotionBlock[]).blocks;
+      const live = readDocument(editor.document as NotionBlock[]).blocks;
+      const hasLocalEdits = !sameEditingBlocks(live, syncedBlocksRef.current);
+      if (sameEditingBlocks(live, incomingBlocks)) {
+        syncedBlocksRef.current = live;
+        pageSyncBlocksRef.current = remote;
+        return live;
+      }
+      let target: EditorBlocks = incomingBlocks;
+      if (hasLocalEdits) {
+        // Keystrokes not emitted yet: merge them with the incoming content instead of replacing them.
+        const merged = mergePageContent({ title: '', blocks: syncedBlocksRef.current }, { title: '', blocks: live }, { title: '', blocks: incomingBlocks });
+        if (!merged) {
+          // The same block changed on both sides. Keep what is on screen and let PageSync, which knows the server
+          // state, decide: the unchanged `basis` tells it that its content moved on, so it keeps the page in its
+          // conflict state instead of overwriting either side.
+          emitChange(true);
+          return readDocument(editor.document as NotionBlock[]).blocks;
+        }
+        target = merged.blocks;
       }
       if (changeTimerRef.current) {
         window.clearTimeout(changeTimerRef.current);
         changeTimerRef.current = null;
       }
-      const next = blocksToBlockNote(blocks) as NotionBlock[];
-      const flatten = (nodes: readonly NotionBlock[] | undefined, parent: string | null = null): { block: NotionBlock; parent: string | null }[] =>
-        (Array.isArray(nodes) ? nodes : []).flatMap((node) => [
-          { block: node, parent },
-          ...flatten(node.children as NotionBlock[] | undefined, node.id),
-        ]);
-      const current = flatten(editor.document as NotionBlock[]);
-      const incoming = flatten(next);
-      const sameTree = incoming.length === current.length
-        && incoming.every((item, index) => item.block.id === current[index].block.id && item.parent === current[index].parent);
-      const currentWs = sameTree ? readDocument(editor.document as NotionBlock[]).blocks : [];
-      const incomingById = sameTree ? new Map(blocks.map((b) => [b.id, editableBlock(b)])) : null;
-      const cursor = editor.isFocused() ? editor.getTextCursorPosition().block : null;
       applyingRemote.current = true;
       try {
-        editor.transact((transaction) => {
-          if (sameTree) {
-            transaction.setMeta('addToHistory', false);
-            incoming.forEach(({ block }, index) => {
-              const curWs = currentWs[index];
-              const incWs = incomingById?.get(block.id);
-              if (curWs && incWs && canonicalEqual(curWs, incWs)) return;
-              const { children, ...fields } = withBlockNoteDefaults(block as NotionPartialBlock) as Record<string, unknown>;
-              void children;
-              editor.updateBlock(block.id, fields as NotionPartialBlock);
-            });
-          } else {
-            transaction.setMeta('addToHistory', false);
-            editor.replaceBlocks(editor.document, next);
-            if (cursor && editor.getBlock(cursor.id)) editor.setTextCursorPosition(cursor.id, 'start');
-          }
-        });
-        const applied = readDocument(editor.document as NotionBlock[]).blocks;
-        lastEmittedBlocksRef.current = applied;
+        reconcileEditor(editor, readDocument, target);
       } finally {
         applyingRemote.current = false;
       }
-    }, [editor, readDocument]);
+      const applied = readDocument(editor.document as NotionBlock[]).blocks;
+      pageSyncBlocksRef.current = remote;
+      syncedBlocksRef.current = hasLocalEdits ? incomingBlocks : applied;
+      // Local edits are not in what PageSync holds: send the merged document now.
+      if (hasLocalEdits) emitChange(true);
+      return applied;
+    }, [editor, readDocument, rememberExtras, emitChange]);
 
     useImperativeHandle(
       ref,
       () => ({
-        replaceContent,
+        applyRemote,
         isComposing: () => editor.prosemirrorView.composing,
         flush: () => {
           if (editableRef.current && !editor.prosemirrorView.composing) emitChange();
@@ -579,7 +584,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           catch { /* Content may have changed while this page was outside the navigation window. */ }
         },
       }),
-      [editor, emitChange, replaceContent, scrollToBlock, openAi, extractBlockText]
+      [editor, emitChange, applyRemote, scrollToBlock, openAi, extractBlockText]
     );
 
     // "Insert into page" from the AI chat: drop parsed markdown after the cursor block (or at the end).
@@ -732,26 +737,8 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
           if (compositionEndRafRef.current !== null) cancelAnimationFrame(compositionEndRafRef.current);
           compositionEndRafRef.current = requestAnimationFrame(() => {
             compositionEndRafRef.current = null;
-            if (pendingRemote.current) {
-              const server = pendingRemote.current;
-              pendingRemote.current = null;
-              const localBlocks = readDocument(editor.document as NotionBlock[]).blocks;
-              if (sameEditingBlocks(localBlocks, lastEmittedBlocksRef.current)) {
-                replaceContent(server);
-              } else {
-                const merged = mergePageContent(
-                  { title: '', blocks: lastEmittedBlocksRef.current },
-                  { title: '', blocks: localBlocks },
-                  { title: '', blocks: server.map(editableBlock) }
-                );
-                if (merged) {
-                  const now = new Date().toISOString();
-                  replaceContent(merged.blocks.map((b, i) => ({ ...b, pageId, orderKey: (i + 1) * 1000, updatedAt: now })));
-                  // Ensure the merged local+remote blocks are emitted to PageSync.
-                  lastEmittedBlocksRef.current = [];
-                }
-              }
-            }
+            // Another composition may already have started (continuous pinyin input). applyRemote then defers again.
+            if (pendingRemote.current) applyRemote(pendingRemote.current);
             emitChange();
             onCompositionSettled?.();
           });
@@ -790,6 +777,7 @@ const NotionEditorInner = forwardRef<NotionEditorHandle, NotionEditorProps>(
             portalContainer={portalContainer}
             onOpenAi={(autoPrompt) => openAi(false, true, autoPrompt)}
             onCreateSubpage={onCreateSubpage}
+            onHeightChange={setToolbarHeight}
             onDismissKeyboard={() => {
               (document.activeElement as HTMLElement | null)?.blur();
               setIsFocused(false);

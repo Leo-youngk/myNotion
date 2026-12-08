@@ -1,45 +1,55 @@
-import type { BlockOperation, PageWithBlocks } from '../types/workspace';
+import type { PageWithBlocks } from '../types/workspace';
 import { api, ApiConflictError, ApiError } from './api';
 import { offlineStore } from './offlineStore';
-import { diffPageBlocks, editablePage, mergePageContent, type PageContent } from './pageMerge';
+import { diffPageBlocks, editablePage, mergePageContent, sameEditingBlocks, type EditingBlock, type PageContent } from './pageMerge';
+import {
+  baseBlocksOf, encodeRecord, listRecordKeys, loadRecord, pageIdFromKey, recordKey, snapshotMark,
+  type CacheRecord, type LocalDraft,
+} from './pageSyncStore';
 import { generateUuid } from './uuid';
 
+export type { LocalDraft } from './pageSyncStore';
 export const PAGE_SYNC_EVENT = 'mynotion:page-sync';
 
-export interface LocalDraft extends PageContent {
-  sequence: number;
-  draftId: string;
-  base: PageWithBlocks;
-  summary: string;
-}
-
-interface SyncJob {
-  opId: string;
-  draft: LocalDraft;
-  operations: BlockOperation[];
-}
-
-interface CacheRecord {
-  snapshot?: PageWithBlocks;
-  draft?: LocalDraft;
-  job?: SyncJob;
-  blocked?: 'conflict' | 'missing';
-}
-
 type SaveStatus = 'synced' | 'local' | 'saving' | 'offline' | 'conflict' | 'missing' | 'error';
-const prefix = 'page-sync:';
 const MAX_SESSIONS = 40;
+/** Local drafts are written to IndexedDB at most this often while typing; sends and hiding the page write at once. */
+const PERSIST_DELAY = 300;
 const sessions = new Map<string, PageSync>();
 
+/** A request the server will never accept as written (retrying the same job cannot help). */
+const isRejection = (error: ApiError) => [400, 413, 422].includes(error.status);
+/** 4xx answers that say "try later" rather than "no". */
+const isTransient = (error: ApiError) => error.status >= 500 || [408, 425, 429].includes(error.status);
+
+interface QueuedStage {
+  content: PageContent;
+  summary: string;
+  basis: EditingBlock[] | undefined;
+}
+
+/**
+ * Offline queue and autosave of one page.
+ *
+ * The page is owned by this object. The editor stages edits (`stage`), tells it which content it was
+ * derived from (`basis`) so that concurrent changes are merged instead of overwritten, and shows
+ * whatever this object publishes. Everything that reaches IndexedDB goes through `saveLocal`, the
+ * only writer, which always writes the newest state last.
+ */
 export class PageSync {
   record: CacheRecord = {};
   status: SaveStatus = 'synced';
   ready: Promise<void>;
   private hydrated = false;
-  private preHydrateMutated = false;
+  /** Edits staged before IndexedDB was read. They are merged with the stored draft once it is known. */
+  private queuedStage: QueuedStage | null = null;
+  private memoryTouched = false;
+  private keptDraft: LocalDraft | undefined;
+  private persistedMark: string | undefined;
   private saveVersion = 0;
   private savedVersion = 0;
   private saveLoop: Promise<void> | null = null;
+  private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private listeners = new Set<() => void>();
   private active: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -53,10 +63,10 @@ export class PageSync {
 
   private async hydrate() {
     try {
-      const cached =
-        (await offlineStore.read<CacheRecord>(prefix + this.pageId)) ||
-        ({ snapshot: await offlineStore.read<PageWithBlocks>('page:' + this.pageId) } as CacheRecord);
+      const stored = await loadRecord(recordKey(this.pageId));
+      const cached: CacheRecord = stored?.record ?? { snapshot: await offlineStore.read<PageWithBlocks>('page:' + this.pageId) };
       if (this.disposed) return;
+      this.persistedMark = stored?.snapshotMark;
 
       // Non-destructively merge IDB state with any live memory updates that arrived before hydration finished.
       const mem = this.record;
@@ -67,8 +77,7 @@ export class PageSync {
             : cached.snapshot
           : mem.snapshot || cached.snapshot;
 
-      const draft = mem.draft || cached.draft;
-      const job = mem.draft ? mem.job : cached.job;
+      const draft = cached.draft;
       let blocked = mem.blocked ?? cached.blocked;
       if (snapshot && !snapshot.deletedAt && blocked === 'missing' && mem.snapshot === snapshot) {
         blocked = undefined;
@@ -76,24 +85,32 @@ export class PageSync {
         blocked = 'missing';
       }
 
-      this.record = { snapshot, draft, job, blocked };
+      this.record = { snapshot, draft, job: cached.job, blocked };
       this.sequence = Math.max(this.sequence, draft?.sequence || 0);
       if (blocked) this.status = blocked;
       else if (draft && this.status !== 'saving') this.status = 'local';
       this.hydrated = true;
-      if (this.preHydrateMutated) {
-        this.preHydrateMutated = false;
-        void this.saveLocal().catch(() => {});
+      const queued = this.queuedStage;
+      this.queuedStage = null;
+      if (queued) this.applyQueued(queued);
+      if (queued || this.memoryTouched || this.record.snapshot !== cached.snapshot) {
+        this.memoryTouched = false;
+        this.requestSave();
       }
     } catch {
       this.hydrated = true;
       this.status = 'error';
+      // A record that cannot be rebuilt would be overwritten by the next save: keep a copy of the raw bytes.
+      void offlineStore.read(recordKey(this.pageId)).then((raw) => raw && offlineStore.write('page-sync-unreadable:' + this.pageId, raw)).catch(() => {});
+      const queued = this.queuedStage;
+      this.queuedStage = null;
+      if (queued) this.commitStage(queued.content, queued.summary, queued.basis);
     }
     this.publish();
   }
 
   isEvictable(): boolean {
-    return this.listeners.size === 0 && !this.record.draft && !this.active && !this.saveLoop;
+    return this.listeners.size === 0 && !this.record.draft && !this.active && !this.saveLoop && !this.persistTimer;
   }
 
   subscribe(listener: () => void) {
@@ -106,17 +123,33 @@ export class PageSync {
   /** Persist before an app update without waiting for a network sync. */
   persistLocal(): Promise<void> { return this.saveLocal(); }
 
-  /** Coalesces rapid local writes so at most 1 IDB write is in flight + 1 pending with the latest record. */
+  /** Schedules a coalesced write: typing produces one IndexedDB write per PERSIST_DELAY, not one per emit. */
+  private requestSave() {
+    if (!this.hydrated || this.persistTimer || this.disposed) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.saveLocal().catch(() => {});
+    }, PERSIST_DELAY);
+  }
+
+  /**
+   * The only code path that writes this page's IndexedDB record. At most one write is in flight and
+   * one is pending, and the pending one reads `this.record` when it runs, so the newest state is
+   * always the last one stored.
+   */
   private async saveLocal(): Promise<void> {
     if (!this.hydrated) await this.ready;
     if (this.disposed) return;
+    clearTimeout(this.persistTimer);
+    this.persistTimer = undefined;
     const targetVersion = ++this.saveVersion;
     if (!this.saveLoop) {
       this.saveLoop = (async () => {
         while (!this.disposed && this.savedVersion < this.saveVersion) {
           const writingVersion = this.saveVersion;
-          const snapshot = this.record;
-          await offlineStore.write(prefix + this.pageId, snapshot);
+          const { entries, snapshotMark } = encodeRecord(this.pageId, this.record, this.persistedMark, this.keptDraft);
+          await offlineStore.writeMany(entries);
+          this.persistedMark = snapshotMark;
           this.savedVersion = writingVersion;
         }
       })().finally(() => {
@@ -146,6 +179,8 @@ export class PageSync {
 
   absorb(page: PageWithBlocks) {
     if (this.disposed || (this.record.snapshot && this.record.snapshot.revision > page.revision)) return;
+    const changed = snapshotMark(this.record.snapshot) !== snapshotMark(page);
+    const blockedBefore = this.record.blocked;
     this.record = { ...this.record, snapshot: page };
     if (page.deletedAt && this.record.draft) {
       this.record.blocked = 'missing';
@@ -157,10 +192,10 @@ export class PageSync {
     }
     this.publish();
     if (!this.hydrated) {
-      this.preHydrateMutated = true;
+      this.memoryTouched = true;
       return;
     }
-    void this.saveLocal().catch(() => {});
+    if (changed || this.record.blocked !== blockedBefore) this.requestSave();
   }
 
   receiveMissing() {
@@ -175,22 +210,82 @@ export class PageSync {
     this.record = { ...this.record, blocked: 'missing' };
     this.status = 'missing';
     this.publish();
-    void this.saveLocal().catch(() => {});
+    this.requestSave();
   }
 
-  stage(content: PageContent, summary: string) {
-    const base = this.record.draft?.base || this.record.snapshot;
-    if (!base || this.disposed) return;
-    const draft: LocalDraft = { ...content, base, sequence: ++this.sequence, draftId: generateUuid(), summary };
-    this.record = { ...this.record, draft };
-    if (!this.record.blocked && this.status !== 'saving') this.status = 'local';
-    this.publish();
+  /**
+   * Stages the editor's content as the page's local draft.
+   * `basis` is the content the editor derived `content` from (what it last received from or sent to
+   * this object). If the draft has changed since, for example because a merge with the server
+   * published new content, both changes are merged; when they overlap the page enters the conflict
+   * state with the editor's content kept as the draft, so neither side is overwritten silently.
+   */
+  stage(content: PageContent, summary: string, basis?: EditingBlock[]) {
+    if (this.disposed) return;
     if (!this.hydrated) {
-      this.preHydrateMutated = true;
-    } else {
-      void this.saveLocal().catch(() => {});
+      // IndexedDB may hold a draft from the previous session. Do not create a competing draft before it is known.
+      const known = this.record.snapshot && baseBlocksOf(this.record.snapshot);
+      this.queuedStage = { content, summary, basis: this.queuedStage ? this.queuedStage.basis : basis ?? known };
+      return;
     }
+    this.commitStage(content, summary, basis);
+  }
+
+  private commitStage(content: PageContent, summary: string, basis: EditingBlock[] | undefined) {
+    const base = this.record.draft?.base || this.record.snapshot;
+    if (!base) return;
+    const current = this.record.draft?.blocks ?? baseBlocksOf(base);
+    let blocks = content.blocks;
+    let conflict = false;
+    if (basis && !sameEditingBlocks(basis, current)) {
+      const merged = mergePageContent(
+        { title: content.title, blocks: basis },
+        content,
+        { title: content.title, blocks: current },
+      );
+      if (merged) blocks = merged.blocks;
+      else conflict = true;
+    }
+    const draft: LocalDraft = { title: content.title, blocks, base, sequence: ++this.sequence, draftId: generateUuid(), summary };
+    this.record = { ...this.record, draft, ...(conflict ? { blocked: 'conflict' as const } : {}) };
+    if (conflict) this.status = 'conflict';
+    else if (!this.record.blocked && this.status !== 'saving') this.status = 'local';
+    this.publish();
+    this.requestSave();
     if (!this.record.blocked) this.schedule(450);
+  }
+
+  /** Combines edits typed before hydration with the draft of a previous session. Keeps both when they overlap. */
+  private applyQueued({ content, summary, basis }: QueuedStage) {
+    const { snapshot, draft: stored } = this.record;
+    if (!stored || !snapshot) return this.commitStage(content, summary, basis);
+    // Bring the stored draft up to the page the editor was opened on, then merge the typed edits into it.
+    let storedContent: PageContent | null = stored;
+    if (snapshot.revision !== stored.base.revision) {
+      storedContent = !this.record.job && snapshot.revision > stored.base.revision
+        ? mergePageContent(editablePage(stored.base), stored, editablePage(snapshot))
+        : null;
+    }
+    const merged = storedContent && mergePageContent(
+      { title: snapshot.title, blocks: basis ?? baseBlocksOf(snapshot) },
+      content,
+      storedContent,
+    );
+    if (merged) {
+      const base = storedContent === stored ? stored.base : snapshot;
+      this.record = { ...this.record, draft: { ...stored, ...merged, base, sequence: ++this.sequence, draftId: generateUuid(), summary } };
+      this.status = this.record.blocked ?? 'local';
+      if (!this.record.blocked) this.schedule(450);
+      return;
+    }
+    // The two drafts overlap. Show what was just typed, set the earlier draft aside, and let the user decide.
+    this.keptDraft = stored;
+    this.record = {
+      snapshot,
+      draft: { ...content, base: snapshot, sequence: ++this.sequence, draftId: generateUuid(), summary },
+      blocked: 'conflict',
+    };
+    this.status = 'conflict';
   }
 
   private schedule(delay: number) {
@@ -203,6 +298,8 @@ export class PageSync {
     clearTimeout(this.timer);
     const run = async () => {
       await this.ready;
+      // Leaving the page or going to the background asks for a flush: do not leave a coalesced write waiting on a timer.
+      if (this.persistTimer) await this.saveLocal().catch(() => {});
       while (!this.disposed && this.record.draft && !this.record.blocked) {
         if (!await this.pushOne()) break;
       }
@@ -224,7 +321,7 @@ export class PageSync {
     const job = this.record.job ?? {
       opId: 'save-' + draft.draftId,
       draft,
-      operations: diffPageBlocks(editablePage(draft.base).blocks, draft.blocks),
+      operations: diffPageBlocks(baseBlocksOf(draft.base), draft.blocks),
     };
     // Skip no-op round-trips when neither title nor blocks actually changed relative to base.
     if (!this.record.job && job.operations.length === 0 && job.draft.title === job.draft.base.title) {
@@ -296,6 +393,13 @@ export class PageSync {
       }
       if (error instanceof ApiError && (error.status === 404 || error.status === 410)) {
         this.receiveMissing();
+      } else if (error instanceof ApiError && !isTransient(error)) {
+        // The server answered "no". Retrying the same request would loop forever, so stop the timer.
+        // A rejected job is dropped (nothing was committed) so the next edit or retry sends a fresh one.
+        if (isRejection(error)) this.record = { ...this.record, job: undefined };
+        this.status = 'error';
+        await this.saveLocal().catch(() => {});
+        this.publish();
       } else {
         this.status = 'error';
         this.publish();
@@ -311,14 +415,29 @@ export class PageSync {
     await this.ready;
     await this.active;
     if (this.disposed) return;
-    const cleanRecord: CacheRecord = { snapshot: this.record.snapshot };
-    await offlineStore.write(prefix + this.pageId, cleanRecord);
-    this.record = cleanRecord;
+    const previous = this.record;
+    const previousStatus = this.status;
+    this.record = { snapshot: previous.snapshot };
     this.status = 'synced';
+    try {
+      // Through the single writer, so a save that was already in flight cannot be the last one stored.
+      await this.saveLocal();
+    } catch (error) {
+      if (this.record.snapshot === previous.snapshot && !this.record.draft) {
+        this.record = previous;
+        this.status = previousStatus;
+      }
+      throw error;
+    }
     this.publish();
   }
 
-  dispose() { this.disposed = true; clearTimeout(this.timer); this.listeners.clear(); }
+  dispose() {
+    this.disposed = true;
+    clearTimeout(this.timer);
+    clearTimeout(this.persistTimer);
+    this.listeners.clear();
+  }
 }
 
 function evictIdleSessions() {
@@ -355,13 +474,13 @@ export async function persistLocalPageDrafts(): Promise<void> {
 }
 
 export async function recoverableDrafts(): Promise<{ draft: LocalDraft; reason: string }[]> {
-  const keys = await offlineStore.keys(prefix);
-  const records = await Promise.all(keys.map((key) => offlineStore.read<CacheRecord>(String(key))));
-  return records.flatMap((record) => record?.draft && record.blocked ? [{ draft: record.draft, reason: record.blocked }] : []);
+  const keys = await listRecordKeys();
+  const stored = await Promise.all(keys.map((key) => loadRecord(key).catch(() => undefined)));
+  return stored.flatMap((entry) => entry?.record.draft && entry.record.blocked ? [{ draft: entry.record.draft, reason: entry.record.blocked }] : []);
 }
 
 export async function replayOfflineQueue(): Promise<void> {
-  const keys = await offlineStore.keys(prefix).catch(() => []);
-  const records = await Promise.all(keys.map((key) => offlineStore.read<CacheRecord>(String(key)).catch(() => undefined)));
-  await Promise.allSettled(records.flatMap((record) => record?.draft && !record.blocked ? [getPageSync(record.draft.base.id).flush()] : []));
+  const keys = await listRecordKeys().catch(() => [] as string[]);
+  const stored = await Promise.all(keys.map((key) => loadRecord(key).then((entry) => entry && { key, record: entry.record }).catch(() => undefined)));
+  await Promise.allSettled(stored.flatMap((entry) => entry?.record.draft && !entry.record.blocked ? [getPageSync(pageIdFromKey(entry.key)).flush()] : []));
 }

@@ -92,10 +92,22 @@ async function update<T>(key: string, change: (previous: T | undefined) => T): P
 const read = <T>(key: string): Promise<T | undefined> => transact('readonly', (store) => store.get(key));
 const write = (key: string, value: unknown) => transact('readwrite', (store) => store.put(value, key));
 const remove = (key: string) => transact('readwrite', (store) => store.delete(key));
+/** Writes several keys in one transaction: either all of them are stored or none. */
+async function writeMany(entries: readonly (readonly [string, unknown])[]): Promise<void> {
+  const generation = cacheGeneration;
+  return runWithRetry(generation, (db) => new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(STORE, 'readwrite');
+    const store = transaction.objectStore(STORE);
+    for (const [key, value] of entries) store.put(value, key);
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error ?? new Error('本地保存失败'));
+    transaction.onerror = () => reject(transaction.error ?? new Error('本地保存失败'));
+  }));
+}
 const readCache = <T>(key: string) => read<T>(key).catch(() => undefined);
 
 export const offlineStore = {
-  read, write, update, remove,
+  read, write, writeMany, update, remove,
   keys: (prefix: string) => transact('readonly', (store) => store.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
   getBootstrap: () => readCache<BootstrapPayload>('bootstrap'),
   setBootstrap: (payload: BootstrapPayload) => write('bootstrap', payload).catch(() => undefined),

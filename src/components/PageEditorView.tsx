@@ -80,6 +80,11 @@ function autoResizeTextarea(el: HTMLTextAreaElement | null) {
   el.style.height = `${Math.max(40, el.scrollHeight)}px`;
 }
 
+function sameMetadata(a: PageWithBlocks, b: PageWithBlocks): boolean {
+  const keys = Object.keys(b) as (keyof PageWithBlocks)[];
+  return keys.length === Object.keys(a).length && keys.every((key) => key === 'blocks' || Object.is(a[key], b[key]));
+}
+
 function toPageBlocks(pageId: string, blocks: EditorBlocks): Block[] {
   const now = new Date().toISOString();
   return blocks.map((b, i) => ({ ...b, pageId, orderKey: (i + 1) * 1000, updatedAt: now }));
@@ -252,20 +257,26 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     if (!pageRef.current) {
       setLoading(false);
     }
-    if (!editorRef.current) setInitialBlocks(display.blocks);
-    else if (!sameEditingBlocks(content.blocks, blocksRef.current)) {
-      editorRef.current.replaceContent(display.blocks);
-    }
-    blocksRef.current = content.blocks;
     if (!titleComposing.current && titleValueRef.current !== content.title) {
       titleValueRef.current = content.title;
       setTitle(content.title);
     }
-    if (pageRef.current !== display) {
-      setPage(display);
+    const previous = pageRef.current;
+    if (previous !== display) {
+      // Typing changes only the blocks, which the mounted editor owns: skip the re-render of the whole page view.
+      if (!(previous && editorRef.current && sameMetadata(previous, display))) setPage(display);
       pageCache.set(display);
     }
     pageRef.current = display;
+    // Last, because applying content can make the editor emit a merged version, which publishes again.
+    const editor = editorRef.current;
+    if (!editor) {
+      setInitialBlocks(display.blocks);
+      blocksRef.current = content.blocks;
+    } else if (!sameEditingBlocks(content.blocks, blocksRef.current)) {
+      // The editor merges this with whatever was typed since its last emit, and reports what it now shows.
+      blocksRef.current = editor.applyRemote(display.blocks) ?? blocksRef.current;
+    }
   }, [pageId, sync]);
 
   useEffect(() => {
@@ -351,16 +362,16 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     };
   }, [pageId, sync, syncView, trackRecent, scrollKey, rememberPresentation]);
 
-  const handleBlocksChange = useCallback((blocks: EditorBlocks) => {
+  const handleBlocksChange = useCallback((blocks: EditorBlocks, basis: EditorBlocks) => {
     blocksRef.current = blocks;
-    sync.stage({ title: titleValueRef.current, blocks }, '编辑页面内容');
+    sync.stage({ title: titleValueRef.current, blocks }, '编辑页面内容', basis);
   }, [sync]);
 
   const handleTitleChange = (value: string) => {
     if (isReadOnly) return;
     titleValueRef.current = value;
     setTitle(value);
-    if (!titleComposing.current) sync.stage({ title: value, blocks: blocksRef.current }, '修改标题');
+    if (!titleComposing.current) sync.stage({ title: value, blocks: blocksRef.current }, '修改标题', blocksRef.current);
   };
 
   const handleMetaUpdate = async (patch: Parameters<typeof api.updatePageMeta>[1]): Promise<boolean> => {
