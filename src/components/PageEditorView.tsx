@@ -28,7 +28,8 @@ import { canMountEditorImmediately, capturePagePresentation, getPagePresentation
 import { PageReadPreview } from './PageReadPreview';
 import { SupersededReadError } from '../lib/sharedRead';
 import { editablePage, sameEditingBlocks } from '../lib/pageMerge';
-import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors, wouldCreateCycle } from '../lib/workspaceLogic';
+import { blocksToMarkdown, cloneBlocksWithFreshIds, getPageAncestors } from '../lib/workspaceLogic';
+import { listMoveTargets } from '../lib/listPageTree';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { lazyWithReload } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
@@ -1174,8 +1175,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             <span>私人根目录</span>
           </button>
           {showMovePicker &&
-            allPages
-            .filter((p) => p.id !== pageId && !wouldCreateCycle(allPages, pageId, p.id))
+            listMoveTargets(allPages, pageId)
             .map((p) => (
               <button
                 key={p.id}

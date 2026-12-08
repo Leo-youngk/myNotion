@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { TextSelection } from '@tiptap/pm/state';
 import { motion } from 'motion/react';
@@ -17,10 +17,12 @@ import {
 } from 'lucide-react';
 import { streamInlineAi } from '../lib/aiStream';
 import { NOTION_SPRINGS } from '../lib/motion';
-import { Markdown } from '../components/Markdown';
 import { NotionAiAvatar } from '../components/NotionIcons';
 import { EDIT_ACTIONS, WRITE_ACTIONS, type AiAction } from './aiActions';
 import { markdownToInline } from './convert';
+
+// The markdown renderer (and its parser stack) loads only when an inline result is first shown.
+const Markdown = lazy(() => import('../components/Markdown').then((module) => ({ default: module.Markdown })));
 import type { NotionEditor } from './schema';
 
 export type AiTarget =
@@ -479,7 +481,9 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
             inlineOnly ? (
               <p className="text-[15.5px] leading-[1.6] whitespace-pre-wrap">{result}</p>
             ) : (
-              <Markdown text={result} className="text-[15px]" />
+              <Suspense fallback={<div className="text-[15px] whitespace-pre-wrap">{result}</div>}>
+                <Markdown text={result} className="text-[15px]" />
+              </Suspense>
             )
           ) : (
             <span className="notion-shimmer-text text-[14px]">正在思考…</span>
