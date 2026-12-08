@@ -150,8 +150,25 @@ try {
   const again = await boot(currentRoot);
   assert.equal((await again.json('/api/pages/' + parent.id)).blocks[1].content, '升级后插入', 'post-upgrade writes survive a restart');
   assert.equal((await again.json('/api/threads/' + run.threadId)).messages.length, snapshot.thread.messages.length + 2);
+  const cursorBeforeRollback = (await again.json('/api/bootstrap')).eventCursor as number;
   await again.mf.dispose();
-  console.log('Upgrade smoke passed: previous-release workspace (pages, order, links, trash, history, chat, attachment, settings, event cursor) survived the v2 storage migration in workerd, and new writes persisted across restarts.');
+
+  // ---- rolled back: the previous release works on its own table again, then this release returns ----
+  const rolledBack = await boot(previousRoot);
+  const oldChild = await rolledBack.json('/api/pages/' + child.id);
+  await rolledBack.json('/api/pages/' + child.id + '/ops', { baseRevision: oldChild.revision, opId: 'rollback-edit', operations: [{ type: 'insert', afterBlockId: oldChild.blocks[0].id, block: paragraph('回滚期间写的') }] });
+  const rollbackPage = await rolledBack.json('/api/pages', { title: '回滚期间新建', blocks: [paragraph('rollback-marker')] });
+  await rolledBack.mf.dispose();
+  const returned = await boot(currentRoot);
+  const returnedChild = await returned.json('/api/pages/' + child.id);
+  assert.deepEqual(returnedChild.blocks.map((b: any) => b.content), [`引用 [[${parent.id}|父页面]]`, '回滚期间写的'], 'an edit made while rolled back comes forward');
+  assert.equal((await returned.json('/api/pages/' + rollbackPage.id)).blocks[0].content, 'rollback-marker', 'a page created while rolled back comes forward');
+  assert.equal((await returned.json('/api/search?q=rollback-marker')).contentMatches[0]?.id, rollbackPage.id, 'reconciled blocks are searchable');
+  assert.equal((await returned.json('/api/pages/' + parent.id)).blocks[1].content, '升级后插入', 'pages the old release did not touch keep their v2 edits');
+  assert.equal((await returned.json('/api/threads/' + run.threadId)).messages.length, snapshot.thread.messages.length + 2, 'v2 chat turns survive the round trip');
+  assert.equal((await returned.json('/api/workspace/events?after=' + cursorBeforeRollback)).reset, true, 'clients reload once after the reconcile');
+  await returned.mf.dispose();
+  console.log('Upgrade smoke passed: previous-release workspace (pages, order, links, trash, history, chat, attachment, settings, event cursor) survived the v2 storage migration in workerd, new writes persisted across restarts, and work done after a rollback came forward on the next upgrade.');
 } finally {
   // workerd may still hold the SQLite files for a moment on Windows; cleanup is best effort.
   try { rmSync(persist, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left in the temp directory */ }
