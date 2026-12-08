@@ -15,8 +15,14 @@
 const FULL_BLOCK_ID = /^(blk-[0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHORT_BLOCK_REF = /^blk-[0-9a-f]{8}$/;
 
-/** Argument names that carry a block id (or a list of them). */
-const BLOCK_ID_KEYS = new Set(['blockId', 'block_id', 'afterBlockId', 'after_block_id', 'parentBlockId', 'parent_block_id', 'heading_id', 'headingId', 'blockIds', 'block_ids']);
+/** Argument names that carry one block id. */
+const BLOCK_ID_KEYS = new Set(['blockId', 'block_id', 'afterBlockId', 'after_block_id', 'parentBlockId', 'parent_block_id', 'heading_id', 'headingId']);
+/**
+ * Argument names that carry a LIST of block ids: an array, or one string with ids separated by whitespace or commas. The reorder
+ * operation of patch_blocks reads `blockIds`, `block_ids`, `ids` and `order` and splits a string on /[\s,，]+/ (parseOperations in tools.ts).
+ * Keep this set equal to what the tool layer accepts, otherwise a ref the context shows is silently ignored in that shape.
+ */
+const BLOCK_ID_LIST_KEYS = new Set(['blockIds', 'block_ids', 'ids', 'order']);
 
 /** Returns the display form of a block id within one page: the short ref when unique among `blocks`, otherwise the full id. */
 export function blockRefFormatter(blocks: readonly { id: string }[]): (id: string) => string {
@@ -58,8 +64,9 @@ export function expandBlockRefs(args: Args, blocksOfPage: (pageId: string) => re
   let changed = false;
   const walk = (value: unknown, key?: string): unknown => {
     if (typeof value === 'string') {
-      if (!key || !BLOCK_ID_KEYS.has(key)) return value;
-      const next = resolve(value);
+      if (!key) return value;
+      // Each separated token of a list string is resolved on its own; separators are kept, unresolved tokens stay as they are.
+      const next = BLOCK_ID_KEYS.has(key) ? resolve(value) : BLOCK_ID_LIST_KEYS.has(key) ? value.replace(/[^\s,，]+/g, resolve) : value;
       if (next !== value) changed = true;
       return next;
     }

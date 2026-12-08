@@ -521,8 +521,19 @@ function buildConfirmationSummary(store: WorkspaceStore, name: string, args: Arg
 
 /** Agent instructions are saved into every future prompt, so AI-proposed text must not smuggle in URLs or images the user never typed. */
 const MAX_AI_AGENT_INSTRUCTION_CHARS = 6_000;
+/**
+ * Everything in `text` that can make a client fetch or open an address: inline images, http(s) URLs, link reference definitions
+ * (`[1]: url`, which is how `![x][1]` and `[x][1]` reach an image/link) with any scheme or a protocol-relative `//host` target, and raw
+ * HTML `src` / `href` / `srcset` attributes that point at `//host` or any scheme.
+ */
+const EXTERNAL_REFERENCE = new RegExp([
+  String.raw`!\[[^\]]*\]\([^)\s]*\)`,
+  String.raw`https?:\/\/[^\s)\]>"'」』，。]+`,
+  String.raw`^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*<?(?:[a-z][a-z0-9+.-]*:|\/\/)[^\s>]*`,
+  String.raw`\b(?:src|href|srcset)\s*=\s*["']?\s*(?:[a-z][a-z0-9+.-]*:|\/\/)[^\s"'>)]*`,
+].join('|'), 'gim');
 export function externalReferencesIn(text: string): string[] {
-  return [...new Set([...text.matchAll(/!\[[^\]]*\]\([^)\s]*\)|https?:\/\/[^\s)\]>"'」』，。]+/gi)].map((match) => match[0]))];
+  return [...new Set([...text.matchAll(EXTERNAL_REFERENCE)].map((match) => match[0].trim()))];
 }
 function assertAgentInstructionsAreSafe(instructions: string, userInstruction: string): void {
   if (Array.from(instructions).length > MAX_AI_AGENT_INSTRUCTION_CHARS) throw new Error(`助手指令超过 ${MAX_AI_AGENT_INSTRUCTION_CHARS} 字，确认卡片无法完整展示，请缩短后再保存，或在设置里手动编辑`);
@@ -612,8 +623,9 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
       const page = requirePage(store, value(args, 'page_id'));
       if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
       const ctx = createSpecContext(() => 'blk-' + crypto.randomUUID(), page.blocks.map((item) => item.id));
-      // A run started from a choice card (forceConfirm) never trusts its own instruction as consent: the reply behind the button may be model-written.
-      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks)) && (context.forceConfirm || !explicitlyRequestsMajorRewrite(context.userInstruction))) {
+      // A run started from a choice card (forceConfirm) still needs an explicit rewrite request in its text, exactly like a typed prompt.
+      // The card shows the exact text a tap sends (AiThinkingActivity), so that tap is informed consent; a rewrite stays undoable from history.
+      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks)) && !explicitlyRequestsMajorRewrite(context.userInstruction)) {
         return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
@@ -621,8 +633,10 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     default:
       break;
   }
-  // Includes trash: "reversible" does not make it safe to act on text the model itself offered as a button reply.
-  if (context.forceConfirm && isDestructiveIntent(intent)) {
+  // A run started from a choice card (forceConfirm) asks again only for what cannot be undone: permanent delete, empty trash, deleting
+  // threads/agents/attachments, backup restore. Trash and rewrites are reversible (undo / history), and the card button shows the exact
+  // text it sends, so the owner's single tap is the informed consent (security finding S5 vs. the owner's "no repeated confirmations").
+  if (context.forceConfirm && intent !== 'trash' && isDestructiveIntent(intent)) {
     validatePendingConfirmationTarget(store, name, args);
     return { summary: buildConfirmationSummary(store, name, args) };
   }
@@ -667,8 +681,12 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         { pages: found, ...(unavailable.length ? { unavailable } : {}) },
       );
     }
-    case 'list_pages':
-      return success('列出页面', pagination(store.listActivePages().filter((page) => args.roots_only ? !page.parentId : typeof args.parent_id === 'string' ? page.parentId === args.parent_id : true), args));
+    case 'list_pages': {
+      // `list_children(page_id)` was folded into list_pages(parent_id). workspace_query also declares `page_id`, so a model that remembers the
+      // old call sends list_pages + page_id: that is the parent, never "no filter" (which would silently list the whole workspace).
+      const parentId = typeof args.parent_id === 'string' ? args.parent_id : typeof args.page_id === 'string' && !args.roots_only ? requirePage(store, args.page_id.trim()).id : undefined;
+      return success('列出页面', pagination(store.listActivePages().filter((page) => args.roots_only ? !page.parentId : parentId !== undefined ? page.parentId === parentId : true), args));
+    }
     case 'list_children':
       return success('列出子页面', { children: requirePage(store, value(args, 'page_id')).children });
     case 'list_trash': return success('查看回收站', pagination(store.listTrashedPages(), args));

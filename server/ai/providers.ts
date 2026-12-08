@@ -342,10 +342,33 @@ function headers(ep: Endpoint, sessionId: string | undefined, isStream: boolean)
 const anthropicPath = (base: string, path: string) => (base.endsWith('/v1') ? base : base + '/v1') + path;
 const geminiPath = (base: string, path: string) => (/\/v1(?:beta)?$/.test(base) ? base : base + '/v1beta') + path;
 
+/**
+ * Thinking policy for calls the user is waiting on (inline rewrite/continue pass `fast: true`; connectivity probes pass `minimalThinking`).
+ * - The user HAS chosen an effort (Settings or the effort selector, i.e. a saved `low`..`max`): it is honoured on every call, and the
+ *   output ceiling is lifted by `outputCeiling` so hidden reasoning cannot eat the whole cap.
+ * - The user has NOT chosen one (unset / 'auto'): a fast call must behave exactly as it did before effort levels existed, i.e. stay fast.
+ *   Gemini gets `thinkingLevel: LOW` (or the equivalent 1024-token budget on 2.5), and OpenCode Go DeepSeek / GLM / Kimi get
+ *   `thinking: disabled`. Without this the provider default (thinking on, effort high) runs under the 4096-token inline cap, and on
+ *   Gemini that cap covers thinking + answer together, so a long rewrite ends in MAX_TOKENS and the whole job fails.
+ * - A probe (`minimalThinking`) always asks for the cheapest thinking on Gemini, whatever is saved, because its output is thrown away.
+ */
+function userChoseEffort(ep: Endpoint): boolean {
+  const effort: string = ep.setup?.reasoning ?? '';
+  return effort !== '' && effort !== 'auto';
+}
+function wantsLowThinking(ep: Endpoint, opts: { fast?: boolean; minimalThinking?: boolean }): boolean {
+  return Boolean(opts.minimalThinking) || (Boolean(opts.fast) && !userChoseEffort(ep));
+}
+/** OpenCode Go's DeepSeek / GLM / Kimi models can switch thinking off (Kimi K3 cannot); only done when the user chose no effort. */
+function disablesThinking(ep: Endpoint, opts: { fast?: boolean; minimalThinking?: boolean }): boolean {
+  return (Boolean(opts.minimalThinking) || Boolean(opts.fast)) && !userChoseEffort(ep) && !/kimi.*k3/i.test(ep.model)
+    && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go';
+}
+
 // Gemini 3+ uses levels; sending these to older models is an INVALID_ARGUMENT error.
-// The saved/selected effort is always honoured. `minimal` is only for connectivity probes whose output is thrown away.
-function geminiThinking(ep: Endpoint, minimal = false): { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } } {
-  const level = minimal ? 'low' : ep.setup?.reasoning;
+// `low` (see wantsLowThinking) only ever replaces an unset effort or a probe's; a chosen effort is always sent as chosen.
+function geminiThinking(ep: Endpoint, low = false): { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } } {
+  const level = low ? 'low' : ep.setup?.reasoning;
   return reasoningParameters(ep.model, ep.def.protocol, level);
 }
 
@@ -360,9 +383,9 @@ const LARGE_LATEST_MESSAGE_TOKENS = 4_000;
 function thinkingIsActive(ep: Endpoint): boolean {
   return Object.keys(reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning)).length > 0 || requiresReasoningContent(ep);
 }
-function outputCeiling(ep: Endpoint, requested: number | undefined): number | undefined {
+function outputCeiling(ep: Endpoint, requested: number | undefined, thinkingOff = false): number | undefined {
   if (requested === undefined) return ep.setup?.maxOutput;
-  return thinkingIsActive(ep) ? Math.max(requested, Math.min(THINKING_OUTPUT_FLOOR, ep.setup?.maxOutput ?? THINKING_OUTPUT_FLOOR)) : requested;
+  return !thinkingOff && thinkingIsActive(ep) ? Math.max(requested, Math.min(THINKING_OUTPUT_FLOOR, ep.setup?.maxOutput ?? THINKING_OUTPUT_FLOOR)) : requested;
 }
 
 /**
@@ -373,6 +396,9 @@ function outputCeiling(ep: Endpoint, requested: number | undefined): number | un
  *   assistant turn", so it back-fills an empty string when no reasoning was stored; legacy aliases (deepseek-chat / deepseek-reasoner,
  *   V3.x, R1) must not receive it.
  * OpenRouter normalises reasoning itself (reasoning_details), so it is excluded.
+ * `deepseek-flash` (V4.1 Flash, the name DeepSeek's pricing page now documents) and `deepseek-v4-pro` are real thinking-by-default models, so they keep the
+ * back-fill: dropping it would turn the second turn of a tools conversation into HTTP 400. The effort selector (src/lib/modelReasoning.ts, `/deepseek.*v4/`)
+ * must recognise the same ids; until it does, those models run at the provider's default effort (see the todo test in r3Fixes.test.ts).
  */
 const DEEPSEEK_V4_ID = /(?:^|[\/_-])deepseek[-_]?(?:v(?:[4-9]|[1-9]\d)|flash|pro)(?![a-z])/i;
 export function isDeepSeekV4ModelId(model: string): boolean { return DEEPSEEK_V4_ID.test(model); }
@@ -381,7 +407,7 @@ function requiresReasoningContent(ep: Pick<Endpoint, 'def' | 'model'>): boolean 
 }
 
 async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace, onHeaders?: () => void, budget?: AiRequestBudget): Promise<Response> {
-  if (body !== undefined) budget?.reserve(body);
+  const reserved = body !== undefined ? budget?.reserve(body) : undefined;
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal]);
   try {
@@ -394,6 +420,9 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
     trace?.headers(response.status);
     if (!response.ok) {
       if (trace) trace.stage = 'http_error';
+      // A request the provider rejected as invalid (400, 401, 403, 404, 422) was never processed or billed, so it does not count against the
+      // run budget. This matters for the stream_options fallback: its rejected first attempt and the accepted second one are one request.
+      if (reserved && response.status >= 400 && response.status < 500 && response.status !== 429) budget?.release(reserved);
       const detail = await readUpstreamError(response, signal);
       const retry = response.headers.get('Retry-After');
       const retryAfter = retry ? (/^\d+(?:\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : undefined;
@@ -479,16 +508,25 @@ export async function diagnoseGemini(modelRef: string, overrides: ProviderOverri
     totalMs: Date.now() - trace.started, failureStage: ok ? null : trace.stage, code: code ?? null, category: category ?? null, upstreamStatus: upstreamStatus ?? null, finishReason: stop || null, outputChars };
 }
 
-/** Errors that prove the request body never reached the provider, so a retry cannot be billed twice. */
-const PRE_SEND_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 /**
- * `fetch` rejects with a bare TypeError("fetch failed") both before and after the upload. After the upload (ECONNRESET, UND_ERR_SOCKET,
- * a dropped connection) the provider may already be generating and billing, so only connection-establishment failures are retried.
+ * Transport failures that happen BEFORE the response headers arrive are retried (twice, with backoff), whatever their error code or lack of one.
+ *
+ * Why not only "request never sent" codes: `fetch` rejects with a bare TypeError("fetch failed") whose `cause.code` differs by runtime. Node
+ * gives ECONNRESET / UND_ERR_SOCKET (the classic stale pooled keep-alive socket), but on Cloudflare Workers (where the orchestrator also
+ * runs, inside the Durable Object) it is `TypeError("Network connection lost.")` with no cause at all. Retrying only on a code allow-list
+ * meant the retry never fired there and a harmless stale-socket reset surfaced as a failed run.
+ *
+ * Why it is not a double-billing risk worth the lost resilience: before headers nothing has been streamed, so no output tokens exist to pay
+ * for twice; providers cancel generation when the client disconnects, and a repeated prompt prefix is billed as a cache hit. The only real
+ * exposure is one more prefill of the same prompt in the rare case the first request had been fully received.
+ *
+ * What is never retried: anything after the headers (an HTTP 200 stream that dies, a malformed or stalled SSE body). That generation is
+ * running and billed, and those errors are raised outside retryConnect. Local deadlines (ProviderStreamError) and aborts are not retried.
  */
-export function failedBeforeRequestSent(error: unknown): boolean {
-  if (!(error instanceof TypeError)) return false;
-  const code = (error.cause as { code?: unknown } | undefined)?.code;
-  return typeof code === 'string' && PRE_SEND_ERROR_CODES.has(code);
+export function failedBeforeResponseHeaders(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  return error instanceof Error && !(error instanceof ProviderStreamError) && !('status' in error) && error.name !== 'AbortError' && error.name !== 'TimeoutError'
+    && /network connection lost|socket hang up|other side closed|connection (?:was )?(?:reset|closed)/i.test(error.message);
 }
 
 async function retryConnect(request: () => Promise<Response>, signal: AbortSignal, retries: number): Promise<Response> {
@@ -497,7 +535,7 @@ async function retryConnect(request: () => Promise<Response>, signal: AbortSigna
     catch (error) {
       const { status, retryAfter } = error as { status?: number; retryAfter?: number };
       const delay = retryAfter === undefined || !Number.isFinite(retryAfter) ? (500 + Math.random() * 200) * 2 ** attempt : Math.max(0, retryAfter);
-      const transient = status === 429 || (status !== undefined && status >= 500) || failedBeforeRequestSent(error);
+      const transient = status === 429 || (status !== undefined && status >= 500) || failedBeforeResponseHeaders(error);
       if (signal.aborted || !transient || attempt >= retries || delay > 45_000) throw error;
       await requestWithTimeout(new Promise<void>((resolve) => setTimeout(resolve, delay)), signal, delay + 1000, '等待重试超时');
     }
@@ -598,7 +636,7 @@ export interface StreamCompletionParams {
   system: string;
   messages: ModelMessage[];
   signal: AbortSignal;
-  /** @deprecated No effect on reasoning: a user-facing call always uses the effort the user selected or saved. */
+  /** User-facing fast path (inline rewrite/continue). Without a chosen effort it keeps thinking low/off; a chosen effort is honoured. See wantsLowThinking. */
   fast?: boolean;
   /** Connectivity probes only (output discarded): ask for the cheapest reasoning. Never set for anything the user reads. */
   minimalThinking?: boolean;
@@ -672,6 +710,7 @@ interface ProtocolOptions {
   sessionId?: string;
   maxTokens?: number;
   temperature?: number;
+  fast?: boolean;
   minimalThinking?: boolean;
   tools: boolean;
   allowedTools?: ReadonlySet<string> | null;
@@ -684,6 +723,8 @@ interface ProtocolOptions {
 }
 
 const THINKING_BEAT_MS = 1_500;
+/** Upper bound on model rounds that continue a request after a confirmation card (each new card gets at most one). */
+const MAX_CARD_RESUMES = 4;
 
 /** Throttles reasoning-token callbacks into a ~1.5 s heartbeat carrying elapsed time. */
 function thinkingBeat(opts: Pick<ProtocolOptions, 'onThinking'>, startedAt: number) {
@@ -787,8 +828,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
   const finalUsage = () => enrichUsageWithCost(params.modelRef, { ...usage, modelCalls: efficiency.modelRequests, toolCalls: calls,
     callsAvoided: receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length) ? 1 : 0, usageSource: usage?.usageSource || (usage?.inputTokens === undefined ? 'estimated' : 'provider') });
   const interactiveSignatures = new Set<string>();
-  // After a confirmation card, a request that has further steps gets exactly one more round to finish what does not depend on the card.
-  let resumedAfterCard = false;
+  // After a confirmation card, a request that has further steps keeps going: the steps that do not depend on the card still have to happen.
+  // Every new card resumes the run again (one model round per card at most), up to MAX_CARD_RESUMES, so a request such as
+  // "delete A, then delete B, then create C" does not stop at B's card and silently drop C.
+  let cardResumes = 0;
   let cardsSeen = 0;
   for (let round = 0; round < budget; round++) {
     params.signal.throwIfAborted();
@@ -817,7 +860,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
         throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
       }
       // A resumed run ends with the model's own summary; the factual list of what still waits for a tap always follows it.
-      if (resumedAfterCard) {
+      if (cardResumes > 0) {
         const waiting = buildToolOutcomeReply(receipts.filter((receipt) => receipt.status === 'pending_confirmation'));
         if (waiting) { const suffix = '\n\n' + waiting; fullText += suffix; params.callbacks.onDelta(suffix); }
       }
@@ -882,14 +925,18 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
     const cards = receipts.filter(r => r.status === 'pending_confirmation' || r.choices?.options.length).length;
     const newCard = cards > cardsSeen;
     const waitingForChoice = receipts.some(r => r.choices?.options.length);
-    const resume = newCard && !waitingForChoice && !resumedAfterCard && requestHasFollowUpSteps(params.userInstruction);
-    if (resume) { resumedAfterCard = true; cardsSeen = cards; }
+    const hasMoreSteps = newCard && !waitingForChoice && requestHasFollowUpSteps(params.userInstruction);
+    const resume = hasMoreSteps && cardResumes < MAX_CARD_RESUMES;
+    if (resume) { cardResumes++; cardsSeen = cards; }
     if (newCard && !resume) {
       const outcome = buildToolOutcomeReply(receipts);
-      if (outcome) {
-        const suffix = (fullText.trim() ? '\n\n' : '') + outcome;
-        fullText += suffix;
-        params.callbacks.onDelta(suffix);
+      // Out of resumes with steps possibly left: say so instead of ending as if the request were complete.
+      const unfinished = hasMoreSteps ? '本次请求里可能还有后续步骤未执行；确认上面的操作后，回复「继续」即可接着完成。' : '';
+      const suffix = [outcome, unfinished].filter(Boolean).join('\n\n');
+      if (suffix) {
+        const text = (fullText.trim() ? '\n\n' : '') + suffix;
+        fullText += text;
+        params.callbacks.onDelta(text);
       }
       return { fullText: fullText.trimEnd(), receipts, usage: finalUsage(), efficiency };
     }
@@ -971,7 +1018,8 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
   }))];
   const schemas = opts.tools ? (opts.useCompactTools ? getCompactSchemasForAllowed(opts.allowedTools) : getToolSchemasForAllowed(opts.allowedTools)) : null;
   return async (round: number): Promise<Round> => {
-    const max = outputCeiling(ep, opts.maxTokens ?? ep.setup?.maxOutput);
+    const thinkingOff = disablesThinking(ep, opts);
+    const max = outputCeiling(ep, opts.maxTokens ?? ep.setup?.maxOutput, thinkingOff);
     const bodyFor = (includeUsage: boolean): Json => ({
       model: ep.model, messages, stream: true,
       ...(max ? { [ep.def.protocol === 'openai' ? 'max_completion_tokens' : 'max_tokens']: max } : {}),
@@ -980,7 +1028,7 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       // Without it, gateways other than OpenAI/OpenRouter/DeepSeek return no usage: cache hits become invisible and the cost fuse runs on estimates.
       ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
       ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
-      ...(opts.minimalThinking && !ep.setup?.reasoning && !/kimi.*k3/i.test(ep.model) && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
+      ...(thinkingOff ? { thinking: { type: 'disabled' } } : {}),
     });
     const roundStartedAt = Date.now();
     const open = (includeUsage: boolean) => retryConnect(() => {
@@ -1099,7 +1147,7 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       generationConfig: {
         ...(max ? { maxOutputTokens: max } : {}),
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-        ...geminiThinking(ep, opts.minimalThinking),
+        ...geminiThinking(ep, wantsLowThinking(ep, opts)),
       },
     }, opts.signal, opts.sessionId, trace, () => opts.onProgress?.('waiting', round + 1), opts.budget);
     }, opts.signal, 2);

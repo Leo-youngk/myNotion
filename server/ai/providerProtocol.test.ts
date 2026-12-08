@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkspaceStore } from '../db/store';
-import { assertModelReady, failedBeforeRequestSent, getProvidersMetadata, isDeepSeekV4ModelId, listProviderModels, runAgentTurn, streamCompletion, streamCompletionWithUsage, type ProviderOverrides } from './providers';
+import { assertModelReady, failedBeforeResponseHeaders, getProvidersMetadata, isDeepSeekV4ModelId, listProviderModels, runAgentTurn, streamCompletion, streamCompletionWithUsage, type ProviderOverrides } from './providers';
 import { ProviderSettings } from './providerSettings';
 import { AiRequestBudget, DEEPSEEK_TOKEN_PROFILE, estimateRequestTokens, estimateTextTokens, GENERIC_TOKEN_PROFILE, resolveContextLimits, tokenProfileFor } from './contextBudget';
 
@@ -150,44 +150,63 @@ test('F14: OpenRouter reasoning_details are merged by index and replayed unmodif
 });
 
 // ---------------------------------------------------------------------------
-// F13: retry only when the request cannot have been sent
+// F13: retry every failure that happens before the response headers; never after
+// (changed from "only when the request cannot have been sent": on Cloudflare Workers fetch errors carry no cause code, so that rule
+// disabled the retry there, and Node's stale keep-alive socket reset (UND_ERR_SOCKET / ECONNRESET) went from 3 attempts to 1.)
 // ---------------------------------------------------------------------------
 
-test('F13: a TypeError after the upload is not retried (no double billing); connection-establishment failures are', async (t) => {
+test('F13: a transport failure before the response headers is retried up to main\'s count, with or without an error code; a stream that dies after headers is not', async (t) => {
   const refused = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
   const reset = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
-  assert.equal(failedBeforeRequestSent(refused), true);
-  assert.equal(failedBeforeRequestSent(reset), false);
-  assert.equal(failedBeforeRequestSent(new TypeError('fetch failed')), false, 'no cause: the upload may have happened');
-  assert.equal(failedBeforeRequestSent(new Error('x')), false);
+  const socket = Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } });
+  for (const error of [refused, reset, socket, new TypeError('Network connection lost.'), new TypeError('fetch failed')]) assert.equal(failedBeforeResponseHeaders(error), true);
+  assert.equal(failedBeforeResponseHeaders(Object.assign(new Error('HTTP 400'), { status: 400 })), false);
+  assert.equal(failedBeforeResponseHeaders(new Error('x')), false);
 
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async () => { calls++; throw reset; });
   const params = { modelRef: 'openai_compatible:custom', overrides: { openai_compatible: { apiKey: 'k', endpoint: base('reset') } }, system: 's', messages: [{ role: 'user' as const, content: 'x' }], signal: live, onDelta() {} };
   await assert.rejects(streamCompletion(params), /fetch failed/);
-  assert.equal(calls, 1, 'one request, one bill');
+  assert.equal(calls, 3, 'one attempt plus two retries, as on main');
   t.mock.restoreAll();
 
   calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => { if (++calls === 1) throw refused; return text('OK'); });
+  t.mock.method(globalThis, 'fetch', async () => { if (++calls === 1) throw new TypeError('Network connection lost.'); return text('OK'); });
   assert.equal(await streamCompletion(params), 'OK');
   assert.equal(calls, 2);
+  t.mock.restoreAll();
+
+  // Headers arrived (HTTP 200) and the body then breaks: the provider is generating and billing, so there is no second request.
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(encoder.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: '半截' } }] }) + '\n\n'));
+      controller.error(new TypeError('terminated'));
+    } }), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  await assert.rejects(streamCompletion(params));
+  assert.equal(calls, 1, 'no retry once the response has started');
 });
 
 // ---------------------------------------------------------------------------
 // F12: thinking is never lowered for user-facing calls
 // ---------------------------------------------------------------------------
 
-test('F12: OpenCode Go inline/summary calls keep the model default or the saved effort; only connectivity probes switch thinking off', async (t) => {
+test('F12: OpenCode Go inline/summary calls honour a chosen effort; without one, fast calls and probes switch thinking off (as on main)', async (t) => {
   const endpoint = base('opencode');
   const bodies = capture(t, () => text('OK'));
   const params = { modelRef: 'opencode_go:deepseek-v4-pro', system: 's', messages: [{ role: 'user' as const, content: '你好' }], signal: live, onDelta() {} };
-  await streamCompletion({ ...params, overrides: { opencode_go: { apiKey: 'k', endpoint } }, fast: true });
-  assert.equal(bodies[0].thinking, undefined, 'fast (inline) does not disable thinking');
+  await streamCompletion({ ...params, overrides: { opencode_go: { apiKey: 'k', endpoint } }, fast: true, maxTokens: 4096 });
+  assert.deepEqual(bodies[0].thinking, { type: 'disabled' }, 'fast without a chosen effort stays fast');
+  assert.equal(bodies[0].max_tokens, 4096, 'thinking is off, so the caller cap is not lifted');
   await streamCompletion({ ...params, overrides: { opencode_go: { apiKey: 'k', endpoint } }, minimalThinking: true });
   assert.deepEqual(bodies[1].thinking, { type: 'disabled' }, 'probe');
   await streamCompletion({ ...params, overrides: { opencode_go: { apiKey: 'k', endpoint, reasoning: 'high' } }, fast: true, minimalThinking: true });
   assert.deepEqual(bodies[2].thinking, { type: 'enabled' }); assert.equal(bodies[2].reasoning_effort, 'high', 'a saved effort always wins');
+  await streamCompletion({ ...params, overrides: { opencode_go: { apiKey: 'k', endpoint } } });
+  assert.equal(bodies[3].thinking, undefined, 'a normal call keeps the model default');
 });
 
 test('F12: output ceilings sized for non-thinking models are lifted while reasoning is active, and untouched otherwise', async (t) => {
@@ -206,13 +225,13 @@ test('F12: output ceilings sized for non-thinking models are lifted while reason
 // F5: token estimator
 // ---------------------------------------------------------------------------
 
-test('F5: CJK is counted per script with documented ratios instead of 1.5 tokens per character', () => {
+test('F5: CJK is counted per script (conservative ratios, above the measured real-tokenizer needs) instead of 1.5 tokens per character', () => {
   const chinese = '这是一段用来校准估算器的中文文字。'.repeat(130); // 2,210 characters
   const english = 'The quick brown fox jumps over the lazy dog. '.repeat(46);
-  assert.equal(estimateTextTokens(chinese, DEEPSEEK_TOKEN_PROFILE), Math.ceil(chinese.length * 0.6), 'DeepSeek documents ~0.6 tokens per Chinese character');
-  assert.equal(estimateTextTokens(chinese, GENERIC_TOKEN_PROFILE), chinese.length, 'generic profile: 1.0 (was 1.5)');
-  assert.ok(estimateTextTokens(chinese) <= chinese.length * 1.0 + 1);
-  assert.ok(Math.abs(estimateTextTokens(english) / english.length - 1 / 3) < 0.01, 'English is unchanged at ~1/3');
+  assert.equal(estimateTextTokens(chinese, DEEPSEEK_TOKEN_PROFILE), Math.ceil(chinese.length * 0.75), 'DeepSeek documents ~0.6 per Chinese character; the V3 tokenizer needs up to ~0.7 on punctuation-heavy text');
+  assert.equal(estimateTextTokens(chinese, GENERIC_TOKEN_PROFILE), Math.ceil(chinese.length * 1.15), 'generic profile: 1.15, ~1.1x cl100k (was 1.0, which ran 1.07x low; the original was 1.5)');
+  assert.ok(estimateTextTokens(chinese) <= chinese.length * 1.2, 'still far below the old 1.5');
+  assert.ok(Math.abs(estimateTextTokens(english) / english.length - 0.5) < 0.01, 'ASCII is 0.5 per character: block ids, uuids, URLs and JSON run 0.4-0.6 (English prose alone is ~0.25)');
   assert.equal(tokenProfileFor('deepseek:deepseek-v4-pro'), DEEPSEEK_TOKEN_PROFILE);
   assert.equal(tokenProfileFor('opencode_go:deepseek-v4-pro'), DEEPSEEK_TOKEN_PROFILE);
   assert.equal(tokenProfileFor('anthropic:claude-sonnet-4-6'), GENERIC_TOKEN_PROFILE);
@@ -235,13 +254,13 @@ test('F5: the run budget learns the real tokenizer ratio from provider usage and
   assert.equal(clamped.calibration, 0.4, 'ratios are clamped');
 });
 
-test('F5: twelve 2,200-character Chinese pages (26,880 characters) no longer exceed the 32k compaction target', () => {
+test('F5: twelve 2,200-character Chinese pages (26,880 characters) fit the 32k compaction target on DeepSeek and stay well under the old 1.5-per-character estimate on the generic profile', () => {
   const limits = resolveContextLimits(1_000_000);
   const page = '这是一页研究笔记的正文内容。'.repeat(160); // ~2,200 characters
   const twelvePages = Array.from({ length: 12 }, () => page).join('\n');
   assert.ok(twelvePages.length * 1.5 * 1.15 > limits.target, 'precondition: the old 1.5-per-character rule put these pages over the target');
-  assert.ok(estimateRequestTokens({ context: twelvePages }, DEEPSEEK_TOKEN_PROFILE) < limits.target * 0.6, 'DeepSeek profile: about 18k');
-  assert.ok(estimateRequestTokens({ context: twelvePages }) < limits.target, 'generic profile: still under the target');
+  assert.ok(estimateRequestTokens({ context: twelvePages }, DEEPSEEK_TOKEN_PROFILE) < limits.target * 0.8, 'DeepSeek profile: about 23k');
+  assert.ok(estimateRequestTokens({ context: twelvePages }) < twelvePages.length * 1.5 * 1.15 * 0.85, 'generic profile (1.15 per character, conservative for cl100k-class tokenizers): about 35k, above the 32k target on purpose');
 });
 
 // ---------------------------------------------------------------------------

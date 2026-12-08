@@ -28,7 +28,7 @@ export function reasoningProfile(modelName: string, protocol: ProviderProtocol):
     if (/gpt-?[5-9]|(?:^|\/)o[134](?:-|$)/.test(modelName.toLowerCase())) return {
       mode: 'openai', levels: /gpt-?[6-9]/.test(name) ? [...normal, 'xhigh', 'max'] : /gpt-?5[.-][2-9]/.test(name) ? [...normal, 'xhigh'] : normal,
     };
-    if (/deepseek.*v4/.test(name)) return { mode: 'deepseek', levels: ['low', 'high', 'max'] };
+    if (/deepseek.*v4|deepseek-(?:flash|pro)/.test(name)) return { mode: 'deepseek', levels: ['low', 'high', 'max'] };
     if (/kimi.*k3/.test(name)) return { mode: 'kimi', levels: ['low', 'high', 'max'] };
   }
   return { levels: [] };

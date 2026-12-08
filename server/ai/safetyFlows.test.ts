@@ -55,14 +55,19 @@ test('S5: a prompt that equals a reply offered by the model is model-proposed ev
   assert.ok(!orchestrator.getRun(typed.runId)!.confirmDestructive, 'text the user typed keeps today\'s behaviour');
 });
 
-test('S5: in a choice-card run even an explicit-looking rewrite instruction cannot authorise a major rewrite without a card', async () => {
+test('S5: a choice-card run still needs an explicit rewrite request in its text; an explicit one runs directly (undoable), anything else gets a card', async () => {
   const store = new WorkspaceStore();
   const page = store.createPage({ title: '读书笔记', blocks: Array.from({ length: 6 }, (_, i) => para('第' + i + '段内容')) });
   const operations = [...page.blocks.map((block) => ({ type: 'delete', block_id: block.id })), { type: 'insert', blocks: [{ type: 'paragraph', content: '简洁的新稿' }] }];
   const forced = await executeWorkspaceTool(store, 'patch_blocks', { page_id: page.id, base_revision: page.revision, operations }, ctx('把读书笔记重写成简洁的新稿', { forceConfirm: true }));
-  assert.equal(forced.receipt.status, 'pending_confirmation');
-  assert.equal(store.getPage(page.id)!.revision, page.revision, 'nothing was written');
-  const typed = await executeWorkspaceTool(store, 'patch_blocks', { page_id: page.id, base_revision: page.revision, operations }, ctx('把读书笔记重写成简洁的新稿'));
+  assert.equal(forced.receipt.status, 'success', 'the button shows the reply text, a rewrite stays undoable from history: no second tap');
+  assert.equal(forced.receipt.reversible, true);
+  const fresh = store.createPage({ title: '另一篇', blocks: Array.from({ length: 6 }, (_, i) => para('第' + i + '段内容')) });
+  const vague = await executeWorkspaceTool(store, 'patch_blocks', { page_id: fresh.id, base_revision: fresh.revision, operations: [...fresh.blocks.map((block) => ({ type: 'delete', block_id: block.id })), { type: 'insert', blocks: [{ type: 'paragraph', content: '简洁的新稿' }] }] }, ctx('看看这篇文章', { forceConfirm: true }));
+  assert.equal(vague.receipt.status, 'pending_confirmation', 'a reply that does not ask for a rewrite never authorises one');
+  assert.equal(store.getPage(fresh.id)!.revision, fresh.revision, 'nothing was written');
+  const other = store.createPage({ title: '第三篇', blocks: Array.from({ length: 6 }, (_, i) => para('第' + i + '段内容')) });
+  const typed = await executeWorkspaceTool(store, 'patch_blocks', { page_id: other.id, base_revision: other.revision, operations: [...other.blocks.map((block) => ({ type: 'delete', block_id: block.id })), { type: 'insert', blocks: [{ type: 'paragraph', content: '简洁的新稿' }] }] }, ctx('把读书笔记重写成简洁的新稿'));
   assert.equal(typed.receipt.status, 'success', 'the same sentence typed by the user still executes');
 });
 

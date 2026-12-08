@@ -139,7 +139,7 @@ test('budget includes schemas and text but never mistakes image base64 bytes for
     assert.throws(() => budget.reserve(body), /累计预算/);
     assert.throws(() => new AiRequestBudget(tokens - 1, tokens * 10).reserve(body), /输入预算/);
   }), { numRuns: 100 });
-  assert.equal(resolveContextLimits(16000).inputLimit, 8000);
+  assert.equal(resolveContextLimits(16000).inputLimit, 7200, 'half the window is reserved for output, then a 10% safety margin');
   assert.deepEqual(mergeUsage({ inputTokens: 4, cachedTokens: 2 }, { inputTokens: 3, outputTokens: 5 }), { inputTokens: 7, outputTokens: 5, cachedTokens: 2 });
 });
 

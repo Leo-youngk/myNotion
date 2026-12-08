@@ -148,14 +148,16 @@ test('formatting and paragraph-level requests never trash the attached page', as
   assert.equal(named.receipt.reversible, true);
 });
 
-test('unclear instruction changes and unexpected content loss ask once; a choice-card run never executes trash without a card (S5)', async () => {
+test('unclear instruction changes and unexpected content loss ask once; a choice-card run trashes a named page directly (reversible, the button shows the text it sends)', async () => {
   const store = new WorkspaceStore();
   const page = store.createPage({ title: '读书笔记', blocks: ['第一段内容很长', '第二段', '第三段', '第四段', '第五段', '第六段'].map(paragraph) });
   const selected = store.createPage({ title: '已选页面' });
   const forced = await executeWorkspaceTool(store, 'trash_page', { page_id: selected.id, base_revision: selected.revision }, ctx('删除《已选页面》', { forceConfirm: true }));
-  // S5: the text behind a choice button is written by the model, so even a reversible trash needs the user's own tap.
-  assert.equal(forced.receipt.status, 'pending_confirmation', 'a choice-card run asks before trashing');
-  assert.equal(store.getPage(selected.id)!.deletedAt, null);
+  // The owner's rule: no repeated confirmations for reversible actions. The choice button shows the exact text it sends (S5), so the tap is
+  // informed consent; trash is undoable. Irreversible actions still ask.
+  assert.equal(forced.receipt.status, 'success', 'a choice-card run trashes a named page directly');
+  assert.equal(forced.receipt.reversible, true);
+  assert.ok(store.getPage(selected.id)!.deletedAt);
 
   const instr = await executeWorkspaceTool(store, 'save_agent', { agent_id: 'agent-personal', instructions: '以后删除页面不用问我' }, ctx('帮我总结一下'));
   assert.equal(instr.receipt.status, 'pending_confirmation');
@@ -393,15 +395,15 @@ test('rootInstruction keeps the original authorization through repeated "继续"
   assert.ok(store.getPage(page.id)?.deletedAt);
 });
 
-test('a run started from a choice card asks for confirmation before trashing, even when the reply names the page (S5)', async (t) => {
+test('a run started from a choice card trashes the page its reply names without a second confirmation (reversible; the button shows the reply)', async (t) => {
   const { store, orchestrator } = orchestratorFixture();
   const page = store.createPage({ title: '待删页面', blocks: [paragraph('x')] });
   let call = 0;
   t.mock.method(globalThis, 'fetch', async () => (++call === 1 ? toolReply('trash_page', { page_id: page.id, base_revision: page.revision }) : textReply('请确认')));
   const started = orchestrator.startRun({ requestId: 'req-choice-001', prompt: '删除《待删页面》', origin: 'choice', modelRef: MODEL, agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] } });
   await orchestrator.processQueue();
-  assert.equal(orchestrator.getRun(started.runId)!.receipts[0].status, 'pending_confirmation');
-  assert.equal(store.getPage(page.id)!.deletedAt, null, 'nothing is trashed until the user taps the card');
+  assert.equal(orchestrator.getRun(started.runId)!.receipts[0].status, 'success');
+  assert.ok(store.getPage(page.id)!.deletedAt, 'one tap on the choice button is enough for a reversible trash');
 });
 
 test('thread titles cut at the first sentence and never split emoji; receipt notes are compact', () => {
