@@ -135,6 +135,13 @@ try {
   const latest = await after.json('/api/pages/' + parent.id);
   const saved = await after.json('/api/pages/' + parent.id + '/ops', { baseRevision: latest.revision, opId: 'after-edit', operations: [{ type: 'insert', afterBlockId: latest.blocks[0].id, block: paragraph('升级后插入') }] });
   assert.equal(saved.page.blocks[1].content, '升级后插入');
+  // Sub-page links and moves use JSON queries on stored blocks; exercise them on real Durable Object SQLite.
+  const newChild = await after.json('/api/pages', { title: '升级后的子页面', parentId: parent.id });
+  let withLink = await after.json('/api/pages/' + parent.id);
+  assert.ok(withLink.blocks.some((b: any) => b.type === 'subpage' && b.props.targetPageId === newChild.id), 'creating a child adds its link block');
+  await after.json('/api/pages/' + newChild.id, { parentId: null }, 'PATCH');
+  withLink = await after.json('/api/pages/' + parent.id);
+  assert.ok(!withLink.blocks.some((b: any) => b.type === 'subpage' && b.props.targetPageId === newChild.id), 'moving a child away removes its link block');
   const followUp = await after.json('/api/ai/runs', { requestId: 'upgrade-run-2', threadId: run.threadId, prompt: '升级后的问题 [Q2]', modelRef: 'opencode_go:deepseek-v4.1-flash', scope: { mode: 'workspace', pageIds: [] } });
   assert.ok((await (await after.call('/api/ai/runs/' + followUp.runId + '/events')).text()).includes('升级后的回答'));
   await after.mf.dispose();
