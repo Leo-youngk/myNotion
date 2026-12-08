@@ -790,7 +790,7 @@ export function validateSafeExternalUrl(rawUrl: string): { ok: boolean; reason?:
 export function sanitizeHref(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if ((trimmed.startsWith('/') && !trimmed.startsWith('//')) || trimmed.startsWith('#')) return trimmed;
+  if ((trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.startsWith('/\\')) || trimmed.startsWith('#')) return trimmed;
   try {
     const u = new URL(trimmed);
     if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'mailto:') {

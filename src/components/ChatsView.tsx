@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   Edit3,
@@ -12,6 +12,9 @@ import type { AgentCapabilityProfile, ChatThread, PersonalAgent } from '../types
 import { groupThreadsByDate } from '../lib/workspaceLogic';
 import { threadCache } from '../lib/workspaceCache';
 import { usePersistedScroll } from '../lib/hooks';
+import { initialRowLimit, needsMoreRows, nextRowLimit, sliceGroupsByRows } from '../lib/listWindow';
+import { useLongPress } from '../lib/listLongPress';
+import { warmChatPanel } from '../lib/shellWarm';
 import { AgentAvatarBadge, AiCompanionAvatar, NotionAiAvatar } from './NotionIcons';
 import {
   AI_AVATAR_CATALOG,
@@ -45,6 +48,84 @@ interface ChatsViewProps {
   onDeleteAgent: (agentId: string) => Promise<void>;
 }
 
+interface ThreadRowProps {
+  thread: ChatThread;
+  isSelected: boolean;
+  onOpenThread: (threadId: string) => void;
+  onOpenMenu: (thread: ChatThread) => void;
+}
+
+/** One conversation row. Memoized: a poll event that changes one thread re-renders one row. */
+const ThreadRow = memo(function ThreadRow({ thread, isSelected, onOpenThread, onOpenMenu }: ThreadRowProps) {
+  const longPress = useLongPress(() => onOpenMenu(thread), 480);
+  const untitled = !thread.title.trim() || thread.title === '新对话';
+  return (
+    <div
+      className={`group flex items-center min-h-[44px] md:min-h-[36px] rounded-[11px] transition-colors ${
+        isSelected
+          ? 'bg-black/[0.06] dark:bg-white/[0.085]'
+          : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
+      }`}
+    >
+      <button
+        type="button"
+        onPointerEnter={() => threadCache.prefetch(thread.id)}
+        onPointerDown={() => {
+          threadCache.prefetch(thread.id);
+          warmChatPanel();
+        }}
+        onTouchStart={longPress.onTouchStart}
+        onTouchEnd={longPress.onTouchEnd}
+        onTouchMove={longPress.onTouchMove}
+        onTouchCancel={longPress.onTouchCancel}
+        onClick={() => {
+          if (longPress.consumeFired()) return;
+          onOpenThread(thread.id);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onOpenMenu(thread);
+        }}
+        className="notion-row flex-1 min-w-0 min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 flex items-center gap-2 text-left rounded-[11px]"
+      >
+        {thread.pinned && (
+          <Pin className="w-3.5 h-3.5 shrink-0 text-[#8A8985] dark:text-[#ABA9A4]" />
+        )}
+        <span
+          className={`notion-ui-text truncate ${
+            untitled
+              ? 'text-[#9B9A97] dark:text-[#6E6D69]'
+              : 'text-[#191919] dark:text-[#EBEBEB]'
+          }`}
+        >
+          {thread.title.trim() || '新对话'}
+        </span>
+        <span className="ml-auto w-5 h-5 shrink-0 flex items-center justify-center">{thread.state === 'streaming' && <AiActivityIndicator compact />}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpenMenu(thread);
+        }}
+        aria-label={`更多操作：${thread.title}`}
+        className="notion-press shrink-0 w-8 h-8 mr-1 rounded-lg flex items-center justify-center text-[#C0BFBA] dark:text-[#656460] sm:text-[#8F8E8A] dark:sm:text-[#8E8C87] sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
+      >
+        <MoreHorizontal className="w-[16px] h-[16px]" />
+      </button>
+    </div>
+  );
+});
+
+function readSavedScroll(key: string): number {
+  try {
+    return Number(sessionStorage.getItem(key) || '0');
+  } catch {
+    return 0;
+  }
+}
+
 export const ChatsView = memo(function ChatsView({
   threads,
   agents,
@@ -65,51 +146,33 @@ export const ChatsView = memo(function ChatsView({
   const [editingAgent, setEditingAgent] = useState<Partial<PersonalAgent> | null>(null);
   const [savingAgent, setSavingAgent] = useState(false);
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null);
-  const longPressTimer = useRef<number | null>(null);
-  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
-  const longPressFiredRef = useRef(false);
-  const { ref: scrollRef, onScroll } = usePersistedScroll<HTMLDivElement>('notion_scroll_chats');
+  const { ref: scrollRef, onScroll: persistScroll } = usePersistedScroll<HTMLDivElement>('notion_scroll_chats');
+  const [rowLimit, setRowLimit] = useState(() => initialRowLimit(readSavedScroll('notion_scroll_chats')));
 
   const grouped = useMemo(() => groupThreadsByDate(threads), [threads]);
+  const visibleGroups = useMemo(() => sliceGroupsByRows(grouped, rowLimit), [grouped, rowLimit]);
+  const hasMoreRows = rowLimit < threads.length;
+
+  // Rows are mounted a chunk at a time; the next chunk mounts shortly before the user reaches it.
+  const loadMoreIfNeeded = useCallback(() => {
+    const el = scrollRef.current;
+    if (el && needsMoreRows(el)) setRowLimit((limit) => nextRowLimit(limit, threads.length));
+  }, [scrollRef, threads.length]);
+  const onScroll = useCallback(() => {
+    persistScroll();
+    if (hasMoreRows) loadMoreIfNeeded();
+  }, [persistScroll, hasMoreRows, loadMoreIfNeeded]);
+  useLayoutEffect(() => {
+    if (hasMoreRows) loadMoreIfNeeded();
+  }, [hasMoreRows, rowLimit, loadMoreIfNeeded]);
+
   const agentSummary = useMemo(() => {
     const names = agents.map((a) => a.name).filter(Boolean);
     if (names.length === 0) return '';
     return names.slice(0, 2).join('、') + (names.length > 2 ? ` 等 ${names.length} 个` : '');
   }, [agents]);
 
-  const cancelLongPress = () => {
-    if (longPressTimer.current !== null) {
-      window.clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
-    }
-    longPressOriginRef.current = null;
-  };
-
-  useEffect(() => () => cancelLongPress(), []);
-
-  const startLongPress = (thread: ChatThread, e: React.TouchEvent) => {
-    cancelLongPress();
-    if (e.touches.length !== 1) return;
-    longPressFiredRef.current = false;
-    longPressOriginRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-    longPressTimer.current = window.setTimeout(() => {
-      longPressTimer.current = null;
-      longPressOriginRef.current = null;
-      longPressFiredRef.current = true;
-      setActionThread(thread);
-    }, 480);
-  };
-
-  const handleLongPressMove = (e: React.TouchEvent) => {
-    const origin = longPressOriginRef.current;
-    if (!origin || e.touches.length !== 1) {
-      cancelLongPress();
-      return;
-    }
-    const dx = e.touches[0].clientX - origin.x;
-    const dy = e.touches[0].clientY - origin.y;
-    if (Math.hypot(dx, dy) > 10) cancelLongPress();
-  };
+  const openThreadMenu = setActionThread;
 
   const handleRenameSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -165,74 +228,21 @@ export const ChatsView = memo(function ChatsView({
           </p>
         </div>
       ) : (
-        grouped.map((group) => (
+        visibleGroups.map((group) => (
           <section key={group.key} aria-label={group.label} className="mb-5">
             <div className="px-2.5 py-1 text-[13px] font-medium tracking-[0.01em] text-[#8A8985] dark:text-[#8E8C87]">
               {group.label}
             </div>
             <div>
-              {group.threads.map((thread) => {
-                const isSelected = activeThreadId === thread.id;
-                const untitled = !thread.title.trim() || thread.title === '新对话';
-                return (
-                  <div
-                    key={thread.id}
-                    className={`group flex items-center min-h-[44px] md:min-h-[36px] rounded-[11px] transition-colors ${
-                      isSelected
-                        ? 'bg-black/[0.06] dark:bg-white/[0.085]'
-                        : 'hover:bg-black/[0.036] dark:hover:bg-white/[0.045]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onPointerEnter={() => threadCache.prefetch(thread.id)}
-                      onPointerDown={() => threadCache.prefetch(thread.id)}
-                      onTouchStart={(e) => startLongPress(thread, e)}
-                      onTouchEnd={cancelLongPress}
-                      onTouchMove={handleLongPressMove}
-                      onTouchCancel={cancelLongPress}
-                      onClick={() => {
-                        if (longPressFiredRef.current) {
-                          longPressFiredRef.current = false;
-                          return;
-                        }
-                        onOpenThread(thread.id);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setActionThread(thread);
-                      }}
-                      className="notion-row flex-1 min-w-0 min-h-[44px] md:min-h-[36px] px-2.5 py-1.5 flex items-center gap-2 text-left rounded-[11px]"
-                    >
-                      {thread.pinned && (
-                        <Pin className="w-3.5 h-3.5 shrink-0 text-[#8A8985] dark:text-[#ABA9A4]" />
-                      )}
-                      <span
-                        className={`notion-ui-text truncate ${
-                          untitled
-                            ? 'text-[#9B9A97] dark:text-[#6E6D69]'
-                            : 'text-[#191919] dark:text-[#EBEBEB]'
-                        }`}
-                      >
-                        {thread.title.trim() || '新对话'}
-                      </span>
-                      <span className="ml-auto w-5 h-5 shrink-0 flex items-center justify-center">{thread.state === 'streaming' && <AiActivityIndicator compact />}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setActionThread(thread);
-                      }}
-                      aria-label={`更多操作：${thread.title}`}
-                      className="notion-press shrink-0 w-8 h-8 mr-1 rounded-lg flex items-center justify-center text-[#C0BFBA] dark:text-[#656460] sm:text-[#8F8E8A] dark:sm:text-[#8E8C87] sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-opacity"
-                    >
-                      <MoreHorizontal className="w-[16px] h-[16px]" />
-                    </button>
-                  </div>
-                );
-              })}
+              {group.threads.map((thread) => (
+                <ThreadRow
+                  key={thread.id}
+                  thread={thread}
+                  isSelected={activeThreadId === thread.id}
+                  onOpenThread={onOpenThread}
+                  onOpenMenu={openThreadMenu}
+                />
+              ))}
             </div>
           </section>
         ))

@@ -8,12 +8,40 @@ const upsert = <T extends { id: string }>(items: T[], item: T) => {
   return copy;
 };
 
+const sameFields = (a: object, b: object) => {
+  if (a === b) return true;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  for (const key of keys) if (left[key] !== right[key]) return false;
+  return true;
+};
+
+/**
+ * Keeps the previous list (and the previous item objects) when an event batch did not change them, so
+ * memoized rows and `useMemo` consumers skip work. Changed lists still reuse every unchanged item.
+ */
+export function reuseUnchanged<T extends object>(previous: readonly T[], next: T[], keyOf: (item: T) => string): T[] {
+  if (previous === next) return next;
+  const before = new Map<string, T>();
+  for (const item of previous) before.set(keyOf(item), item);
+  let identical = previous.length === next.length;
+  const merged = next.map((item, index) => {
+    const old = before.get(keyOf(item));
+    const kept = old && sameFields(old, item) ? old : item;
+    if (identical && kept !== previous[index]) identical = false;
+    return kept;
+  });
+  return identical ? (previous as T[]) : merged;
+}
+
 export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEvent[], cursor: number): BootstrapPayload {
   const next = { ...data, eventCursor: cursor };
   for (const event of events) {
     if ('page' in event) {
       const page = event.page;
-      const current = [...next.pages, ...next.trashedPages].find((item) => item.id === page.id);
+      const current = next.pages.find((item) => item.id === page.id) ?? next.trashedPages.find((item) => item.id === page.id);
       if (current && current.revision > page.revision) continue;
       if (page.deletedAt) {
         next.pages = next.pages.filter((item) => item.id !== page.id);
@@ -57,5 +85,10 @@ export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEv
       });
     }
   }
+  next.pages = reuseUnchanged(data.pages, next.pages, (page) => page.id);
+  next.trashedPages = reuseUnchanged(data.trashedPages, next.trashedPages, (page) => page.id);
+  next.threads = reuseUnchanged(data.threads, next.threads, (thread) => thread.id);
+  next.agents = reuseUnchanged(data.agents, next.agents, (agent) => agent.id);
+  next.recent = reuseUnchanged(data.recent, next.recent, (item) => `${item.kind}:${item.targetId}`);
   return next;
 }

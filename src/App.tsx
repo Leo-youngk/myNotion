@@ -21,6 +21,8 @@ import { clearPagePresentations } from './lib/pagePresentation';
 import { applyWorkspaceEvents } from './lib/workspaceEvents';
 import { NOTION_SPRINGS } from './lib/motion';
 import { warmWhenIdle } from './lib/idleWarmup';
+import { loadAiChatPanel, loadNotionEditor, loadSearchView, loadSettingsView, resolvedAiChatPanel, warmChatPanel } from './lib/shellWarm';
+import { createThrottledWriter, joinIds, splitIds } from './lib/shellPersist';
 import { CoalescedTask } from './lib/coalescedTask';
 import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
@@ -45,23 +47,9 @@ import {
 } from './components/MobileOverlayShell';
 import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT, requestBlockNavigation, setRegisteredPages } from './editor/pagesRegistry';
 
-// Secondary screens load on demand (and are warmed on idle) to keep cold start light.
-// Caching the resolved AiChatPanel component lets blank chat open mount synchronously inside
-// flushSync so tapping "万事问 AI" focuses the textarea on the very first tap (including iOS).
-type AiChatPanelComponent = typeof import('./components/AiChatPanel').AiChatPanel;
-let resolvedAiChatPanel: AiChatPanelComponent | null = null;
-let aiChatPanelImport: Promise<{ default: AiChatPanelComponent }> | null = null;
-const loadAiChatPanel = () => {
-  if (!aiChatPanelImport) {
-    aiChatPanelImport = import('./components/AiChatPanel').then((m) => {
-      resolvedAiChatPanel = m.AiChatPanel;
-      return { default: m.AiChatPanel };
-    });
-  }
-  return aiChatPanelImport;
-};
-const loadSearchView = () => import('./components/SearchView');
-const loadSettingsView = () => import('./components/SettingsView');
+// Secondary screens load on demand (and are warmed when the user is quiet or shows intent) to keep cold start light.
+// shellWarm caches the resolved AiChatPanel component so a blank chat mounts synchronously inside
+// flushSync and tapping "万事问 AI" focuses the textarea on the very first tap (including iOS).
 const AiChatPanel = lazyWithReload(loadAiChatPanel);
 const SearchView = lazyWithReload(() => loadSearchView().then((m) => ({ default: m.SearchView })));
 const SettingsView = lazyWithReload(() => loadSettingsView().then((m) => ({ default: m.SettingsView })));
@@ -383,6 +371,23 @@ export default function App() {
   const cursorRef = useRef<number | null>(null);
   const refreshRef = useRef<Promise<boolean> | null>(null);
   const warmedThreadsRef = useRef(false);
+  // The offline copy of the workspace is ~0.8 MB at 2,000 pages: write it at most every 5 s (first write is
+  // immediate), always when the app is backgrounded, and never after logout.
+  const [bootstrapWriter] = useState(() => createThrottledWriter<BootstrapPayload>({
+    write: (value) => offlineStore.setBootstrap(value),
+    intervalMs: 5000,
+    canWrite: () => !needsLoginRef.current,
+  }));
+  useEffect(() => {
+    const flush = () => { if (document.visibilityState === 'hidden') bootstrapWriter.flush(); };
+    const flushNow = () => bootstrapWriter.flush();
+    document.addEventListener('visibilitychange', flush);
+    window.addEventListener('pagehide', flushNow);
+    return () => {
+      document.removeEventListener('visibilitychange', flush);
+      window.removeEventListener('pagehide', flushNow);
+    };
+  }, [bootstrapWriter]);
   const refreshBootstrap = useCallback((): Promise<boolean> => {
     if (refreshRef.current) return refreshRef.current;
     refreshRef.current = api.getBootstrap().then((fresh) => {
@@ -395,13 +400,14 @@ export default function App() {
       setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
       applyThemeToDocument(fresh.theme);
       if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
-      void offlineStore.setBootstrap(fresh);
+      bootstrapWriter.schedule(fresh);
       return true;
     }).catch(() => false).finally(() => { refreshRef.current = null; });
     return refreshRef.current;
-  }, []);
+  }, [bootstrapWriter]);
 
   const endSession = useStableCallback(async () => {
+    bootstrapWriter.cancel();
     clearPagePresentations();
     needsLoginRef.current = true;
     setNeedsLogin(true);
@@ -432,11 +438,13 @@ export default function App() {
     return () => window.removeEventListener('mynotion:auth-required', onAuth);
   }, [endSession]);
 
+  // Loaders are precached; evaluation waits for a quiet moment. The chat panel goes first because the
+  // first-tap focus path needs it resolved; the 1 MB editor goes last (and starts on a finger on a page row).
   useEffect(() => warmWhenIdle([
     loadAiChatPanel,
-    () => import('./editor/NotionEditor'),
     loadSearchView,
     loadSettingsView,
+    loadNotionEditor,
   ]), []);
 
   useEffect(() => {
@@ -1011,7 +1019,7 @@ export default function App() {
         applyThemeToDocument(fresh.theme);
         if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
       }
-      void offlineStore.setBootstrap(fresh);
+      bootstrapWriter.schedule(fresh);
       const changedPages = new Set<string>();
       const removedPages = new Set<string>();
       const removedThreads = new Set<string>();
@@ -1039,7 +1047,8 @@ export default function App() {
 
   const workspaceReady = Boolean(data);
   const hasActiveThreads = Boolean(data?.threads.some((thread) => thread.state === 'streaming'));
-  const runningThreadIds = useMemo(() => new Set(data?.threads.filter((thread) => thread.state === 'streaming').map((thread) => thread.id) ?? []), [data?.threads]);
+  const runningKey = useMemo(() => joinIds((data?.threads ?? []).filter((thread) => thread.state === 'streaming').map((thread) => thread.id)), [data?.threads]);
+  const runningThreadIds = useMemo(() => new Set(splitIds(runningKey)), [runningKey]);
   useEffect(() => {
     if (!isOnline || needsLogin || !workspaceReady) return;
     let timer: number | undefined;
@@ -1479,7 +1488,7 @@ export default function App() {
                   runningThreadIds={runningThreadIds}
                   pages={pages}
                   recent={recent}
-                  activePageId={activePageId}
+                  activePageId={isDesktop ? activePageId : null}
                   isBootstrapping={!data}
                   onOpenPage={handleOpenPage}
                   onOpenThread={handleOpenThread}
@@ -1496,7 +1505,7 @@ export default function App() {
                 <ChatsView
                   threads={threads}
                   agents={agents}
-                  activeThreadId={activeThreadId}
+                  activeThreadId={isDesktop ? activeThreadId : null}
                   onOpenThread={handleOpenThread}
                   onStartNewChat={handleStartNewChat}
                   onOpenLinkedPage={handleOpenPage}
@@ -1513,6 +1522,7 @@ export default function App() {
               composeLabel={activeTab === 'home' ? '新建页面' : '新建对话'}
               onSearch={handleOpenSearch}
               onAskAi={handleDockAskAi}
+              onAskAiIntent={warmChatPanel}
               onCompose={handleDockCompose}
             />
 

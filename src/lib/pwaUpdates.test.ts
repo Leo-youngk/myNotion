@@ -111,3 +111,28 @@ test('P31 arbitrary update-click bursts wait for local persistence and reload at
     assert.equal(f.reloads(), 1);
   }), options);
 });
+
+test('F10 the button never dead-ends: a worker that activated unseen is applied by one reload', async () => {
+  const f = fixture(); f.registration.waiting = f.worker; f.connect();
+  assert.equal(f.controller.getSnapshot().available, true);
+  // The waiting worker activated while the PWA was suspended; this page never got `controllerchange`.
+  f.registration.active = f.worker; f.registration.waiting = null; f.worker.state = 'activated';
+  await f.controller.apply();
+  assert.equal(f.controller.getSnapshot().error, '');
+  assert.equal(f.reloads(), 1);
+  await f.controller.apply();
+  assert.equal(f.reloads(), 1, 'a second tap cannot reload twice');
+});
+
+test('F10 a worker that is still installing reports a retryable error, then the retry succeeds', async () => {
+  const f = fixture(); f.registration.waiting = f.worker; f.connect();
+  f.registration.waiting = null; f.registration.installing = f.worker;
+  await f.controller.apply();
+  assert.equal(f.controller.getSnapshot().busy, false);
+  assert.match(f.controller.getSnapshot().error, /稍后重试/);
+  assert.equal(f.reloads(), 0);
+  f.registration.installing = null; f.registration.waiting = f.worker;
+  await f.controller.apply();
+  assert.deepEqual(f.messages, [{ type: 'SKIP_WAITING' }]);
+  assert.equal(f.controller.getSnapshot().error, '');
+});
