@@ -181,8 +181,8 @@ export class WorkspaceStore {
     return fields.map((field) => this.fieldVersions.get(field) ?? 0).join(':');
   }
 
-  constructor(sql: SqlDriver = memorySql()) {
-    this.sql = guarded(sql);
+  constructor(sql: SqlDriver | null = null) {
+    this.sql = guarded(sql ?? memorySql());
     this.fts = ensureSchema(this.sql);
     const state = storageState(this.sql);
     if (state === 'legacy') migrateLegacyRecords(this.sql);

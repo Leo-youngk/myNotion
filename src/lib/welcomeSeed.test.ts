@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSeedDatabase, WELCOME_PAGE_ID } from '../../server/db/seed';
-import { WorkspaceStore } from '../../server/db/store';
+import { storeFromDatabase } from '../../server/db/testing';
 
 test('a brand-new workspace gets the 开始使用 checklist page', () => {
   const db = createSeedDatabase({ welcome: true });
@@ -20,10 +20,7 @@ test('a brand-new workspace gets the 开始使用 checklist page', () => {
 test('welcome page can be disabled and never leaks into a restored backup', () => {
   assert.equal(createSeedDatabase({ welcome: false }).pages.length, 0);
 
-  const store = new WorkspaceStore({
-    load: () => createSeedDatabase({ welcome: true }),
-    save: () => {},
-  });
+  const store = storeFromDatabase(createSeedDatabase({ welcome: true }));
   assert.ok(store.getPage(WELCOME_PAGE_ID));
   store.replaceDatabase(createSeedDatabase({ welcome: false }));
   assert.equal(store.getPage(WELCOME_PAGE_ID), null);
@@ -31,6 +28,6 @@ test('welcome page can be disabled and never leaks into a restored backup', () =
 
 test('existing workspaces are loaded as-is (no welcome page injected)', () => {
   const existing = createSeedDatabase({ welcome: false });
-  const store = new WorkspaceStore({ load: () => existing, save: () => {} });
+  const store = storeFromDatabase(existing);
   assert.equal(store.listActivePages().length, 0);
 });

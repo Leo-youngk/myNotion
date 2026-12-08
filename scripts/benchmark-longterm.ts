@@ -44,7 +44,7 @@ const THREADS = Math.round(1200 * scale);
 const MESSAGES_PER_THREAD = 24;
 
 function buildFixture() {
-  const data = createSeedDatabase();
+  const data = createSeedDatabase() as import('../server/db/seed').WorkspaceDatabase;
   data.pages = []; data.blocks = []; data.revisions = []; data.threads = []; data.messages = []; data.recent = []; data.aiRuns = [];
   for (let p = 0; p < PAGES; p++) {
     const parentId = p > 20 && rand() < 0.6 ? `p${Math.floor(rand() * p)}` : null;
@@ -221,7 +221,7 @@ results.historyEntriesForPageAfterSaves = (await (await get('/api/pages/p1/revis
 // Revalidating an unrelated, unchanged page after someone edited another page.
 const other = await get('/api/pages/p5');
 const etag = other.headers.get('ETag') || '';
-await post('/api/pages/p1/ops', { baseRevision: page.revision, opId: 'etag-edit', operations: [{ type: 'update', blockId: page.blocks[2].id, content: '另一页的编辑' }] }).then(async (r) => { page = (await r.json()).page; });
+await post('/api/pages/p1/ops', { baseRevision: page.revision, opId: 'etag-edit', operations: [{ type: 'update', blockId: page.blocks[2].id, content: '另一页的编辑' }] }).then(async (r: Response) => { page = (await r.json()).page; });
 const revalidated = await get('/api/pages/p5', { 'If-None-Match': etag });
 results.unrelatedPageRevalidation = revalidated.status === 304 ? '304' : String(revalidated.status) + ' (full body)';
 
