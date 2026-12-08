@@ -168,14 +168,19 @@ export function writePage(sql: SqlDriver, page: Page): void {
     page.id, page.parentId ?? null, page.deletedAt ?? null, JSON.stringify(page));
 }
 
-export const blockSearchText = (block: Block) => normalizeSearchText(extractBlockPlainText(block));
+/**
+ * Indexed text is capped so a row never approaches the 8 MB SQLite row limit on Durable Objects (CJK is 3 bytes per
+ * character in UTF-8); the full text stays in `doc`. Beyond the cap a single block or message is not searchable.
+ */
+const SEARCH_TEXT_MAX = 400_000;
+export const blockSearchText = (block: Block) => normalizeSearchText(extractBlockPlainText(block).slice(0, SEARCH_TEXT_MAX));
 
 /** Writes a block at `position`. `orderKey` is not stored: it is synthesized from the position rank on read. */
 export function writeBlock(sql: SqlDriver, block: Block, position: number): void {
   const { orderKey: _orderKey, ...stored } = block;
   const searchText = blockSearchText(block);
   sql.run('INSERT INTO blocks(id, page_id, position, doc, search_text) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET page_id=excluded.page_id, position=excluded.position, doc=excluded.doc, search_text=excluded.search_text',
-    block.id, block.pageId, position, JSON.stringify(stored), searchText);
+    block.id, block.pageId, position, putLarge(sql, 'blocks:' + block.id, JSON.stringify(stored)), searchText);
   indexBigrams(sql, 'blocks', block.id, searchText);
   writeLinks(sql, block);
 }
@@ -190,14 +195,19 @@ export function writeLinks(sql: SqlDriver, block: Block): void {
 export function deleteBlock(sql: SqlDriver, blockId: string): void {
   sql.run('DELETE FROM links WHERE source_block_id=?', blockId);
   sql.run('DELETE FROM blocks WHERE id=?', blockId);
+  dropLarge(sql, 'blocks:' + blockId);
 }
+
+/** A block's stored JSON (without orderKey), following an overflow pointer when the block is very large. */
+export const readBlockDoc = (sql: SqlDriver, row: SqlRow): Omit<Block, 'orderKey'> =>
+  JSON.parse(getLarge(sql, 'blocks:' + row.id, String(row.doc))) as Omit<Block, 'orderKey'>;
 
 export function readBlocks(sql: SqlDriver, pageId: string): { blocks: Block[]; positions: Map<string, number> } {
   const rows = sql.all('SELECT id, position, doc FROM blocks WHERE page_id=? ORDER BY position, rid', pageId);
   const positions = new Map<string, number>();
   const blocks = rows.map((row, index) => {
     positions.set(String(row.id), Number(row.position));
-    return { ...(JSON.parse(String(row.doc)) as Omit<Block, 'orderKey'>), orderKey: (index + 1) * 1000 } as Block;
+    return { ...readBlockDoc(sql, row), orderKey: (index + 1) * 1000 } as Block;
   });
   return { blocks, positions };
 }
@@ -225,7 +235,7 @@ export function writeCheckpoint(sql: SqlDriver, threadId: string, checkpoint: Ch
 
 export function writeMessage(sql: SqlDriver, message: ChatMessage): void {
   const doc = putLarge(sql, 'messages:' + message.id, JSON.stringify(message));
-  const searchText = normalizeSearchText(message.content || '');
+  const searchText = normalizeSearchText((message.content || '').slice(0, SEARCH_TEXT_MAX));
   sql.run('INSERT INTO messages(id, thread_id, created_at, role, doc, search_text) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id, created_at=excluded.created_at, role=excluded.role, doc=excluded.doc, search_text=excluded.search_text',
     message.id, message.threadId, message.createdAt, message.role, doc, searchText);
   indexBigrams(sql, 'messages', message.id, searchText);
@@ -264,11 +274,15 @@ export function readAttachmentText(sql: SqlDriver, id: string): string | undefin
 }
 
 export const writeRun = (sql: SqlDriver, run: AiRunSnapshot) =>
-  sql.run('INSERT INTO ai_runs(run_id, doc) VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET doc=excluded.doc', run.runId, JSON.stringify(run));
+  sql.run('INSERT INTO ai_runs(run_id, doc) VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET doc=excluded.doc', run.runId, putLarge(sql, 'ai_runs:' + run.runId, JSON.stringify(run)));
+export const readRunDoc = (sql: SqlDriver, row: SqlRow): AiRunSnapshot => JSON.parse(getLarge(sql, 'ai_runs:' + row.run_id, String(row.doc))) as AiRunSnapshot;
+export const deleteRun = (sql: SqlDriver, runId: string) => { sql.run('DELETE FROM ai_runs WHERE run_id=?', runId); dropLarge(sql, 'ai_runs:' + runId); };
 
 export const writeToolOperation = (sql: SqlDriver, id: string, record: ToolOperationRecord) =>
   sql.run('INSERT INTO tool_operations(id, task_id, executed_at, doc) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id, executed_at=excluded.executed_at, doc=excluded.doc',
-    id, record.taskId ?? '', record.executedAt ?? '', JSON.stringify(record));
+    id, record.taskId ?? '', record.executedAt ?? '', putLarge(sql, 'tool_operations:' + id, JSON.stringify(record)));
+export const readToolOperationDoc = (sql: SqlDriver, row: SqlRow): ToolOperationRecord =>
+  JSON.parse(getLarge(sql, 'tool_operations:' + row.id, String(row.doc))) as ToolOperationRecord;
 
 export type AppliedOp = WorkspaceDatabase['appliedOps'][string];
 export const writeAppliedOp = (sql: SqlDriver, opId: string, op: AppliedOp) =>
@@ -296,6 +310,8 @@ const DATA_TABLES = ['settings', 'pages', 'blocks', 'links', 'revisions', 'threa
 /** Replaces all workspace rows with `db`. `changes` is kept so event cursors stay monotonic. Call inside a transaction. */
 export function importDatabase(sql: SqlDriver, db: WorkspaceDatabase): void {
   for (const table of DATA_TABLES) sql.run('DELETE FROM ' + table);
+  // A workspace imported from an older format keeps its event cursor, so polling clients continue instead of reloading.
+  if ((db.eventCursor ?? 0) > 0) sql.run("INSERT OR IGNORE INTO changes(seq, type, entity_id, source) VALUES (?, 'marker', 'import', 'system')", Number(db.eventCursor));
   for (const field of SETTING_FIELDS) writeSetting(sql, field, db[field]);
   for (const page of db.pages ?? []) writePage(sql, page);
   const byPage = new Map<string, Block[]>();
@@ -317,14 +333,29 @@ export function importDatabase(sql: SqlDriver, db: WorkspaceDatabase): void {
 }
 
 // ---------------------------------------------------------------------------------------------
-// One-time migration from v1 `workspace_records`
+// One-time migration from v1 `workspace_records`, and reconciling a rollback
 // ---------------------------------------------------------------------------------------------
 export type StorageState = 'ready' | 'legacy' | 'empty';
 
+/**
+ * After a code rollback the previous release keeps writing `workspace_records`. These triggers record every v1
+ * entity it touches (they live in the database, so they fire whatever code runs), and the next boot of this release
+ * copies exactly those entities into v2 before serving: work done while rolled back is never discarded.
+ */
+const LEGACY_LOG_DDL = [
+  'CREATE TABLE IF NOT EXISTS legacy_changes(field TEXT NOT NULL, entity TEXT NOT NULL, PRIMARY KEY(field, entity)) WITHOUT ROWID',
+  'CREATE TRIGGER IF NOT EXISTS workspace_records_log_insert AFTER INSERT ON workspace_records BEGIN INSERT OR IGNORE INTO legacy_changes(field, entity) VALUES (new.field, new.entity); END',
+  'CREATE TRIGGER IF NOT EXISTS workspace_records_log_update AFTER UPDATE ON workspace_records BEGIN INSERT OR IGNORE INTO legacy_changes(field, entity) VALUES (new.field, new.entity); INSERT OR IGNORE INTO legacy_changes(field, entity) VALUES (old.field, old.entity); END',
+  'CREATE TRIGGER IF NOT EXISTS workspace_records_log_delete AFTER DELETE ON workspace_records BEGIN INSERT OR IGNORE INTO legacy_changes(field, entity) VALUES (old.field, old.entity); END',
+];
+
+const hasTable = (sql: SqlDriver, name: string) => sql.all("SELECT 1 AS one FROM sqlite_master WHERE type='table' AND name=?", name).length > 0;
+
 export function storageState(sql: SqlDriver): StorageState {
-  if (Number(getMeta(sql, 'schema_version') ?? 0) >= SCHEMA_VERSION) return 'ready';
-  const legacy = sql.all("SELECT name FROM sqlite_master WHERE type='table' AND name='workspace_records'").length > 0
-    && sql.all('SELECT 1 AS one FROM workspace_records LIMIT 1').length > 0;
+  const legacy = hasTable(sql, 'workspace_records') && sql.all('SELECT 1 AS one FROM workspace_records LIMIT 1').length > 0;
+  if (Number(getMeta(sql, 'schema_version') ?? 0) >= SCHEMA_VERSION) {
+    return legacy && hasTable(sql, 'legacy_changes') && sql.all('SELECT 1 AS one FROM legacy_changes LIMIT 1').length > 0 ? 'legacy' : 'ready';
+  }
   if (legacy) return 'legacy';
   return sql.all('SELECT 1 AS one FROM pages LIMIT 1').length ? 'ready' : 'empty';
 }
@@ -364,14 +395,23 @@ const MIGRATION_ORDER = ['theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar',
  * Migrates v1 rows in batches (one transaction each) and records a resumable cursor, so a crash or a time budget
  * never restarts the work or leaves half an entity behind. Returns true when the workspace is fully on v2.
  */
-export function migrateLegacyRecords(sql: SqlDriver, budgetMs = Number.POSITIVE_INFINITY, batchRows = 400, maxBatches = Number.POSITIVE_INFINITY): boolean {
+export function migrateLegacyRecords(sql: SqlDriver, budgetMs = Number.POSITIVE_INFINITY, batchRows = 400, maxBatches = Number.POSITIVE_INFINITY, maxChars = Number.POSITIVE_INFINITY): boolean {
+  // Already on v2: only entities the previous release changed after a rollback need to come across.
+  if (Number(getMeta(sql, 'schema_version') ?? 0) >= SCHEMA_VERSION) {
+    sql.transaction(() => reconcileLegacyChanges(sql));
+    return true;
+  }
+  // Log v1 writes from the start, so a rollback in the middle of a sliced migration is caught too.
+  for (const statement of LEGACY_LOG_DDL) sql.run(statement);
   const started = Date.now();
   let batches = 0;
+  let chars = 0;
   const present = new Set(sql.all('SELECT DISTINCT field FROM workspace_records').map((row) => String(row.field)));
   const fields = [...MIGRATION_ORDER.filter((field) => present.has(field)), ...[...present].filter((field) => !MIGRATION_ORDER.includes(field)).sort()];
   let [fieldIndex, after] = JSON.parse(getMeta(sql, 'migration_cursor') ?? '[0, null]') as [number, string | null];
   while (fieldIndex < fields.length) {
-    if (Date.now() - started > budgetMs || batches >= maxBatches) return false;
+    // Workers freeze Date.now() during synchronous work, so on Durable Objects the batch and size limits do the slicing.
+    if (Date.now() - started > budgetMs || batches >= maxBatches || chars >= maxChars) return false;
     batches += 1;
     const field = fields[fieldIndex];
     const rows = sql.all(after === null
@@ -390,6 +430,7 @@ export function migrateLegacyRecords(sql: SqlDriver, budgetMs = Number.POSITIVE_
         const entity = String(row.entity);
         if (!current || current.entity !== entity) { flush(); current = { entity, position: Number(row.position), parts: [] }; }
         current.parts.push(String(row.value));
+        chars += String(row.value).length;
       }
       flush();
       after = String(batch[batch.length - 1].entity);
@@ -398,12 +439,84 @@ export function migrateLegacyRecords(sql: SqlDriver, budgetMs = Number.POSITIVE_
   }
   sql.transaction(() => {
     verifyMigration(sql);
+    // Entities before the cursor that a rolled-back release changed meanwhile; later ones were read in their final state.
+    reconcileLegacyChanges(sql);
     const cursor = Number(getMeta(sql, 'legacy_event_cursor') ?? 0);
     if (cursor > 0) sql.run("INSERT OR IGNORE INTO changes(seq, type, entity_id, source) VALUES (?, 'marker', 'migration', 'system')", cursor);
     setMeta(sql, 'schema_version', String(SCHEMA_VERSION));
     setMeta(sql, 'migrated_at', new Date().toISOString());
   });
   return true;
+}
+
+const LEGACY_TABLES: Record<string, { table: string; key: string; overflow?: string; also?: string[] }> = {
+  pages: { table: 'pages', key: 'id' },
+  revisions: { table: 'revisions', key: 'id', overflow: 'revisions:' },
+  threads: { table: 'threads', key: 'id', also: ['DELETE FROM thread_checkpoints WHERE thread_id=?'] },
+  messages: { table: 'messages', key: 'id', overflow: 'messages:' },
+  agents: { table: 'agents', key: 'id' },
+  attachments: { table: 'attachments', key: 'id', overflow: 'attachment_text:', also: ['DELETE FROM attachment_text WHERE id=?'] },
+  aiRuns: { table: 'ai_runs', key: 'run_id', overflow: 'ai_runs:' },
+  toolOperations: { table: 'tool_operations', key: 'id', overflow: 'tool_operations:' },
+  appliedOps: { table: 'applied_ops', key: 'op_id' },
+};
+
+function readLegacyEntity(sql: SqlDriver, field: string, entity: string): { position: number; json: string } | null {
+  const rows = sql.all('SELECT position, value FROM workspace_records WHERE field=? AND entity=? ORDER BY part', field, entity);
+  return rows.length ? { position: Number(rows[0].position), json: rows.map((row) => String(row.value)).join('') } : null;
+}
+
+/**
+ * Copies the v1 entities logged in `legacy_changes` into v2 (the later write wins) and empties the log. Blocks are
+ * reconciled per page: a page whose blocks changed on v1 gets exactly v1's blocks, never a mix of two versions.
+ * Clients reload once, because the change log is restarted. Call inside a transaction.
+ */
+function reconcileLegacyChanges(sql: SqlDriver): void {
+  if (!hasTable(sql, 'legacy_changes')) return;
+  const logged = sql.all('SELECT field, entity FROM legacy_changes').map((row) => ({ field: String(row.field), entity: String(row.entity) }));
+  if (!logged.length) return;
+  const pagesWithBlocks = new Set<string>();
+  for (const { field, entity } of logged) {
+    if (field === 'blocks') {
+      const current = readLegacyEntity(sql, field, entity);
+      if (current) pagesWithBlocks.add(String(JSON.parse(current.json).pageId));
+      const stored = sql.all('SELECT page_id FROM blocks WHERE id=?', entity)[0];
+      if (stored) pagesWithBlocks.add(String(stored.page_id));
+      continue;
+    }
+    if (field === 'workspaceEvents' || field === 'eventCursor') continue;
+    const current = readLegacyEntity(sql, field, entity);
+    if (current) { migrateEntity(sql, field, entity, current.position, current.json); continue; }
+    const target = LEGACY_TABLES[field];
+    if (!target || entity === '') continue;
+    sql.run(`DELETE FROM ${target.table} WHERE ${target.key}=?`, entity);
+    for (const statement of target.also ?? []) sql.run(statement, entity);
+    if (target.overflow) dropLarge(sql, target.overflow + entity);
+  }
+  if (pagesWithBlocks.size) {
+    for (const pageId of pagesWithBlocks) {
+      for (const row of sql.all('SELECT id FROM blocks WHERE page_id=?', pageId)) { deleteBlock(sql, String(row.id)); dropLarge(sql, 'blocks:' + row.id); }
+    }
+    const byEntity = new Map<string, string[]>();
+    for (const row of sql.all("SELECT entity, value FROM workspace_records WHERE field='blocks' ORDER BY entity, part")) {
+      const parts = byEntity.get(String(row.entity)) ?? [];
+      parts.push(String(row.value));
+      byEntity.set(String(row.entity), parts);
+    }
+    for (const parts of byEntity.values()) {
+      const block = JSON.parse(parts.join('')) as Block;
+      if (pagesWithBlocks.has(block.pageId)) writeBlock(sql, block, Number(block.orderKey) || 0);
+    }
+  }
+  // Clients cannot replay a merged history: restart the change log after every existing cursor, so each reloads once.
+  const top = Math.max(Number(sql.all('SELECT MAX(seq) AS n FROM changes')[0]?.n ?? 0), Number(getMeta(sql, 'legacy_event_cursor') ?? 0));
+  const legacyCursor = readLegacyEntity(sql, 'eventCursor', '');
+  // +2: every cursor a client can hold (at most `top`) is then older than the marker's predecessor, so it resets.
+  const next = Math.max(top, legacyCursor ? Number(JSON.parse(legacyCursor.json)) || 0 : 0) + 2;
+  sql.run('DELETE FROM changes');
+  sql.run("INSERT INTO changes(seq, type, entity_id, source) VALUES (?, 'marker', 'rollback', 'system')", next);
+  sql.run('DELETE FROM legacy_changes');
+  setMeta(sql, 'reconciled_at', new Date().toISOString());
 }
 
 const MIGRATED_TABLES: Record<string, [string, string]> = {

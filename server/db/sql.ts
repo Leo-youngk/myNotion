@@ -52,8 +52,8 @@ export function nodeSql(db: NodeDatabase): SqlDriver {
     run: (query, ...bindings) => { prepare(query).run(...bindings); },
     transaction<T>(fn: () => T): T {
       if (depth) return fn();
+      db.exec('BEGIN'); // A failing BEGIN leaves no transaction open, so depth stays 0.
       depth = 1;
-      db.exec('BEGIN');
       try {
         const result = fn();
         db.exec('COMMIT');

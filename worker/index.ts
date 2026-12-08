@@ -27,6 +27,11 @@ interface Env {
 const BLOB_CHUNK_BYTES = 1_000_000;
 /** A one-time v1 → v2 migration runs in slices that fit comfortably inside one invocation. */
 const MIGRATION_SLICE_MS = 20_000;
+// Durable Objects freeze Date.now() during synchronous work, so each slice is also bounded by rows and characters
+// (about 5-10 s of CPU on the measured fixture), well inside the 30 s blockConcurrencyWhile and CPU limits.
+const MIGRATION_SLICE_BATCHES = 60;
+const MIGRATION_SLICE_CHARS = 40_000_000;
+const migrateSlice = (sql: SqlDriver) => migrateLegacyRecords(sql, MIGRATION_SLICE_MS, 400, MIGRATION_SLICE_BATCHES, MIGRATION_SLICE_CHARS);
 
 class DurableObjectBlobs implements BlobStorage {
   constructor(private readonly storage: DurableObjectStorage) {}
@@ -111,12 +116,14 @@ export class WorkspaceDO extends DurableObject<Env> {
           if (legacy) this.sql.transaction(() => { importDatabase(this.sql, legacy); setMeta(this.sql, 'schema_version', String(SCHEMA_VERSION)); });
         }
         if (state === 'legacy') {
-          // Point-in-time recovery handle for the state just before the one-time migration (kept 30 days by Cloudflare).
-          if (!getMeta(this.sql, 'pre_migration_bookmark')) {
+          // Point-in-time recovery handle for the state just before the one-time migration, or before work done on a
+          // rolled-back release is copied in (Cloudflare keeps 30 days).
+          const key = Number(getMeta(this.sql, 'schema_version') ?? 0) >= SCHEMA_VERSION ? 'pre_reconcile_bookmark' : 'pre_migration_bookmark';
+          if (key === 'pre_reconcile_bookmark' || !getMeta(this.sql, key)) {
             const bookmark = await ctx.storage.getCurrentBookmark().catch(() => '');
-            if (bookmark) setMeta(this.sql, 'pre_migration_bookmark', bookmark);
+            if (bookmark) setMeta(this.sql, key, bookmark);
           }
-          if (!migrateLegacyRecords(this.sql, MIGRATION_SLICE_MS)) { this.migrating = true; return; }
+          if (!migrateSlice(this.sql)) { this.migrating = true; return; }
         }
         await this.boot();
       } catch (error) {
@@ -213,7 +220,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (this.bootError) return unavailable({ error: '工作区暂时无法启动，数据未改动，请稍后重试或回滚版本。', bootFailed: true }, 30);
     if (this.migrating) {
       await this.ctx.blockConcurrencyWhile(async () => {
-        if (this.migrating && migrateLegacyRecords(this.sql, MIGRATION_SLICE_MS)) { this.migrating = false; await this.boot(); }
+        if (this.migrating && migrateSlice(this.sql)) { this.migrating = false; await this.boot(); }
       });
       if (this.migrating) return unavailable({ error: '正在升级工作区数据，请稍候…', migrating: true });
     }

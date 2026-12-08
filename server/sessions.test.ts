@@ -66,7 +66,7 @@ test('pre-v2 cookies keep installed devices signed in once, are exchanged for a 
 test('login guessing is limited for the whole workspace, across addresses and restarts', async () => {
   const sql = memorySql();
   const { app } = appFor(sql, () => 'a long access code');
-  for (let i = 0; i < 10; i++) assert.equal((await login(app, 'wrong-' + i, '198.51.100.' + i)).status, 401);
+  for (let i = 0; i < 30; i++) assert.equal((await login(app, 'wrong-' + i, '198.51.100.' + i)).status, 401);
   assert.equal((await login(app, 'a long access code', '192.0.2.77')).status, 429, 'rotating addresses does not reset the budget');
   const restarted = appFor(sql, () => 'a long access code').app;
   assert.equal((await login(restarted, 'a long access code', '192.0.2.78')).status, 429, 'a restart does not reset it either');

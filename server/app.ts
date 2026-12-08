@@ -138,7 +138,9 @@ function legacySessionToken(code: string): string {
   return crypto.createHmac('sha256', code).update('mynotion-session-v1').digest('hex');
 }
 
-const LOGIN_FAILURE_LIMIT = 10;
+// High enough that the owner mistyping never locks themselves out; with rotating addresses an attacker still gets
+// at most ~2,900 guesses a day, which a long access code makes useless.
+const LOGIN_FAILURE_LIMIT = 30;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 
 /**

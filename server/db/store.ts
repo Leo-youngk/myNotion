@@ -38,7 +38,7 @@ import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { memorySql, type SqlDriver, type SqlRow } from './sql';
 import {
-  MESSAGE_ORDER, SCHEMA_VERSION, bigramTokens, deleteBlock, dropLarge, ensureSchema, getMeta, hasBigramIndex, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
+  MESSAGE_ORDER, SCHEMA_VERSION, bigramTokens, deleteBlock, deleteRun, readBlockDoc, readRunDoc, readToolOperationDoc, dropLarge, ensureSchema, getMeta, hasBigramIndex, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
   readMessageDoc, readRevisionDoc, setMeta, storageState, writeAgent, writeAppliedOp, writeAttachment, writeBlock, writeChange,
   writeCheckpoint, writeMessage, writePage, writeRevision, writeRun, writeSetting, writeThread, writeToolOperation,
   type AppliedOp, type SettingField,
@@ -176,7 +176,6 @@ export class WorkspaceStore {
   // Per-transaction bookkeeping.
   private touched = new Map<string, { kind: Tracked; id: string; before: string | null }>();
   private touchedSettings = new Set<string>();
-  private wrote = false;
   private searchResults = new VersionCache<{ titleMatches: SearchResultItem[]; contentMatches: SearchResultItem[] }>(32);
   private fieldVersions = new Map<WorkspaceField, number>();
 
@@ -199,7 +198,6 @@ export class WorkspaceStore {
       setMeta(this.sql, 'schema_version', String(SCHEMA_VERSION));
     }
     this.sql.transaction(() => { this.ensureBuiltInAgents(); });
-    this.wrote = false;
   }
 
   private ensureBuiltInAgents(): boolean {
@@ -259,14 +257,15 @@ export class WorkspaceStore {
         return result;
       });
     } catch (error) {
-      if (this.wrote) this.dropCaches();
+      // The transaction rolled back. In-memory caches may already reflect part of it (some paths update a cache before
+      // their first write), so rebuild them from storage; domain errors thrown before any change pay only a reload.
+      this.dropCaches();
       throw error;
     } finally {
       this.depth = 0;
       this.eventContext = { source: 'user' };
       this.touched.clear();
       this.touchedSettings.clear();
-      this.wrote = false;
     }
   }
 
@@ -281,7 +280,6 @@ export class WorkspaceStore {
 
   private bump(field: WorkspaceField): void {
     this.fieldVersions.set(field, (this.fieldVersions.get(field) ?? 0) + 1);
-    this.wrote = true;
   }
 
   private track(kind: Tracked, id: string, current: unknown): void {
@@ -478,7 +476,7 @@ export class WorkspaceStore {
   }
 
   private runList(): AiRunSnapshot[] {
-    if (!this.runs) this.runs = this.sql.all('SELECT doc FROM ai_runs ORDER BY run_id').map((row) => JSON.parse(String(row.doc)) as AiRunSnapshot);
+    if (!this.runs) this.runs = this.sql.all('SELECT run_id, doc FROM ai_runs ORDER BY run_id').map((row) => readRunDoc(this.sql, row));
     return this.runs;
   }
 
@@ -654,13 +652,13 @@ export class WorkspaceStore {
   listActivePages(): Page[] {
     return [...this.pageMap().values()]
       .filter((p) => !p.deletedAt)
-      .sort((a, b) => a.orderKey - b.orderKey || a.createdAt.localeCompare(b.createdAt));
+      .sort((a, b) => a.orderKey - b.orderKey || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   }
 
   listTrashedPages(): Page[] {
     return [...this.pageMap().values()]
       .filter((p) => !!p.deletedAt)
-      .sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''));
+      .sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || '') || a.id.localeCompare(b.id));
   }
 
   getPage(pageId: string): PageWithBlocks | null {
@@ -668,7 +666,7 @@ export class WorkspaceStore {
     const page = pages.get(pageId);
     if (!page) return null;
     const { blocks } = readBlocks(this.sql, pageId);
-    const children = [...pages.values()].filter((p) => p.parentId === pageId && !p.deletedAt).sort((a, b) => a.orderKey - b.orderKey);
+    const children = [...pages.values()].filter((p) => p.parentId === pageId && !p.deletedAt).sort((a, b) => a.orderKey - b.orderKey || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
     const backlinks: { pageId: string; title: string; icon: string | null }[] = [];
     for (const row of this.sql.all('SELECT DISTINCT source_page_id FROM links WHERE target_page_id=? ORDER BY source_page_id', pageId)) {
       const linked = pages.get(String(row.source_page_id));
@@ -1035,8 +1033,8 @@ export class WorkspaceStore {
       this.savePage({ ...child, parentId, revision: child.revision + 1, updatedAt: now });
     }
     const referencing = new Map<string, BlockOperation[]>();
-    for (const row of this.sql.all('SELECT b.page_id AS page_id, b.doc AS doc FROM links l JOIN blocks b ON b.id = l.source_block_id WHERE l.target_page_id=? ORDER BY b.page_id, b.position', pageId)) {
-      const block = JSON.parse(String(row.doc)) as Block;
+    for (const row of this.sql.all('SELECT b.id AS id, b.page_id AS page_id, b.doc AS doc FROM links l JOIN blocks b ON b.id = l.source_block_id WHERE l.target_page_id=? ORDER BY b.page_id, b.position', pageId)) {
+      const block = readBlockDoc(this.sql, row) as Block;
       if (block.pageId === pageId) continue;
       const commands = referencing.get(block.pageId) || [];
       if (block.props.targetPageId === pageId) {
@@ -1051,6 +1049,7 @@ export class WorkspaceStore {
     this.sql.run('DELETE FROM pages WHERE id=?', pageId);
     pages.delete(pageId);
     this.sql.run('DELETE FROM links WHERE source_page_id=?', pageId);
+    this.sql.run("DELETE FROM overflow WHERE owner IN (SELECT 'blocks:' || id FROM blocks WHERE page_id=?)", pageId);
     this.sql.run('DELETE FROM blocks WHERE page_id=?', pageId);
     this.sql.run("DELETE FROM overflow WHERE owner IN (SELECT 'revisions:' || id FROM revisions WHERE page_id=?)", pageId);
     this.sql.run('DELETE FROM revisions WHERE page_id=?', pageId);
@@ -1093,7 +1092,7 @@ export class WorkspaceStore {
   listThreads(): ChatThread[] {
     return [...this.threadMap().values()]
       .map((thread) => ({ ...thread }))
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
   }
 
   getThread(threadId: string): ChatThreadWithMessages | null {
@@ -1162,7 +1161,8 @@ export class WorkspaceStore {
     this.sql.run('DELETE FROM messages WHERE thread_id=?', threadId);
     this.removeRecent((r) => r.kind === 'thread' && r.targetId === threadId);
     for (const runId of deletedRunIds) {
-      this.sql.run('DELETE FROM ai_runs WHERE run_id=?', runId);
+      deleteRun(this.sql, runId);
+      this.sql.run("DELETE FROM overflow WHERE owner IN (SELECT 'tool_operations:' || id FROM tool_operations WHERE task_id=?)", runId);
       this.sql.run('DELETE FROM tool_operations WHERE task_id=?', runId);
     }
     this.runs = runs.filter((run) => run.threadId !== threadId);
@@ -1371,8 +1371,8 @@ export class WorkspaceStore {
         contentCandidates.push({
           item: { kind: 'page', id: page.id, title: page.title || '无标题', icon: page.icon, matchedInTitle: false, updatedAt: page.updatedAt },
           load: () => {
-            const row = this.sql.all('SELECT doc FROM blocks WHERE id=?', blockId)[0];
-            const block = row ? JSON.parse(String(row.doc)) as Block : null;
+            const row = this.sql.all('SELECT id, doc FROM blocks WHERE id=?', blockId)[0];
+            const block = row ? readBlockDoc(this.sql, row) as Block : null;
             return { blockId, snippet: block ? extractSnippet(extractBlockPlainText(block), query) : '' };
           },
         });
@@ -1449,8 +1449,8 @@ export class WorkspaceStore {
       || message.compactedMessages?.some(readsAttachment));
     const needle = (text: string) => text.length ? text : id;
     const pages = new Set<string>();
-    for (const row of this.sql.all('SELECT page_id, doc FROM blocks WHERE instr(doc, ?) > 0 OR instr(doc, ?) > 0', id, needle(attachment.url || ''))) {
-      if (referencedIn(JSON.parse(String(row.doc)) as Block)) pages.add(String(row.page_id));
+    for (const row of this.sql.all('SELECT id, page_id, doc FROM blocks WHERE instr(doc, ?) > 0 OR instr(doc, ?) > 0 OR doc LIKE \'{"$overflow":%\'', id, needle(attachment.url || ''))) {
+      if (referencedIn(readBlockDoc(this.sql, row) as Block)) pages.add(String(row.page_id));
     }
     const threads = new Set<string>();
     for (const row of this.sql.all('SELECT id, thread_id, doc FROM messages WHERE instr(doc, ?) > 0 OR doc LIKE \'{"$overflow":%\'', id)) {
@@ -1516,7 +1516,7 @@ export class WorkspaceStore {
         .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
       const next = [...terminal.slice(-399), ...active, structuredClone(run)];
       const kept = new Set(next.map((item) => item.runId));
-      for (const prior of previous) if (!kept.has(prior.runId)) this.sql.run('DELETE FROM ai_runs WHERE run_id=?', prior.runId);
+      for (const prior of previous) if (!kept.has(prior.runId)) deleteRun(this.sql, prior.runId);
       writeRun(this.sql, run);
       this.runs = next;
       this.bump('aiRuns');
@@ -1539,13 +1539,14 @@ export class WorkspaceStore {
   }
 
   getToolOperation(id: string): ToolOperationRecord | undefined {
-    const row = this.sql.all('SELECT doc FROM tool_operations WHERE id=?', id)[0];
-    return row ? JSON.parse(String(row.doc)) as ToolOperationRecord : undefined;
+    const row = this.sql.all('SELECT id, doc FROM tool_operations WHERE id=?', id)[0];
+    return row ? readToolOperationDoc(this.sql, row) : undefined;
   }
 
   recordToolOperation(id: string, record: ToolOperationRecord): void {
     this.atomic(() => {
       writeToolOperation(this.sql, id, structuredClone(record));
+      this.sql.run("DELETE FROM overflow WHERE owner IN (SELECT 'tool_operations:' || id FROM tool_operations ORDER BY executed_at DESC LIMIT -1 OFFSET 500)");
       this.sql.run('DELETE FROM tool_operations WHERE id IN (SELECT id FROM tool_operations ORDER BY executed_at DESC LIMIT -1 OFFSET 500)');
       this.bump('toolOperations');
     });
@@ -1553,9 +1554,9 @@ export class WorkspaceStore {
 
   listToolOperations(taskId?: string): ToolOperationRecord[] {
     const rows = taskId === undefined
-      ? this.sql.all('SELECT doc FROM tool_operations ORDER BY executed_at, id')
-      : this.sql.all('SELECT doc FROM tool_operations WHERE task_id=? ORDER BY executed_at, id', taskId);
-    return rows.map((row) => JSON.parse(String(row.doc)) as ToolOperationRecord);
+      ? this.sql.all('SELECT id, doc FROM tool_operations ORDER BY executed_at, id')
+      : this.sql.all('SELECT id, doc FROM tool_operations WHERE task_id=? ORDER BY executed_at, id', taskId);
+    return rows.map((row) => readToolOperationDoc(this.sql, row));
   }
 
   // ---- Login sessions ----
@@ -1656,10 +1657,10 @@ export class WorkspaceStore {
     markdownFiles: { pageId: string; fileName: string; markdown: string }[];
   } {
     const blocksByPage = new Map<string, Block[]>();
-    for (const row of this.sql.all('SELECT page_id, doc FROM blocks ORDER BY page_id, position, rid')) {
+    for (const row of this.sql.all('SELECT id, page_id, doc FROM blocks ORDER BY page_id, position, rid')) {
       const pageId = String(row.page_id);
       const list = blocksByPage.get(pageId) ?? [];
-      list.push({ ...(JSON.parse(String(row.doc)) as Block), orderKey: (list.length + 1) * 1000 });
+      list.push({ ...(readBlockDoc(this.sql, row) as Block), orderKey: (list.length + 1) * 1000 });
       blocksByPage.set(pageId, list);
     }
     const threads = [...this.threadMap().values()].map((thread) => {

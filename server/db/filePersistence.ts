@@ -1,26 +1,34 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkspaceDatabase } from './seed';
 import { nodeSql, openNodeDatabase, type SqlDriver } from './sql';
-import { ensureSchema, importDatabase, setMeta, storageState, SCHEMA_VERSION } from './schema';
+import { ensureSchema, getMeta, importDatabase, setMeta, storageState, SCHEMA_VERSION } from './schema';
 
 /**
  * Node: the workspace lives in `<dataDir>/workspace.sqlite` with the same v2 schema as the Durable Object.
- * A v1 `workspace.json` is imported once and kept beside it as `workspace.json.pre-v2`.
+ * A v1 `workspace.json` is imported and left in place. If it changes later (a rolled-back release kept working on
+ * it), the next start imports it again, after saving the current SQLite state as `workspace.sqlite.<time>.bak`.
  */
 export function openWorkspaceDatabase(dataDir: string): SqlDriver {
   fs.mkdirSync(dataDir, { recursive: true });
-  const sql = nodeSql(openNodeDatabase(path.join(dataDir, 'workspace.sqlite')));
+  const file = path.join(dataDir, 'workspace.sqlite');
+  const sql = nodeSql(openNodeDatabase(file));
   ensureSchema(sql);
   const legacyJson = path.join(dataDir, 'workspace.json');
-  if (storageState(sql) === 'empty' && fs.existsSync(legacyJson)) {
-    const legacy = JSON.parse(fs.readFileSync(legacyJson, 'utf-8')) as WorkspaceDatabase;
-    sql.transaction(() => {
-      importDatabase(sql, legacy);
-      setMeta(sql, 'schema_version', String(SCHEMA_VERSION));
-    });
-    fs.renameSync(legacyJson, legacyJson + '.pre-v2');
-  }
+  if (!fs.existsSync(legacyJson)) return sql;
+  const text = fs.readFileSync(legacyJson, 'utf-8');
+  const hash = crypto.createHash('sha256').update(text).digest('hex');
+  const imported = getMeta(sql, 'imported_json_sha256');
+  const empty = storageState(sql) === 'empty';
+  if (imported === hash || (!empty && !imported)) return sql;
+  if (!empty) sql.run('VACUUM INTO ?', `${file}.${new Date().toISOString().replace(/[:.]/g, '-')}.bak`);
+  const legacy = JSON.parse(text) as WorkspaceDatabase;
+  sql.transaction(() => {
+    importDatabase(sql, legacy);
+    setMeta(sql, 'schema_version', String(SCHEMA_VERSION));
+    setMeta(sql, 'imported_json_sha256', hash);
+  });
   return sql;
 }
 
