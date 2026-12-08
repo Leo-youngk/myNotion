@@ -79,12 +79,16 @@ export const hasBigramIndex = (sql: SqlDriver) => {
 
 const gram = (a: number, b: number) => 'g' + a.toString(36).padStart(4, '0') + b.toString(36).padStart(4, '0');
 
-/** Index tokens for `text`, or the single query token for a two-character query (null when the pair is ASCII-only). */
+/** Index tokens for `text`: one per distinct adjacent pair containing a non-ASCII character. */
 export function bigramTokens(text: string): string[] {
-  const points = Array.from(text, (char) => char.codePointAt(0)!);
-  const tokens = new Set<string>();
-  for (let i = 0; i + 1 < points.length; i++) if (points[i] > 127 || points[i + 1] > 127) tokens.add(gram(points[i], points[i + 1]));
-  return [...tokens];
+  const pairs = new Set<number>();
+  let previous = -1;
+  for (const char of text) {
+    const point = char.codePointAt(0)!;
+    if (previous >= 0 && (previous > 127 || point > 127)) pairs.add(previous * 0x110000 + point);
+    previous = point;
+  }
+  return Array.from(pairs, (pair) => gram(Math.floor(pair / 0x110000), pair % 0x110000));
 }
 
 function indexBigrams(sql: SqlDriver, table: 'blocks' | 'messages', id: string, searchText: string): void {
