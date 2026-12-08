@@ -140,6 +140,7 @@ export const api = {
     }),
 
   logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logoutEverywhere: () => requestJson<{ ok: boolean }>('/api/auth/logout-all', { method: 'POST' }),
   getWorkspaceEvents: (after: number) => requestJson<{ cursor: number; reset: boolean; events: import('../types/workspace').WorkspaceEvent[] }>('/api/workspace/events?after=' + after),
   getBootstrap: () => requestJson<BootstrapPayload>('/api/bootstrap'),
 

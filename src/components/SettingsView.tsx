@@ -578,6 +578,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {showLogout && (
         <SettingsGroup>
           <SettingsRow label="退出登录" tone="destructive" center onClick={() => void onLogout().catch(() => onNotify('退出失败'))} />
+          <SettingsRow label="退出所有设备" tone="destructive" center onClick={() => void api.logoutEverywhere().then(() => onLogout()).catch(() => onNotify('退出失败'))} />
         </SettingsGroup>
       )}
     </SettingsPage>

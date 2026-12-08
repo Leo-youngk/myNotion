@@ -24,7 +24,7 @@ const fixtureModel = `export default { async fetch(request) {
   return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\\n\\ndata: ' + JSON.stringify({ choices: [{ finish_reason: 'stop' }] }) + '\\n\\ndata: [DONE]\\n\\n', { headers: { 'Content-Type': 'text/event-stream' } });
 } };`;
 
-async function boot(root: string) {
+async function boot(root: string, existingCookie?: string) {
   const mf = new Miniflare({
     ...convertV4MiniflareOptions({
       cf: false,
@@ -57,15 +57,24 @@ async function boot(root: string) {
     }
     throw new Error('workspace stayed in migration');
   };
-  const login = await call('/api/auth/login', { code: 'upgrade-access' });
-  assert.equal(login.status, 200, await login.clone().text());
-  cookie = login.headers.get('Set-Cookie')!.split(';')[0];
+  if (existingCookie) {
+    // An installed iPhone keeps the cookie it got from the previous release; it must stay signed in.
+    cookie = existingCookie;
+    const first = await call('/api/bootstrap');
+    assert.equal(first.status, 200, 'a device signed in before the upgrade stays signed in');
+    const exchanged = first.headers.get('Set-Cookie')?.split(';')[0];
+    if (exchanged) cookie = exchanged;
+  } else {
+    const login = await call('/api/auth/login', { code: 'upgrade-access' });
+    assert.equal(login.status, 200, await login.clone().text());
+    cookie = login.headers.get('Set-Cookie')!.split(';')[0];
+  }
   const json = async <T = any>(path: string, body?: unknown, method?: string) => {
     const response = await call(path, body, method);
     assert.ok(response.ok, path + ' -> ' + response.status + ' ' + await response.clone().text());
     return response.json() as Promise<T>;
   };
-  return { mf, call, json };
+  return { mf, call, json, cookie: () => cookie };
 }
 
 const paragraph = (content: string) => ({ type: 'paragraph', content, parentBlockId: null, props: {} });
@@ -95,10 +104,11 @@ try {
     revisions: (await before.json('/api/pages/' + parent.id + '/revisions')).revisions as { newRevision: number }[],
   };
   const cursor = snapshot.bootstrap.eventCursor as number;
+  const previousCookie = before.cookie();
   await before.mf.dispose();
 
-  // ---- this release boots on the same storage ----
-  const after = await boot(currentRoot);
+  // ---- this release boots on the same storage, with the cookie the device already has ----
+  const after = await boot(currentRoot, previousCookie);
   const bootstrap = await after.json('/api/bootstrap');
   const pick = (b: any) => ({
     theme: b.theme,

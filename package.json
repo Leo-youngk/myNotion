@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "node --import tsx server.ts",
-    "start": "node --import tsx server.ts",
+    "start": "vite build && node --import tsx server.ts --production",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

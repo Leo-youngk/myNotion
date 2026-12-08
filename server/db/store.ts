@@ -85,6 +85,9 @@ const AUTOSAVE_GROUP_MS = 5 * 60_000;
 const RECENT_REVISIONS = 40;
 const RETAINED_EVENTS = 5000;
 const DEFAULT_USER_SUMMARY = '编辑页面内容';
+/** A device that has not used its session for this long signs in again. */
+const SESSION_IDLE_MS = 180 * DAY_MS;
+const sessionHash = (token: string) => crypto.createHash('sha256').update('mynotion-session-v2:' + token).digest('hex');
 
 /** Every SQL failure surfaces as a persistence error; domain errors thrown by store logic pass through unchanged. */
 function guarded(sql: SqlDriver): SqlDriver {
@@ -1489,6 +1492,66 @@ export class WorkspaceStore {
       ? this.sql.all('SELECT doc FROM tool_operations ORDER BY executed_at, id')
       : this.sql.all('SELECT doc FROM tool_operations WHERE task_id=? ORDER BY executed_at, id', taskId);
     return rows.map((row) => JSON.parse(String(row.doc)) as ToolOperationRecord);
+  }
+
+  // ---- Login sessions ----
+
+  /** Issues a random session token; only its hash is stored. `codeFingerprint` ties it to the current access code. */
+  createSession(codeFingerprint: string, label: string): string {
+    const token = crypto.randomBytes(32).toString('base64url');
+    const now = new Date().toISOString();
+    this.sql.run('DELETE FROM sessions WHERE last_seen_at < ?', new Date(Date.now() - SESSION_IDLE_MS).toISOString());
+    this.sql.run('INSERT INTO sessions(token_hash, code_fp, created_at, last_seen_at, label) VALUES (?, ?, ?, ?, ?)',
+      sessionHash(token), codeFingerprint, now, now, label.slice(0, 120));
+    return token;
+  }
+
+  /** Valid when the token exists, belongs to the current access code and was used within the idle limit. Renews hourly. */
+  useSession(token: string, codeFingerprint: string): boolean {
+    if (!token) return false;
+    const hash = sessionHash(token);
+    const row = this.sql.all('SELECT code_fp, last_seen_at FROM sessions WHERE token_hash=?', hash)[0];
+    if (!row) return false;
+    const lastSeen = Date.parse(String(row.last_seen_at));
+    if (String(row.code_fp) !== codeFingerprint || !(Date.now() - lastSeen < SESSION_IDLE_MS)) {
+      this.sql.run('DELETE FROM sessions WHERE token_hash=?', hash);
+      return false;
+    }
+    if (Date.now() - lastSeen > 3_600_000) this.sql.run('UPDATE sessions SET last_seen_at=? WHERE token_hash=?', new Date().toISOString(), hash);
+    return true;
+  }
+
+  revokeSession(token: string): void {
+    if (token) this.sql.run('DELETE FROM sessions WHERE token_hash=?', sessionHash(token));
+  }
+
+  /** Signs out every device, and stops accepting cookies issued before per-login sessions existed. */
+  revokeAllSessions(): void {
+    this.sql.transaction(() => {
+      this.sql.run('DELETE FROM sessions');
+      setMeta(this.sql, 'legacy_sessions_revoked', new Date().toISOString());
+    });
+  }
+
+  /**
+   * Cookies from before per-login sessions (an HMAC of the access code, identical on every device and never revocable)
+   * are accepted for a 30-day transition so installed iPhones stay signed in; each is exchanged for a random session.
+   */
+  acceptsLegacySession(): boolean {
+    if (getMeta(this.sql, 'legacy_sessions_revoked')) return false;
+    let since = getMeta(this.sql, 'sessions_since');
+    if (!since) { since = new Date().toISOString(); setMeta(this.sql, 'sessions_since', since); }
+    return Date.now() - Date.parse(since) < 30 * DAY_MS;
+  }
+
+  /** Workspace-wide login failure state; persisted so a Durable Object restart does not reset the backoff. */
+  loginGuard(): { failures: number; since: number; lockedUntil: number } {
+    const raw = getMeta(this.sql, 'login_guard');
+    return raw ? JSON.parse(raw) : { failures: 0, since: 0, lockedUntil: 0 };
+  }
+
+  setLoginGuard(state: { failures: number; since: number; lockedUntil: number }): void {
+    setMeta(this.sql, 'login_guard', JSON.stringify(state));
   }
 
   // ---- Import / Export ----

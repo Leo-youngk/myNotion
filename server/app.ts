@@ -133,8 +133,19 @@ function mergeReceipts(msgReceipts: ToolReceipt[] | undefined, runReceipts: Tool
   return order.map((id) => byOp.get(id)!);
 }
 
-function sessionToken(code: string): string {
+/** The pre-v2 cookie: an HMAC of the access code, the same on every device. Only accepted during the transition. */
+function legacySessionToken(code: string): string {
   return crypto.createHmac('sha256', code).update('mynotion-session-v1').digest('hex');
+}
+
+const LOGIN_FAILURE_LIMIT = 10;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+
+function isLoopbackOrAllowedHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost')) return true;
+  const allowed = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.MYNOTION_ALLOWED_HOSTS;
+  return Boolean(allowed && allowed.split(',').map((item) => item.trim().toLowerCase()).includes(host));
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -204,13 +215,17 @@ export function createApiApp(deps: AppDeps): Hono {
   app.use('/api/*', async (c, next) => {
     const started = performance.now();
     c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-MyNotion-Release', '2.5.0');
-    c.header('X-MyNotion-Backend', '20261204.4');
+    c.header('X-MyNotion-Backend', '20261208.1');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
       return c.json({ error: '请求来源无效' }, 403);
     }
     if (deps.requireAuthentication && !deps.accessCode()) return c.json({ error: '工作区尚未配置访问认证', authRequired: true }, 503);
+    // Without an access code (local Node use) only loopback hosts may call the API, so a DNS-rebinding page
+    // cannot read or change the workspace through the user's browser.
+    if (!deps.accessCode() && !isLoopbackOrAllowedHost(new URL(c.req.url).hostname)) return c.json({ error: '仅允许本机访问；请设置 ACCESS_CODE 后再从其他地址访问' }, 403);
     await next();
     c.header('Server-Timing', `app;dur=${Math.max(0, performance.now() - started).toFixed(1)}`);
   });
@@ -222,33 +237,64 @@ export function createApiApp(deps: AppDeps): Hono {
   });
 
   // ---- Auth ----
-  app.get('/api/auth/status', (c) => {
-    const code = deps.accessCode();
-    const cookie = getCookie(c, SESSION_COOKIE) || '';
-    return c.json({ required: Boolean(code), authenticated: !code || safeEqual(cookie, sessionToken(code)) });
-  });
-
-  app.post('/api/auth/login', async (c) => {
-    const code = deps.accessCode();
-    if (!code) return c.json({ ok: true });
-    if (rateLimited(loginAttempts, clientIp(c), 8)) {
-      return c.json({ error: '尝试次数过多，请一分钟后再试' }, 429);
-    }
-    const body = (await c.req.json().catch(() => ({}))) as { code?: string };
-    if (typeof body.code !== 'string' || !safeEqual(body.code.trim(), code)) {
-      return c.json({ error: '访问码不正确' }, 401);
-    }
-    setCookie(c, SESSION_COOKIE, sessionToken(code), {
+  // Each login gets a random session token (stored hashed, revocable, tied to the current access code).
+  const codeFingerprint = (code: string) => crypto.createHmac('sha256', code).update('mynotion-code-fingerprint-v1').digest('hex').slice(0, 32);
+  const issueSession = (c: Context, code: string, label: string) => {
+    setCookie(c, SESSION_COOKIE, store.createSession(codeFingerprint(code), label), {
       httpOnly: true,
       secure: new URL(c.req.url).protocol === 'https:',
       sameSite: 'Lax',
       path: '/',
       maxAge: 60 * 60 * 24 * 365,
     });
+  };
+  /** True when the request carries a valid session; an accepted pre-v2 cookie is exchanged for a random session. */
+  const authenticated = (c: Context, code: string): boolean => {
+    const cookie = getCookie(c, SESSION_COOKIE) || '';
+    if (store.useSession(cookie, codeFingerprint(code))) return true;
+    if (cookie && safeEqual(cookie, legacySessionToken(code)) && store.acceptsLegacySession()) {
+      issueSession(c, code, 'upgraded');
+      return true;
+    }
+    return false;
+  };
+
+  app.get('/api/auth/status', (c) => {
+    const code = deps.accessCode();
+    return c.json({ required: Boolean(code), authenticated: !code || authenticated(c, code) });
+  });
+
+  app.post('/api/auth/login', async (c) => {
+    const code = deps.accessCode();
+    if (!code) return c.json({ ok: true });
+    // Two limits: per address, and one for the whole workspace that survives restarts (addresses are cheap to rotate).
+    const now = Date.now();
+    const guard = store.loginGuard();
+    if (guard.lockedUntil > now) return c.json({ error: `尝试次数过多，请 ${Math.ceil((guard.lockedUntil - now) / 60_000)} 分钟后再试` }, 429);
+    if (rateLimited(loginAttempts, clientIp(c), 8)) {
+      return c.json({ error: '尝试次数过多，请一分钟后再试' }, 429);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { code?: string };
+    if (typeof body.code !== 'string' || !safeEqual(body.code.trim(), code)) {
+      const failures = now - guard.since > LOGIN_WINDOW_MS ? 1 : guard.failures + 1;
+      store.setLoginGuard({ failures, since: failures === 1 ? now : guard.since, lockedUntil: failures >= LOGIN_FAILURE_LIMIT ? now + LOGIN_WINDOW_MS : 0 });
+      return c.json({ error: '访问码不正确' }, 401);
+    }
+    if (guard.failures) store.setLoginGuard({ failures: 0, since: 0, lockedUntil: 0 });
+    issueSession(c, code, (c.req.header('User-Agent') || 'device').slice(0, 120));
     return c.json({ ok: true });
   });
 
   app.post('/api/auth/logout', (c) => {
+    store.revokeSession(getCookie(c, SESSION_COOKIE) || '');
+    deleteCookie(c, SESSION_COOKIE, { path: '/' });
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout-all', (c) => {
+    const code = deps.accessCode();
+    if (code && !authenticated(c, code)) return c.json({ error: '需要访问码', authRequired: true }, 401);
+    store.revokeAllSessions();
     deleteCookie(c, SESSION_COOKIE, { path: '/' });
     return c.json({ ok: true });
   });
@@ -256,8 +302,7 @@ export function createApiApp(deps: AppDeps): Hono {
   app.use('/api/*', async (c, next) => {
     const code = deps.accessCode();
     if (!code || c.req.path.startsWith('/api/auth/')) return next();
-    const cookie = getCookie(c, SESSION_COOKIE) || '';
-    if (!safeEqual(cookie, sessionToken(code))) {
+    if (!authenticated(c, code)) {
       return c.json({ error: '需要访问码', authRequired: true }, 401);
     }
     return next();

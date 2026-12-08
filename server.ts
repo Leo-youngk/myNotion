@@ -1,6 +1,7 @@
 import { parseAttachment } from './server/files/parse';
 import 'dotenv/config';
 import http from 'node:http';
+import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { getRequestListener } from '@hono/node-server';
@@ -40,6 +41,24 @@ const scheduleWork = async () => {
 };
 const api = createApiApp({ store, orchestrator, blobs, providers, attachments, accessCode, scheduleWork });
 void scheduleWork();
+if ((accessCode()?.length ?? Infinity) < 10) console.warn('ACCESS_CODE is shorter than 10 characters; anyone who can reach this server can guess it faster. Use a long random code.');
+
+/** Minimal reader for Cloudflare's `_headers` format: path patterns (`*` wildcard) followed by indented `Name: value`. */
+function parseHeaderRules(file: string): { matches: (path: string) => boolean; headers: [string, string][] }[] {
+  if (!fs.existsSync(file)) return [];
+  const rules: { matches: (path: string) => boolean; headers: [string, string][] }[] = [];
+  for (const line of fs.readFileSync(file, 'utf-8').split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    if (!/^\s/.test(line)) {
+      const pattern = new RegExp('^' + line.trim().split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+      rules.push({ matches: (value) => pattern.test(value), headers: [] });
+    } else if (rules.length) {
+      const index = line.indexOf(':');
+      if (index > 0) rules[rules.length - 1].headers.push([line.slice(0, index).trim(), line.slice(index + 1).trim()]);
+    }
+  }
+  return rules;
+}
 
 async function bootstrapServer() {
   const app = express();
@@ -56,8 +75,13 @@ async function bootstrapServer() {
     next();
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !process.argv.includes('--production')) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
+    // The dev server must never serve workspace data or secrets that live in the project directory.
+    app.use((req, res, next) => {
+      if (/^\/(\.data|\.env|\.git)(\/|$)/i.test(decodeURIComponent(req.path))) { res.status(404).end(); return; }
+      next();
+    });
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -65,12 +89,19 @@ async function bootstrapServer() {
         hmr: !disableHmr,
         ws: { server: httpServer },
         watch: disableHmr ? null : {},
+        fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.data/**'] },
       },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    // Same browser hardening as Cloudflare (public/_headers is copied into dist/).
+    const headerRules = parseHeaderRules(path.join(distDir, '_headers'));
+    app.use((req, res, next) => {
+      for (const rule of headerRules) if (rule.matches(req.path)) for (const [name, value] of rule.headers) res.setHeader(name, value);
+      next();
+    });
     app.use('/assets', express.static(path.join(distDir, 'assets'), { maxAge: '1y', immutable: true }));
     app.use(express.static(distDir, { etag: true, index: false }));
     app.get('*', (_req, res) => {

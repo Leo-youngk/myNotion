@@ -38,6 +38,8 @@ const DDL = [
   'CREATE INDEX IF NOT EXISTS applied_ops_by_age ON applied_ops(created_at)',
   'CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, type TEXT NOT NULL, entity_id TEXT NOT NULL, source TEXT NOT NULL, operation_id TEXT)',
   'CREATE TABLE IF NOT EXISTS overflow(owner TEXT NOT NULL, part INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(owner, part)) WITHOUT ROWID',
+  // Login sessions: random tokens stored as hashes. Not workspace data, so backups never include or replace them.
+  'CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, code_fp TEXT NOT NULL, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, label TEXT NOT NULL) WITHOUT ROWID',
 ];
 
 // External-content trigram indexes: substring search for queries of 3+ characters without a second copy of text.
