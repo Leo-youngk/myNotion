@@ -38,7 +38,7 @@ import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { memorySql, type SqlDriver, type SqlRow } from './sql';
 import {
-  MESSAGE_ORDER, SCHEMA_VERSION, deleteBlock, dropLarge, ensureSchema, getMeta, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
+  MESSAGE_ORDER, SCHEMA_VERSION, bigramTokens, deleteBlock, dropLarge, ensureSchema, getMeta, hasBigramIndex, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
   readMessageDoc, readRevisionDoc, setMeta, storageState, writeAgent, writeAppliedOp, writeAttachment, writeBlock, writeChange,
   writeCheckpoint, writeMessage, writePage, writeRevision, writeRun, writeSetting, writeThread, writeToolOperation,
   type AppliedOp, type SettingField,
@@ -83,7 +83,8 @@ const DAY_MS = 86_400_000;
 const AUTOSAVE_GROUP_MS = 5 * 60_000;
 /** History keeps at least the latest checkpoints per page, then one per day for 30 days, then one per month. */
 const RECENT_REVISIONS = 40;
-const RETAINED_EVENTS = 5000;
+/** Change rows are ~60 bytes; 50,000 keep days of heavy editing replayable before a client needs a full bootstrap. */
+const RETAINED_EVENTS = 50_000;
 const DEFAULT_USER_SUMMARY = '编辑页面内容';
 /** A device that has not used its session for this long signs in again. */
 const SESSION_IDLE_MS = 180 * DAY_MS;
@@ -347,8 +348,16 @@ export class WorkspaceStore {
     const oldest = Number(this.sql.all('SELECT MIN(seq) AS n FROM changes')[0]?.n ?? cursor + 1);
     const reset = after > cursor || after < oldest - 1;
     if (reset || after === cursor) return { cursor, reset, events: [] };
-    const events: WorkspaceEvent[] = [];
+    // Events carry current state, so only the last change per entity (and source) matters to a client catching up.
+    // A device that was away for days gets one event per changed entity instead of one per keystroke burst.
+    const latest = new Map<string, SqlRow>();
     for (const row of this.sql.all("SELECT seq, type, entity_id, source, operation_id FROM changes WHERE seq > ? AND type <> 'marker' ORDER BY seq", after)) {
+      const key = String(row.type).split('.')[0] + ':' + row.entity_id + ':' + row.source;
+      latest.delete(key);
+      latest.set(key, row);
+    }
+    const events: WorkspaceEvent[] = [];
+    for (const row of latest.values()) {
       const event = this.hydrateEvent(row);
       if (event) events.push(event);
     }
@@ -1288,28 +1297,61 @@ export class WorkspaceStore {
   }
 
   /**
-   * Rows whose normalized text contains `normalized`. Trigram FTS narrows candidates for 3+ character queries;
-   * `instr` keeps exact substring semantics for every query (and is the whole search on engines without FTS5).
+   * Candidate rows from an index when the query is selective; null when no index applies or the term is so common
+   * that recency-ordered probing (which stops after `limit` hits) is cheaper. Every row is verified with `instr`,
+   * so results are exact either way.
    */
-  private textMatches(table: 'blocks' | 'messages', owner: 'page_id' | 'thread_id', order: 'position' | 'created_at', normalized: string): SqlRow[] {
-    if (this.fts && [...normalized].length >= 3) {
-      return this.sql.all(`SELECT t.${owner} AS owner, t.id AS id, t.${order} AS ord, t.rid AS rid FROM ${table}_fts f JOIN ${table} t ON t.rid = f.rowid WHERE ${table}_fts MATCH ? AND instr(t.search_text, ?) > 0`,
+  private indexedMatches(table: 'blocks' | 'messages', owner: 'page_id' | 'thread_id', normalized: string): SqlRow[] | null {
+    const cap = 2000;
+    const order = table === 'blocks' ? 't.position AS ord, 0 AS ord2' : "t.created_at AS ord, CASE t.role WHEN 'assistant' THEN 1 ELSE 0 END AS ord2";
+    const length = [...normalized].length;
+    let rows: SqlRow[] | null = null;
+    if (this.fts && length >= 3) {
+      rows = this.sql.all(`SELECT t.${owner} AS owner, t.id AS id, ${order}, t.rid AS rid FROM ${table}_fts f JOIN ${table} t ON t.rid = f.rowid WHERE ${table}_fts MATCH ? AND instr(t.search_text, ?) > 0 LIMIT ${cap + 1}`,
         '"' + normalized.replace(/"/g, '""') + '"', normalized);
+    } else {
+      const [token] = length === 2 ? bigramTokens(normalized) : [];
+      if (token && hasBigramIndex(this.sql)) {
+        rows = this.sql.all(`SELECT t.${owner} AS owner, t.id AS id, ${order}, t.rid AS rid FROM ${table}_bigram g JOIN ${table} t ON t.rid = g.rowid WHERE ${table}_bigram MATCH ? AND instr(t.search_text, ?) > 0 LIMIT ${cap + 1}`,
+          token, normalized);
+      }
     }
-    return this.sql.all(`SELECT ${owner} AS owner, id, ${order} AS ord, rid FROM ${table} WHERE instr(search_text, ?) > 0`, normalized);
+    return rows && rows.length <= cap ? rows : null;
   }
 
-  /** First match per owner in document order: (position or time, then insertion). */
+  /** First match per owner in document order: (position or time, question before answer, then insertion). */
   private firstMatchPerOwner(rows: SqlRow[]): Map<string, string> {
-    const best = new Map<string, { ord: number | string; rid: number; id: string }>();
+    const best = new Map<string, { ord: number | string; ord2: number; rid: number; id: string }>();
     for (const row of rows) {
       const owner = String(row.owner);
       const ord = typeof row.ord === 'number' ? row.ord : String(row.ord);
+      const ord2 = Number(row.ord2);
       const rid = Number(row.rid);
       const prior = best.get(owner);
-      if (!prior || ord < prior.ord || (ord === prior.ord && rid < prior.rid)) best.set(owner, { ord, rid, id: String(row.id) });
+      if (!prior || ord < prior.ord || (ord === prior.ord && (ord2 < prior.ord2 || (ord2 === prior.ord2 && rid < prior.rid)))) best.set(owner, { ord, ord2, rid, id: String(row.id) });
     }
     return new Map([...best].map(([owner, { id }]) => [owner, id]));
+  }
+
+  /**
+   * Content matches are ranked by the owner's recency, so the top `limit` owners can be found by probing owners from
+   * newest to oldest and stopping early; an index answers selective queries directly.
+   */
+  private topContentMatches<T extends { id: string; updatedAt: string }>(owners: T[], table: 'blocks' | 'messages', normalized: string, limit: number): { owner: T; matchId: string }[] {
+    const ranked = owners.map((owner, index) => ({ owner, index })).sort((a, b) => b.owner.updatedAt.localeCompare(a.owner.updatedAt) || a.index - b.index);
+    const found: { owner: T; matchId: string }[] = [];
+    if (!limit) return found;
+    const indexed = this.indexedMatches(table, table === 'blocks' ? 'page_id' : 'thread_id', normalized);
+    const first = indexed ? this.firstMatchPerOwner(indexed) : null;
+    const probe = table === 'blocks'
+      ? 'SELECT id FROM blocks WHERE page_id=? AND instr(search_text, ?) > 0 ORDER BY position, rid LIMIT 1'
+      : 'SELECT id FROM messages WHERE thread_id=? AND instr(search_text, ?) > 0 ORDER BY ' + MESSAGE_ORDER + ' LIMIT 1';
+    for (const { owner } of ranked) {
+      const matchId = first ? first.get(owner.id) : this.sql.all(probe, owner.id, normalized)[0]?.id;
+      if (matchId !== undefined && matchId !== null) found.push({ owner, matchId: String(matchId) });
+      if (found.length >= limit) break;
+    }
+    return found;
   }
 
   private computeSearch(query: string, kinds: ('page' | 'thread')[], limit: number) {
@@ -1319,40 +1361,36 @@ export class WorkspaceStore {
     const contentCandidates: { item: Omit<SearchResultItem, 'snippet' | 'blockId'>; load: () => { snippet: string; blockId?: string } }[] = [];
 
     if (kinds.includes('page')) {
-      const bodyMatches = this.firstMatchPerOwner(this.textMatches('blocks', 'page_id', 'position', normQ));
-      for (const page of this.listActivePages()) {
+      const active = this.listActivePages();
+      for (const page of active) {
         if (this.normalizedTitle(page.id, page.title).includes(normQ)) {
           titleMatches.push({ kind: 'page', id: page.id, title: page.title || '无标题', icon: page.icon, matchedInTitle: true, updatedAt: page.updatedAt });
         }
-        const blockId = bodyMatches.get(page.id);
-        if (blockId) {
-          contentCandidates.push({
-            item: { kind: 'page', id: page.id, title: page.title || '无标题', icon: page.icon, matchedInTitle: false, updatedAt: page.updatedAt },
-            load: () => {
-              const row = this.sql.all('SELECT doc FROM blocks WHERE id=?', blockId)[0];
-              const block = row ? JSON.parse(String(row.doc)) as Block : null;
-              return { blockId, snippet: block ? extractSnippet(extractBlockPlainText(block), query) : '' };
-            },
-          });
-        }
+      }
+      for (const { owner: page, matchId: blockId } of this.topContentMatches(active, 'blocks', normQ, limit)) {
+        contentCandidates.push({
+          item: { kind: 'page', id: page.id, title: page.title || '无标题', icon: page.icon, matchedInTitle: false, updatedAt: page.updatedAt },
+          load: () => {
+            const row = this.sql.all('SELECT doc FROM blocks WHERE id=?', blockId)[0];
+            const block = row ? JSON.parse(String(row.doc)) as Block : null;
+            return { blockId, snippet: block ? extractSnippet(extractBlockPlainText(block), query) : '' };
+          },
+        });
       }
     }
 
     if (kinds.includes('thread')) {
-      let bodyMatches: Map<string, string> | null = null;
+      const untitled: ChatThread[] = [];
       for (const thread of this.listThreads()) {
         if (normalizeSearchText(thread.title).includes(normQ)) {
           titleMatches.push({ kind: 'thread', id: thread.id, title: thread.title, icon: null, matchedInTitle: true, updatedAt: thread.updatedAt });
-          continue;
-        }
-        bodyMatches ??= this.firstMatchPerOwner(this.textMatches('messages', 'thread_id', 'created_at', normQ));
-        const messageId = bodyMatches.get(thread.id);
-        if (messageId) {
-          contentCandidates.push({
-            item: { kind: 'thread', id: thread.id, title: thread.title, icon: null, matchedInTitle: false, updatedAt: thread.updatedAt },
-            load: () => ({ snippet: extractSnippet(this.getMessage(messageId)?.content ?? '', query) }),
-          });
-        }
+        } else untitled.push(thread);
+      }
+      for (const { owner: thread, matchId: messageId } of this.topContentMatches(untitled, 'messages', normQ, limit)) {
+        contentCandidates.push({
+          item: { kind: 'thread', id: thread.id, title: thread.title, icon: null, matchedInTitle: false, updatedAt: thread.updatedAt },
+          load: () => ({ snippet: extractSnippet(this.getMessage(messageId)?.content ?? '', query) }),
+        });
       }
     }
 

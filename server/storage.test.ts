@@ -218,13 +218,48 @@ function referenceSearch(store: WorkspaceStore, query: string, limit = 30) {
 test('indexed search returns exactly what the full-scan algorithm returns (1-, 2- and 3+-character queries, CJK, case, width)', () => {
   const alphabet = ['知', '识', '識', '管', '理', 'A', 'a', 'Ａ', 'b', ' ', '"', '笔', '記', '记', '😀'];
   const text = fc.array(fc.constantFrom(...alphabet), { maxLength: 12 }).map((chars) => chars.join(''));
-  fc.assert(fc.property(fc.array(text, { minLength: 1, maxLength: 8 }), fc.array(text, { maxLength: 6 }), text, (blocks, messages, query) => {
+  fc.assert(fc.property(fc.array(text, { minLength: 1, maxLength: 8 }), fc.array(text, { maxLength: 6 }), text, fc.array(text, { maxLength: 3 }), (blocks, messages, query, edits) => {
     const store = new WorkspaceStore();
-    blocks.forEach((content, index) => store.createPage({ title: index % 3 ? 't' + index : content, blocks: [paragraph(content), paragraph(blocks[(index + 1) % blocks.length])] }));
+    const pages = blocks.map((content, index) => store.createPage({ title: index % 3 ? 't' + index : content, blocks: [paragraph(content), paragraph(blocks[(index + 1) % blocks.length])] }));
     const thread = store.createThread({ title: '对话', modelRef: 'x:y', agentId: 'agent-personal', scope });
-    for (const content of messages) store.addMessage({ threadId: thread.id, role: 'user', content, status: 'complete' });
+    const sent = messages.map((content) => store.addMessage({ threadId: thread.id, role: 'user', content, status: 'complete' }));
+    // Edits, deletions and message rewrites must keep every index in step with the text.
+    edits.forEach((content, index) => {
+      const page = store.getPage(pages[index % pages.length].id)!;
+      store.applyPageOps(page.id, { operations: [{ type: 'update', blockId: page.blocks[0].id, content }] });
+      if (sent[index]) store.updateMessage(sent[index].id, { content: content + '续' });
+    });
+    if (pages.length > 2) { store.trashPage(pages[1].id); store.permanentlyDeletePage(pages[1].id); }
     assert.deepEqual(store.searchWorkspace(query), referenceSearch(store, query));
   }), { ...options, numRuns: Math.min(options.numRuns, 120) });
+});
+
+test('two-character CJK queries use the bigram index instead of scanning every block and message', () => {
+  const storage = recordingStorage();
+  const store = new WorkspaceStore(storage.sql);
+  const page = store.createPage({ title: 'p', blocks: [paragraph('今天整理笔记'), paragraph('architecture notes')] });
+  const thread = store.createThread({ title: 't', modelRef: 'x:y', agentId: 'agent-personal', scope });
+  store.addMessage({ threadId: thread.id, role: 'assistant', content: '笔记已经整理好', status: 'complete' });
+  storage.statements.length = 0;
+  const result = store.searchWorkspace('笔记');
+  assert.equal(result.contentMatches.find((item) => item.kind === 'page')?.id, page.id);
+  assert.equal(result.contentMatches.find((item) => item.kind === 'thread')?.id, thread.id);
+  const scans = storage.statements.filter(({ query }) => /FROM (blocks|messages) WHERE instr/.test(query));
+  assert.deepEqual(scans.map((item) => item.query), [], 'no full scan for a two-character CJK query');
+  storage.close();
+});
+
+test('a client catching up gets one event per changed entity and source, with current state', () => {
+  const store = new WorkspaceStore();
+  const cursor = store.eventCursor();
+  let page = store.createPage({ title: '草稿' });
+  for (let i = 0; i < 30; i++) page = store.applyPageOps(page.id, { baseRevision: page.revision, operations: [{ type: 'update', blockId: page.blocks[0].id, content: 'v' + i }] }).page;
+  store.applyPageOps(page.id, { baseRevision: page.revision, actor: 'ai', operations: [{ type: 'update', blockId: page.blocks[0].id, content: 'AI' }] });
+  const { events } = store.eventsSince(cursor);
+  const pageEvents = events.filter((event) => event.entityId === page.id);
+  assert.deepEqual(pageEvents.map((event) => event.source), ['user', 'ai'], 'user and AI changes stay distinguishable');
+  assert.ok(pageEvents.every((event) => 'page' in event && event.page.revision === page.revision + 1), 'events carry the current state');
+  assert.ok(events.length <= 4, `30 saves collapse into a handful of events, got ${events.length}`);
 });
 
 test('history: continuous typing folds into one entry, AI edits and restores stay separate, and AI undo targets survive', () => {
