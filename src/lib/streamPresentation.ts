@@ -61,3 +61,29 @@ export class StreamTextPresenter {
 
   private prune() { while (this.arrivals.length && this.arrivals[0].end <= this.visible) this.arrivals.shift(); }
 }
+
+const FENCE_LINE = /^ {0,3}(?:`{3,}|~{3,})/gm;
+/** A tail above this many characters, or one containing math, re-renders at most every `HEAVY_TAIL_COMMIT_MS`. */
+export const HEAVY_TAIL_CHARS = 1500;
+export const HEAVY_TAIL_COMMIT_MS = 50;
+
+/**
+ * Whether the Markdown block still being written is expensive to re-parse on every frame.
+ * The tail is the open fenced block, or the text after the last blank line. Cheap by design (one
+ * regex pass, no parsing): it runs on every frame of a streaming reply.
+ */
+export function isHeavyStreamTail(text: string): boolean {
+  let tailStart = 0;
+  let fences = 0;
+  let lastFence = -1;
+  FENCE_LINE.lastIndex = 0;
+  for (let match = FENCE_LINE.exec(text); match; match = FENCE_LINE.exec(text)) { fences += 1; lastFence = match.index; }
+  if (fences % 2 === 1) tailStart = lastFence;
+  else {
+    const blank = text.lastIndexOf('\n\n');
+    tailStart = blank < 0 ? 0 : blank + 2;
+    if (lastFence >= tailStart) tailStart = lastFence;
+  }
+  if (text.length - tailStart > HEAVY_TAIL_CHARS) return true;
+  return text.indexOf('$', tailStart) >= 0;
+}

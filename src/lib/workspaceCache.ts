@@ -7,6 +7,7 @@ import type {
   ToolReceipt,
 } from '../types/workspace';
 import { api } from './api';
+import { optimisticSends, type OptimisticSends } from './chatOutbox';
 import { offlineStore } from './offlineStore';
 import { SharedRead } from './sharedRead';
 
@@ -47,18 +48,67 @@ function mergeToolReceipts(
 const copyMessages = (messages: readonly ChatMessage[]) => messages.map(message => message.toolReceipts?.some(r => r.uiCardId)
   ? { ...message, toolReceipts: mergeToolReceipts(undefined, message.toolReceipts) } : message);
 
+/** Structural equality for plain JSON values; a missing key equals an `undefined` value. */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+    return true;
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  for (const key of Object.keys(left)) if (!sameValue(left[key], right[key])) return false;
+  for (const key of Object.keys(right)) if (!(key in left) && right[key] !== undefined) return false;
+  return true;
+}
+
+function mergeOneMessage(prev: ChatMessage, next: ChatMessage, optimistic: Pick<OptimisticSends, 'owns'>): ChatMessage {
+  const prevTerminal = prev.status === 'complete' || prev.status === 'error' || prev.status === 'interrupted';
+  const nextTerminal = next.status === 'complete' || next.status === 'error' || next.status === 'interrupted';
+
+  // Prefer whichever has terminal status; if both streaming or both terminal, prefer richer content/receipts.
+  const content =
+    next.content.length >= prev.content.length || (nextTerminal && !prevTerminal && next.content.length > 0)
+      ? next.content
+      : prev.content;
+  const status = nextTerminal ? next.status : prevTerminal ? prev.status : next.status;
+  return {
+    // The server copy is authoritative for server-owned fields. Spreading `prev` here would make an
+    // optimistic field (e.g. `supersededBy` of a regenerate that never started) impossible to clear.
+    ...next,
+    content,
+    status,
+    toolReceipts: mergeToolReceipts(prev.toolReceipts, next.toolReceipts),
+    usage: next.usage ?? prev.usage,
+    contextInfo: next.contextInfo ?? prev.contextInfo,
+    modelRef: next.modelRef ?? prev.modelRef,
+    error: status === 'complete' ? undefined : (next.error ?? prev.error),
+    supersededBy: next.supersededBy ?? (optimistic.owns(prev.supersededBy) ? prev.supersededBy : undefined),
+  };
+}
+
 /**
- * Pure message reconciliation for stale-while-revalidate chat history:
+ * Pure message reconciliation for stale-while-revalidate chat history. The server list decides which
+ * messages exist:
+ * - A local message the server does not list is dropped, unless it is an optimistic message of a send
+ *   that is still pending or was acknowledged moments ago (see `chatOutbox`). A failed send therefore
+ *   never leaves a ghost prompt or a reply that streams forever.
+ * - For messages on both sides the server copy wins, except that text and receipts never go backwards:
+ *   a stale server read cannot truncate an active or just-finished assistant turn.
  * - Respects thread compaction snapshots directly (including repeated compactions).
- * - Prevents stale cached responses from truncating an active or just-finished assistant turn.
+ * - Reuses the previous message object whenever nothing changed, so memoized rows do not re-render
+ *   (and re-parse their Markdown) after every refresh; returns `local` itself when nothing changed.
  * - Preserves chronological order by `createdAt`.
  */
 export function mergeThreadMessages(
   local: readonly ChatMessage[],
   incoming: readonly ChatMessage[],
+  optimistic: Pick<OptimisticSends, 'owns'> = optimisticSends,
 ): ChatMessage[] {
   if (!local.length) return copyMessages(incoming);
-  if (!incoming.length) return copyMessages(local);
+  if (!incoming.length) return copyMessages(local.filter((message) => optimistic.owns(message.id)));
 
   // If incoming contains a newer compacted summary message that local doesn't have, trust the compacted timeline.
   const incomingCompacted = incoming.find((m) => m.role === 'system' && Array.isArray(m.compactedMessages));
@@ -66,41 +116,37 @@ export function mergeThreadMessages(
     return copyMessages(incoming);
   }
 
-  const byId = new Map<string, ChatMessage>();
-  for (const msg of local) {
-    byId.set(msg.id, msg);
-  }
+  const localById = new Map<string, ChatMessage>();
+  for (const msg of local) localById.set(msg.id, msg);
 
+  const merged: ChatMessage[] = [];
+  const listed = new Set<string>();
   for (const next of incoming) {
-    const prev = byId.get(next.id);
-    if (!prev) {
-      byId.set(next.id, next);
-      continue;
-    }
-
-    const prevTerminal = prev.status === 'complete' || prev.status === 'error' || prev.status === 'interrupted';
-    const nextTerminal = next.status === 'complete' || next.status === 'error' || next.status === 'interrupted';
-
-    // Prefer whichever has terminal status; if both streaming or both terminal, prefer richer content/receipts.
-    const pickContent =
-      next.content.length >= prev.content.length || (nextTerminal && !prevTerminal && next.content.length > 0)
-        ? next.content
-        : prev.content;
-    const pickReceipts = mergeToolReceipts(prev.toolReceipts, next.toolReceipts);
-    const pickStatus = nextTerminal ? next.status : prevTerminal ? prev.status : next.status;
-
-    byId.set(next.id, {
-      ...prev,
-      ...next,
-      content: pickContent,
-      status: pickStatus,
-      toolReceipts: pickReceipts,
-      usage: next.usage ?? prev.usage,
-      error: pickStatus === 'complete' ? undefined : (next.error ?? prev.error),
-    });
+    listed.add(next.id);
+    const prev = localById.get(next.id);
+    if (!prev) { merged.push(next); continue; }
+    const candidate = mergeOneMessage(prev, next, optimistic);
+    merged.push(sameValue(prev, candidate) ? prev : candidate);
   }
+  for (const msg of local) if (!listed.has(msg.id) && optimistic.owns(msg.id)) merged.push(msg);
 
-  return Array.from(byId.values()).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  if (merged.length === local.length && merged.every((message, index) => message === local[index])) return local as ChatMessage[];
+  return merged;
+}
+
+type LatestRun = ChatThreadWithMessages['latestRun'];
+
+/** Which run snapshot a thread record should keep: the newer run, and within a run the later state. */
+function newerRun(existing: LatestRun, incoming: LatestRun): LatestRun {
+  if (!existing || !incoming) return incoming === undefined ? existing : incoming;
+  if (existing.runId === incoming.runId) {
+    const incomingDone = incoming.state !== 'queued' && incoming.state !== 'running';
+    const existingDone = existing.state !== 'queued' && existing.state !== 'running';
+    if (incomingDone !== existingDone) return incomingDone ? incoming : existing;
+    return incoming.seq >= existing.seq ? incoming : existing;
+  }
+  return incoming.startedAt >= existing.startedAt ? incoming : existing;
 }
 
 export function mergeThreadRecord(
@@ -113,10 +159,9 @@ export function mergeThreadRecord(
     ...(incomingNewer ? existing : incoming),
     ...(incomingNewer ? incoming : existing),
     messages: mergeThreadMessages(existing.messages, incoming.messages),
-    latestRun: incoming.latestRun !== undefined ? incoming.latestRun : existing.latestRun,
+    latestRun: newerRun(existing.latestRun, incoming.latestRun),
   };
 }
-
 /**
  * Computes the slice window for progressive rendering of long chat histories.
  * Always keeps the latest `visibleCount` messages immediately mounted.
@@ -321,6 +366,32 @@ class ThreadCache {
     this.fetchedAt.set(thread.id, Date.now());
     void offlineStore.setThread(thread);
     return thread;
+  }
+
+  /**
+   * Removes the optimistic messages of a send that failed for good, and un-hides the reply a failed
+   * regenerate had optimistically superseded. Works on the cached copy of any thread, whether or not
+   * the panel that sent it is still showing it.
+   */
+  discardOptimisticSend(threadId: string, messageIds: readonly string[], supersededMessageId?: string): void {
+    const existing = this.entries.get(threadId);
+    if (!existing) return;
+    const drop = new Set(messageIds.filter(Boolean));
+    let changed = false;
+    const messages: ChatMessage[] = [];
+    for (const message of existing.messages) {
+      if (drop.has(message.id)) { changed = true; continue; }
+      if (message.id === supersededMessageId && message.supersededBy && drop.has(message.supersededBy)) {
+        changed = true;
+        messages.push({ ...message, supersededBy: undefined });
+        continue;
+      }
+      messages.push(message);
+    }
+    if (!changed) return;
+    const record = { ...existing, messages };
+    lruSet(this.entries, threadId, record, MAX_CACHED_THREADS, (evicted) => this.fetchedAt.delete(evicted));
+    void offlineStore.setThread(record);
   }
 
   remove(threadId: string): void {
