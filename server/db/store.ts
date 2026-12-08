@@ -38,7 +38,7 @@ import { VersionCache } from '../cache';
 import { createSeedDatabase, type WorkspaceDatabase } from './seed';
 import { memorySql, type SqlDriver, type SqlRow } from './sql';
 import {
-  MESSAGE_ORDER, SCHEMA_VERSION, deleteBlock, dropLarge, ensureSchema, getMeta, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
+  MESSAGE_ORDER, SCHEMA_VERSION, bigramTokens, deleteBlock, dropLarge, ensureSchema, getMeta, hasBigramIndex, importDatabase, migrateLegacyRecords, readAttachmentText, readBlocks,
   readMessageDoc, readRevisionDoc, setMeta, storageState, writeAgent, writeAppliedOp, writeAttachment, writeBlock, writeChange,
   writeCheckpoint, writeMessage, writePage, writeRevision, writeRun, writeSetting, writeThread, writeToolOperation,
   type AppliedOp, type SettingField,
@@ -83,7 +83,8 @@ const DAY_MS = 86_400_000;
 const AUTOSAVE_GROUP_MS = 5 * 60_000;
 /** History keeps at least the latest checkpoints per page, then one per day for 30 days, then one per month. */
 const RECENT_REVISIONS = 40;
-const RETAINED_EVENTS = 5000;
+/** Change rows are ~60 bytes; 50,000 keep days of heavy editing replayable before a client needs a full bootstrap. */
+const RETAINED_EVENTS = 50_000;
 const DEFAULT_USER_SUMMARY = '编辑页面内容';
 /** A device that has not used its session for this long signs in again. */
 const SESSION_IDLE_MS = 180 * DAY_MS;
@@ -347,8 +348,16 @@ export class WorkspaceStore {
     const oldest = Number(this.sql.all('SELECT MIN(seq) AS n FROM changes')[0]?.n ?? cursor + 1);
     const reset = after > cursor || after < oldest - 1;
     if (reset || after === cursor) return { cursor, reset, events: [] };
-    const events: WorkspaceEvent[] = [];
+    // Events carry current state, so only the last change per entity (and source) matters to a client catching up.
+    // A device that was away for days gets one event per changed entity instead of one per keystroke burst.
+    const latest = new Map<string, SqlRow>();
     for (const row of this.sql.all("SELECT seq, type, entity_id, source, operation_id FROM changes WHERE seq > ? AND type <> 'marker' ORDER BY seq", after)) {
+      const key = String(row.type).split('.')[0] + ':' + row.entity_id + ':' + row.source;
+      latest.delete(key);
+      latest.set(key, row);
+    }
+    const events: WorkspaceEvent[] = [];
+    for (const row of latest.values()) {
       const event = this.hydrateEvent(row);
       if (event) events.push(event);
     }
@@ -1262,13 +1271,20 @@ export class WorkspaceStore {
   }
 
   /**
-   * Rows whose normalized text contains `normalized`. Trigram FTS narrows candidates for 3+ character queries;
-   * `instr` keeps exact substring semantics for every query (and is the whole search on engines without FTS5).
+   * Rows whose normalized text contains `normalized`. Trigram FTS narrows candidates for 3+ character queries and the
+   * bigram index for 2-character ones; `instr` keeps exact substring semantics for every query (and is the whole
+   * search for 1-character or ASCII-only 2-character queries, and on engines without FTS5).
    */
   private textMatches(table: 'blocks' | 'messages', owner: 'page_id' | 'thread_id', order: 'position' | 'created_at', normalized: string): SqlRow[] {
-    if (this.fts && [...normalized].length >= 3) {
+    const length = [...normalized].length;
+    if (this.fts && length >= 3) {
       return this.sql.all(`SELECT t.${owner} AS owner, t.id AS id, t.${order} AS ord, t.rid AS rid FROM ${table}_fts f JOIN ${table} t ON t.rid = f.rowid WHERE ${table}_fts MATCH ? AND instr(t.search_text, ?) > 0`,
         '"' + normalized.replace(/"/g, '""') + '"', normalized);
+    }
+    const [token] = length === 2 ? bigramTokens(normalized) : [];
+    if (token && hasBigramIndex(this.sql)) {
+      return this.sql.all(`SELECT t.${owner} AS owner, t.id AS id, t.${order} AS ord, t.rid AS rid FROM ${table}_bigram g JOIN ${table} t ON t.rid = g.rowid WHERE ${table}_bigram MATCH ? AND instr(t.search_text, ?) > 0`,
+        token, normalized);
     }
     return this.sql.all(`SELECT ${owner} AS owner, id, ${order} AS ord, rid FROM ${table} WHERE instr(search_text, ?) > 0`, normalized);
   }

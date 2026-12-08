@@ -53,15 +53,73 @@ const FTS_DDL = [
   ]),
 ];
 
+/**
+ * Two-character queries (most Chinese words: 笔记, 架构) are too short for trigrams. A contentless bigram index covers
+ * them: each document is indexed as ASCII tokens, one per adjacent pair that contains a non-ASCII character.
+ * Rows are added by the writer (tokens are computed in JS) and removed by triggers, so every delete path stays in sync.
+ */
+const BIGRAM_DDL = [
+  "CREATE VIRTUAL TABLE IF NOT EXISTS blocks_bigram USING fts5(grams, content='', contentless_delete=1)",
+  "CREATE VIRTUAL TABLE IF NOT EXISTS messages_bigram USING fts5(grams, content='', contentless_delete=1)",
+  ...['blocks', 'messages'].flatMap((table) => [
+    `CREATE TRIGGER IF NOT EXISTS ${table}_bd AFTER DELETE ON ${table} BEGIN DELETE FROM ${table}_bigram WHERE rowid = old.rid; END`,
+    `CREATE TRIGGER IF NOT EXISTS ${table}_bu AFTER UPDATE OF search_text ON ${table} BEGIN DELETE FROM ${table}_bigram WHERE rowid = old.rid; END`,
+  ]),
+];
+
+const bigramIndexes = new WeakMap<SqlDriver, boolean>();
+export const hasBigramIndex = (sql: SqlDriver) => {
+  let known = bigramIndexes.get(sql);
+  if (known === undefined) {
+    known = sql.all("SELECT 1 AS one FROM sqlite_master WHERE name='blocks_bigram'").length > 0;
+    bigramIndexes.set(sql, known);
+  }
+  return known;
+};
+
+const gram = (a: number, b: number) => 'g' + a.toString(36).padStart(4, '0') + b.toString(36).padStart(4, '0');
+
+/** Index tokens for `text`, or the single query token for a two-character query (null when the pair is ASCII-only). */
+export function bigramTokens(text: string): string[] {
+  const points = Array.from(text, (char) => char.codePointAt(0)!);
+  const tokens = new Set<string>();
+  for (let i = 0; i + 1 < points.length; i++) if (points[i] > 127 || points[i + 1] > 127) tokens.add(gram(points[i], points[i + 1]));
+  return [...tokens];
+}
+
+function indexBigrams(sql: SqlDriver, table: 'blocks' | 'messages', id: string, searchText: string): void {
+  if (!hasBigramIndex(sql)) return;
+  const tokens = bigramTokens(searchText);
+  if (!tokens.length) return;
+  const rid = sql.all(`SELECT rid FROM ${table} WHERE id=?`, id)[0]?.rid;
+  if (rid === undefined || rid === null) return;
+  sql.run(`DELETE FROM ${table}_bigram WHERE rowid=?`, rid);
+  sql.run(`INSERT INTO ${table}_bigram(rowid, grams) VALUES (?, ?)`, rid, tokens.join(' '));
+}
+
 /** Creates the v2 tables. Returns whether trigram full-text search is available on this engine. */
 export function ensureSchema(sql: SqlDriver): boolean {
   for (const statement of DDL) sql.run(statement);
   try {
     for (const statement of FTS_DDL) sql.run(statement);
-    return true;
   } catch {
     return false; // Search falls back to an exact instr() scan, which is still correct.
   }
+  try {
+    const existed = sql.all("SELECT 1 AS one FROM sqlite_master WHERE name='blocks_bigram'").length > 0;
+    for (const statement of BIGRAM_DDL) sql.run(statement);
+    bigramIndexes.delete(sql);
+    if (!existed) {
+      // A database created before the bigram index existed gets its rows indexed once.
+      for (const table of ['blocks', 'messages'] as const) {
+        for (const row of sql.all(`SELECT id, search_text FROM ${table}`)) indexBigrams(sql, table, String(row.id), String(row.search_text));
+      }
+    }
+  } catch {
+    // Without contentless-delete FTS5, two-character queries use the exact scan.
+  }
+  bigramIndexes.delete(sql);
+  return true;
 }
 
 export const getMeta = (sql: SqlDriver, key: string): string | null => {
@@ -111,8 +169,10 @@ export const blockSearchText = (block: Block) => normalizeSearchText(extractBloc
 /** Writes a block at `position`. `orderKey` is not stored: it is synthesized from the position rank on read. */
 export function writeBlock(sql: SqlDriver, block: Block, position: number): void {
   const { orderKey: _orderKey, ...stored } = block;
+  const searchText = blockSearchText(block);
   sql.run('INSERT INTO blocks(id, page_id, position, doc, search_text) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET page_id=excluded.page_id, position=excluded.position, doc=excluded.doc, search_text=excluded.search_text',
-    block.id, block.pageId, position, JSON.stringify(stored), blockSearchText(block));
+    block.id, block.pageId, position, JSON.stringify(stored), searchText);
+  indexBigrams(sql, 'blocks', block.id, searchText);
   writeLinks(sql, block);
 }
 
@@ -161,8 +221,10 @@ export function writeCheckpoint(sql: SqlDriver, threadId: string, checkpoint: Ch
 
 export function writeMessage(sql: SqlDriver, message: ChatMessage): void {
   const doc = putLarge(sql, 'messages:' + message.id, JSON.stringify(message));
+  const searchText = normalizeSearchText(message.content || '');
   sql.run('INSERT INTO messages(id, thread_id, created_at, role, doc, search_text) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id, created_at=excluded.created_at, role=excluded.role, doc=excluded.doc, search_text=excluded.search_text',
-    message.id, message.threadId, message.createdAt, message.role, doc, normalizeSearchText(message.content || ''));
+    message.id, message.threadId, message.createdAt, message.role, doc, searchText);
+  indexBigrams(sql, 'messages', message.id, searchText);
 }
 
 /**
