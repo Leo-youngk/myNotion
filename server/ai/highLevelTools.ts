@@ -18,7 +18,7 @@ import { AI_AVATAR_IDS } from '../../src/lib/aiAvatar';
 import { parseMarkdownToBlocks } from '../../src/lib/workspaceLogic';
 import type { WorkspaceStore } from '../db/store';
 import { renderPageForContext } from './context';
-import { PAGE_ICON_DESCRIPTION } from './pageIcons';
+import { PAGE_ICON_DESCRIPTION, normalizeAiPageIcon } from './pageIcons';
 import type { ToolExecutionResult } from './tools';
 
 type Arguments = Record<string, unknown>;
@@ -482,6 +482,25 @@ export async function executeHighLevelTool(
           blocks,
         });
       }
+    }
+
+    // Plan, then commit: everything the later steps (metadata, attachment) can reject is checked before the first write, so a bad
+    // parent_id / icon / attachment fails the whole edit instead of leaving the content step applied (review C12).
+    // Anything unforeseen is rolled back by executeWorkspaceTool, which holds the page as it was before the call.
+    if (hasMeta) {
+      try { normalizeAiPageIcon(args.icon); } catch (error) { return errResult((error instanceof Error ? error.message : '页面图标无效') + '；页面未做任何修改'); }
+      if (typeof args.parent_id === 'string' && args.parent_id.trim()) {
+        const parentId = args.parent_id.trim();
+        const parent = store.getPage(parentId);
+        if (!parent || parent.deletedAt) return errResult('目标父页面不存在或在回收站中；页面未做任何修改');
+        for (let cursor: string | null = parentId, hops = 0; cursor && hops < 100; hops++) {
+          if (cursor === pageId) return errResult('不能将页面移动到自身或其子页面下；页面未做任何修改');
+          cursor = store.getPage(cursor)?.parentId ?? null;
+        }
+      }
+    }
+    if (typeof args.insert_attachment_id === 'string' && args.insert_attachment_id.trim() && !store.getAttachment(args.insert_attachment_id.trim())) {
+      return errResult('附件不存在；页面未做任何修改');
     }
 
     let lastResult: ToolExecutionResult | null = null;

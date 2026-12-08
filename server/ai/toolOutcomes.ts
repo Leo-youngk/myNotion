@@ -35,6 +35,18 @@ export function describePageChanges(before: PageWithBlocks | undefined, after: P
   return changes;
 }
 
+/** The paragraph buildToolOutcomeReply writes for confirmations that are still waiting; replaced once the user answers the card. */
+export const PENDING_OUTCOME_PARAGRAPH = /(?:\n\n)?以下操作尚未执行：[^\n]*?请在卡片中确认。/g;
+
+/**
+ * Does the user's request contain steps beyond the one that needs confirming ("永久删除《A》，然后新建《B》")? When it does, a confirmation
+ * card must not end the run: the independent remaining steps still have to happen, in the same turn.
+ */
+export function requestHasFollowUpSteps(instruction: string): boolean {
+  return /然后|接着|之后|随后|同时|另外|顺便|以及|并且|而且|(?:^|[，,；;、\n])\s*(?:再|并|同时)(?=[帮把将新创建写改整理移添加做])|并(?=[新创建写改整理移添加做把将])|\b(?:then|also|after that|and then|as well)\b/i.test(instruction)
+    || /[，,；;]\s*(?:新建|创建|建一?[个篇]?|写一?[篇个]?|整理|修改|移动|添加|加上|把|将)/.test(instruction);
+}
+
 /** A reliable, zero-inference fallback and a factual explanation alongside action/confirmation cards. */
 export function buildToolOutcomeReply(receipts: readonly ToolReceipt[]): string {
   const changed = receipts.filter(receipt => receipt.status === 'success' && (receipt.workspaceChanged || receipt.clientAction));

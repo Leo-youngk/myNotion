@@ -15,6 +15,7 @@ import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec
 import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
 import { buildYoutubeAttachmentFileName } from '../../src/lib/youtube';
 import { describePageChanges } from './toolOutcomes';
+import { expandBlockRefs } from './blockRefs';
 import { executeHighLevelTool, getCompactToolSchemasForProfile, HIGH_LEVEL_TOOL_NAMES, markdownToBlockInputs } from './highLevelTools';
 export { getCompactToolSchemasForProfile };
 
@@ -237,7 +238,11 @@ export function getCompactSchemasForAllowed(allowedTools?: ReadonlySet<string> |
     'attachment_references', 'get_settings', 'list_tool_operations', 'update_page', 'move_page', 'patch_blocks',
     'reorganize_pages', 'trash_page', 'batch_trash_pages', 'permanently_delete_page', 'empty_trash', 'restore_page',
     'restore_pages', 'restore_page_revision', 'update_thread', 'delete_threads', 'save_agent', 'delete_agent',
-    'delete_attachment', 'insert_attachment', 'update_settings', 'export_workspace', 'restore_backup']);
+    'delete_attachment', 'insert_attachment', 'update_settings', 'export_workspace', 'restore_backup',
+    // Same capability is already a compact action; declaring both costs ~800 tokens per request and invites two vocabularies:
+    // list_children = workspace_query list_pages(parent_id), duplicate_page/undo_operation/import_markdown/export_page = manage_pages actions,
+    // navigate_workspace = manage_workspace navigate. The legacy names still execute if a model sends them.
+    'list_children', 'duplicate_page', 'undo_operation', 'import_markdown', 'export_page', 'navigate_workspace']);
   const names = new Set(compact.openai.map(t => t.function.name));
   const extras = workspaceTools.filter(t => !represented.has(t.name) && !names.has(t.name)
     && (allowedTools ? allowedTools.has(t.name) : !YOUTUBE_TOOL_NAMES.has(t.name)));
@@ -491,8 +496,12 @@ function buildConfirmationSummary(store: WorkspaceStore, name: string, args: Arg
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
       const agentName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : prior?.name || '新助手';
-      const preview = Array.from(String(args.instructions ?? '').replace(/\s+/g, ' ').trim()).slice(0, 60).join('');
-      return `确认${prior ? '修改' : '新建'} AI 助手「${agentName}」的指令？${preview ? '新指令：' + preview : '（清空指令）'}`;
+      // The card must show exactly what will be saved: it becomes part of every future run's prompt, so nothing is cut or paraphrased.
+      const next = typeof args.instructions === 'string' ? args.instructions.trim() : '';
+      const references = externalReferencesIn(next);
+      return `确认${prior ? '修改' : '新建'} AI 助手「${agentName}」的指令？` + (next
+        ? `\n新指令（共 ${Array.from(next).length} 字，以下为完整内容）：\n${next}` + (references.length ? `\n\n⚠ 其中包含外部链接：${references.join('、')}` : '')
+        : '（清空指令）');
     }
     case 'patch_blocks': {
       const pid = typeof args.page_id === 'string' ? args.page_id.trim() : '';
@@ -508,6 +517,17 @@ function buildConfirmationSummary(store: WorkspaceStore, name: string, args: Arg
     default:
       return '确认执行此操作？';
   }
+}
+
+/** Agent instructions are saved into every future prompt, so AI-proposed text must not smuggle in URLs or images the user never typed. */
+const MAX_AI_AGENT_INSTRUCTION_CHARS = 6_000;
+export function externalReferencesIn(text: string): string[] {
+  return [...new Set([...text.matchAll(/!\[[^\]]*\]\([^)\s]*\)|https?:\/\/[^\s)\]>"'」』，。]+/gi)].map((match) => match[0]))];
+}
+function assertAgentInstructionsAreSafe(instructions: string, userInstruction: string): void {
+  if (Array.from(instructions).length > MAX_AI_AGENT_INSTRUCTION_CHARS) throw new Error(`助手指令超过 ${MAX_AI_AGENT_INSTRUCTION_CHARS} 字，确认卡片无法完整展示，请缩短后再保存，或在设置里手动编辑`);
+  const foreign = externalReferencesIn(instructions).filter((reference) => !userInstruction.includes(reference));
+  if (foreign.length) throw new Error('助手指令不能包含用户没有提供过的外部链接或图片：' + foreign.slice(0, 3).join('、'));
 }
 
 interface ConfirmationGate {
@@ -582,8 +602,9 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     }
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
-      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim() && !explicitlyChangesAgentInstructions(context.userInstruction)) {
-        return { summary: buildConfirmationSummary(store, name, args) };
+      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim()) {
+        assertAgentInstructionsAreSafe(args.instructions, context.userInstruction);
+        if (!explicitlyChangesAgentInstructions(context.userInstruction)) return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
     }
@@ -591,7 +612,8 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
       const page = requirePage(store, value(args, 'page_id'));
       if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
       const ctx = createSpecContext(() => 'blk-' + crypto.randomUUID(), page.blocks.map((item) => item.id));
-      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks)) && !explicitlyRequestsMajorRewrite(context.userInstruction)) {
+      // A run started from a choice card (forceConfirm) never trusts its own instruction as consent: the reply behind the button may be model-written.
+      if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks)) && (context.forceConfirm || !explicitlyRequestsMajorRewrite(context.userInstruction))) {
         return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
@@ -599,7 +621,8 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     default:
       break;
   }
-  if (context.forceConfirm && intent !== 'trash' && isDestructiveIntent(intent)) {
+  // Includes trash: "reversible" does not make it safe to act on text the model itself offered as a button reply.
+  if (context.forceConfirm && isDestructiveIntent(intent)) {
     validatePendingConfirmationTarget(store, name, args);
     return { summary: buildConfirmationSummary(store, name, args) };
   }
@@ -1202,7 +1225,28 @@ async function runYoutubeTool(
   };
 }
 
+/** Puts a page back exactly as it was before a failed multi-step edit (content, then metadata). Returns false if it cannot. */
+function rollBackPageEdit(store: WorkspaceStore, before: PageWithBlocks, opId: string): boolean {
+  try {
+    const current = store.getPage(before.id);
+    if (!current || current.deletedAt) return false;
+    if (current.revision !== before.revision) store.restorePageRevision(before.id, before.revision, current.revision, 'ai', opId + ':rollback');
+    const restored = store.getPage(before.id)!;
+    const metadataDiffers = restored.title !== before.title || restored.icon !== before.icon || restored.parentId !== before.parentId
+      || restored.favorite !== before.favorite || restored.coverKey !== before.coverKey;
+    if (metadataDiffers) {
+      store.updatePageMetadata(before.id, { title: before.title, icon: before.icon ?? null, parentId: before.parentId, favorite: before.favorite,
+        coverKey: before.coverKey ?? null, baseRevision: restored.revision, actor: 'ai' });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function executeWorkspaceTool(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): Promise<ToolExecutionResult> {
+  // Context frames show block ids in short form (blockRefs.ts); resolve them against the page(s) of this call before anything reads the arguments.
+  args = expandBlockRefs(args, (pageId) => store.getPage(pageId)?.blocks);
   const opId = context.runId + ':' + context.toolCallId;
   if (HIGH_LEVEL_TOOL_NAMES.has(name)) {
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify([name,args])).digest('hex');
@@ -1228,6 +1272,12 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
           result.modelOutput.undo_metadata = {title:before.title,icon:before.icon,parentId:before.parentId,favorite:before.favorite,coverKey:before.coverKey};
           store.recordToolOperation(opId,{taskId:context.runId,toolCallId:context.toolCallId,fingerprint,
             receipt:result.receipt,modelOutput:result.modelOutput,executedAt:new Date().toISOString(),reversible:true});
+        } else if (name === 'edit_page' && rollBackPageEdit(store, before, opId)) {
+          // A multi-step edit is all-or-nothing: the page is back to what it was, so say so instead of reporting a half-applied change.
+          result.receipt.summary += '；本次编辑已整体撤回，页面保持原样';
+          result.receipt.changes = undefined;
+          result.modelOutput.changes = undefined;
+          result.modelOutput.rolled_back = true;
         } else {
           result.receipt.summary += '；已生效的部分：' + changes.join('；');
           result.modelOutput.partial_applied = true;
@@ -1314,7 +1364,7 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
         modelOutput: {
           ok: false,
           status: 'pending_confirmation',
-          message: '已向用户展示确认卡片，等待用户点击“确认执行”。请用一句话提示用户确认，切勿重复调用同一工具。',
+          message: '已向用户展示确认卡片，等待用户点击确认执行，该操作此刻尚未执行。切勿重复调用同一工具；用户请求里不依赖这次确认的其余步骤请继续完成，最后分别说明已完成的和待确认的部分。',
         },
       };
     }

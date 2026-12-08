@@ -51,7 +51,7 @@ test('provider timing separates waiting for headers, first event, and streaming;
   assert.deepEqual(safeUpstreamError({ error: { status: 'INVALID_ARGUMENT', code: 400, message: 'Secret prompt' } }), { code: 'INVALID_ARGUMENT', category: undefined, upstreamStatus: 400 });
 });
 
-test('Gemini honors saved thinking levels and quick checks use LOW or the Gemini 2.5 budget without changing normal defaults', async () => {
+test('Gemini honors saved thinking levels; only connectivity probes (minimalThinking) use LOW or the Gemini 2.5 budget; user-facing fast calls never lower thinking (F12)', async () => {
   const previous = globalThis.fetch;
   const bodies: { generationConfig: { thinkingConfig?: { thinkingLevel: string } } }[] = [];
   globalThis.fetch = async (_input, init) => {
@@ -62,12 +62,17 @@ test('Gemini honors saved thinking levels and quick checks use LOW or the Gemini
     const params = { modelRef, overrides, system: 'test', messages: [{ role: 'user' as const, content: 'OK?' }], signal: new AbortController().signal, onDelta: () => {} };
     await streamCompletion(params);
     await streamCompletion({ ...params, overrides: { gemini: { ...overrides.gemini, reasoning: 'medium' } } });
+    await streamCompletion({ ...params, minimalThinking: true });
+    await streamCompletion({ ...params, modelRef: 'gemini:gemini-2.5-pro', minimalThinking: true });
+    // Inline rewrite/continue passes ast: true; it must keep the effort the user saved (and the model default when none is saved).
+    await streamCompletion({ ...params, fast: true, overrides: { gemini: { ...overrides.gemini, reasoning: 'high' } } });
     await streamCompletion({ ...params, fast: true });
-    await streamCompletion({ ...params, modelRef: 'gemini:gemini-2.5-pro', fast: true });
     assert.equal(bodies[0].generationConfig.thinkingConfig, undefined);
     assert.deepEqual(bodies[1].generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
     assert.deepEqual(bodies[2].generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
     assert.deepEqual(bodies[3].generationConfig.thinkingConfig, { thinkingBudget: 1024 });
+    assert.deepEqual(bodies[4].generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' }, 'saved effort survives fast: true');
+    assert.equal(bodies[5].generationConfig.thinkingConfig, undefined, 'fast: true alone does not force LOW');
   } finally { globalThis.fetch = previous; }
 });
 
