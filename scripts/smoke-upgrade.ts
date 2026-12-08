@@ -127,6 +127,8 @@ try {
   assert.deepEqual(revisions.map((r) => r.newRevision), snapshot.revisions.map((r) => r.newRevision), 'page history survives');
   const search = await after.json('/api/search?q=' + encodeURIComponent('upgrade-marker'));
   assert.equal(search.contentMatches[0]?.id, parent.id, 'search finds migrated content');
+  const shortSearch = await after.json('/api/search?q=' + encodeURIComponent('一段'));
+  assert.equal(shortSearch.contentMatches[0]?.id, parent.id, 'two-character Chinese search finds migrated content');
   const blob = await after.call('/api/attachments/' + attachment.id);
   assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), '附件全文：升级前', 'attachment bytes survive');
   const poll = await after.json('/api/workspace/events?after=' + cursor);
