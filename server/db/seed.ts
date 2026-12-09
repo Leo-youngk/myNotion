@@ -8,13 +8,17 @@ import type {
   Block,
   ChatMessage,
   ChatThread,
+  OutputStyle,
   Page,
   PageRevision,
   PersonalAgent,
   RecentItem,
+  RulePreset,
   ThemePreference,
+  WorkspaceProject,
 } from '../../src/types/workspace';
 import { DEFAULT_AI_AVATAR } from '../../src/lib/aiAvatar';
+import { BUILT_IN_OUTPUT_STYLES, BUILT_IN_RULE_PRESETS } from '../../src/lib/workspaceRules';
 
 import { BUILT_IN_AGENTS } from '../ai/agentProfiles';
 
@@ -35,6 +39,7 @@ export interface ProviderSetup extends ModelSetup {
 
 export interface WorkspaceDatabase {
   theme: ThemePreference;
+  globalRules?: string;
   defaultModelRef: string;
   fastModelRef?: string;
   aiAvatar?: AiAvatarId;
@@ -44,6 +49,9 @@ export interface WorkspaceDatabase {
   threads: ChatThread[];
   messages: ChatMessage[];
   agents: PersonalAgent[];
+  projects?: WorkspaceProject[];
+  rulePresets?: RulePreset[];
+  outputStyles?: OutputStyle[];
   attachments: AttachmentRecord[];
   recent: RecentItem[];
   appliedOps: Record<string, { pageId: string; revision: number; createdAt: string; fingerprint?: string }>;
@@ -121,6 +129,7 @@ export function createSeedDatabase(options: { welcome?: boolean } = {}): Workspa
   const welcome = withWelcome ? createWelcomeContent(new Date().toISOString()) : null;
   return {
     theme: 'system',
+    globalRules: '',
     defaultModelRef: '',
     fastModelRef: '',
     aiAvatar: DEFAULT_AI_AVATAR,
@@ -130,6 +139,9 @@ export function createSeedDatabase(options: { welcome?: boolean } = {}): Workspa
     threads: [],
     messages: [],
     agents: BUILT_IN_AGENTS.map((agent) => ({ ...agent })),
+    projects: [],
+    rulePresets: BUILT_IN_RULE_PRESETS.map((preset) => ({ ...preset, structureOutline: preset.structureOutline ? [...preset.structureOutline] : undefined })),
+    outputStyles: BUILT_IN_OUTPUT_STYLES.map((style) => ({ ...style })),
     attachments: [],
     recent: welcome ? [welcome.recent] : [],
     appliedOps: {},

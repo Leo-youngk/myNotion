@@ -15,6 +15,7 @@ import {
   Trash2,
   Type,
   Upload,
+  UserRound,
   Sparkles,
 } from 'lucide-react';
 import type { AiAvatarId, ImportPreviewItem, Page, ProviderMetadata, ThemePreference } from '../types/workspace';
@@ -67,11 +68,14 @@ interface SettingsViewProps {
   onPermanentDeletePage: (pageId: string) => void;
   onImportCommitted: () => void;
   onNotify: (msg: string) => void;
+  globalRules?: string;
+  onSaveGlobalRules?: (rules: string) => Promise<void>;
   /** Whether the deployment uses an access code. When omitted, Settings asks `/api/auth/status`. */
   authRequired?: boolean;
 }
 
 type Route =
+  | { kind: 'personal-preferences' }
   | { kind: 'ai-services' }
   | { kind: 'ai-service'; id: string }
   | { kind: 'ai-service-advanced'; id: string }
@@ -124,16 +128,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPermanentDeletePage,
   onImportCommitted,
   onNotify,
+  globalRules = '',
+  onSaveGlobalRules,
   authRequired,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [stack, setStack] = useState<Route[]>(() => (openTrash ? [{ kind: 'trash' }] : []));
+  const [preferencesDraft, setPreferencesDraft] = useState(globalRules);
+  const [savingPreferences, setSavingPreferences] = useState(false);
   const [typography, setTypography] = useState(() => loadTypographyPreferences());
   const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof recoverableDrafts>>>([]);
   const [envProviderIds, setEnvProviderIds] = useState<ReadonlySet<string>>(() => new Set());
   const [fetchedAuthRequired, setFetchedAuthRequired] = useState(false);
   const [showAiUsage, setShowAiUsage] = useState(readShowAiUsage);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  useEffect(() => {
+    setPreferencesDraft(globalRules);
+  }, [globalRules]);
 
   const [backup, setBackup] = useState<File | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
@@ -326,6 +338,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const routeTitle = (route: Route): string => {
     switch (route.kind) {
+      case 'personal-preferences':
+        return '个人偏好';
       case 'ai-services':
         return 'AI 服务';
       case 'ai-service': {
@@ -366,6 +380,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const renderRoute = (route: Route, index: number): React.ReactNode => {
     const backLabel = index === 0 ? '设置' : routeTitle(stack[index - 1]);
     switch (route.kind) {
+      case 'personal-preferences': {
+        const dirty = preferencesDraft.trim() !== globalRules.trim();
+        return (
+          <SettingsPage title="个人偏好" backLabel={backLabel} onBack={pop}>
+            <div className="space-y-4">
+              <p className="px-1 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+                写下你希望 Claude 在所有对话中始终遵守的通用习惯，例如回答语言、语气、或整理笔记的方式。具体场景的专属规则建议放进「项目」里。
+              </p>
+              <textarea
+                rows={8}
+                value={preferencesDraft}
+                onChange={(e) => setPreferencesDraft(e.target.value)}
+                placeholder="例如：默认使用简洁中文回答，先给结论再展开；整理笔记时避免废话，重点用列表清晰呈现。"
+                className="w-full rounded-[20px] bg-[var(--surface-composer)] border border-[var(--border-hairline)] p-4 text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none resize-y"
+              />
+              <button
+                type="button"
+                disabled={!dirty || savingPreferences || !onSaveGlobalRules}
+                onClick={async () => {
+                  if (!onSaveGlobalRules) return;
+                  setSavingPreferences(true);
+                  try {
+                    await onSaveGlobalRules(preferencesDraft.trim());
+                    pop();
+                  } finally {
+                    setSavingPreferences(false);
+                  }
+                }}
+                className="w-full h-11 rounded-full bg-[var(--ink-cta)] text-[var(--ink-cta-text)] text-[15px] font-medium disabled:opacity-40 active:scale-[0.985] transition-all"
+              >
+                {savingPreferences ? '保存中…' : '保存个人偏好'}
+              </button>
+            </div>
+          </SettingsPage>
+        );
+      }
       case 'ai-services':
         return (
           <AiServicesListPage
@@ -485,7 +535,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const root = (
     <SettingsPage title="设置" onBack={onClose} largeTitle>
-      <SettingsGroup header="AI" inset="icon" footer="写作助手用于编辑器里的空格、“/AI”和选中文字改写。">
+      <SettingsGroup header="AI" inset="icon" footer="个人偏好会在所有对话中自动生效；针对特定任务的固定规则建议建一个项目。">
+        <SettingsRow
+          icon={rowIcon(UserRound)}
+          label="个人偏好"
+          detail={globalRules.trim() ? '已设置' : '未设置'}
+          chevron
+          onClick={() => push({ kind: 'personal-preferences' })}
+        />
         <SettingsRow
           icon={<NotionAiAvatar avatar={aiAvatar} size={23} />}
           label="AI 助手头像"

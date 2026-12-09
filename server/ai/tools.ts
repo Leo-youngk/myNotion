@@ -130,8 +130,28 @@ export const workspaceTools = [
   declare('undo_operation', '在仍可安全恢复时撤销指定 AI 写入。', object({ operation_id: id }, ['operation_id']), 'restore'),
   declare('list_threads', '分页列出历史对话，可配合 search_workspace 搜索对话。', object({ offset, limit })),
   declare('get_thread', '按消息分页读取用户指定的对话。', object({ thread_id: id, offset, limit }, ['thread_id'])),
-  declare('update_thread', '重命名、置顶、切换指定模型或更新对话的页面引用范围。', object({ thread_id: id, title, pinned: boolean('置顶状态'), model_ref: string('provider:model'), page_ids: array(id) }, ['thread_id']), 'write'),
+  declare('update_thread', '重命名、置顶、切换模型、绑定项目空间、调整写入权限或更新对话的页面引用范围。', object({
+    thread_id: id, title, pinned: boolean('置顶状态'), model_ref: string('provider:model'),
+    page_ids: array(id), project_id: string('项目空间 ID，空字符串表示移出项目'),
+    permission: { type: 'string', enum: ['normal', 'create_only', 'read_only'], description: '笔记写入权限：normal 正常读写 / create_only 只新建 / read_only 仅对话只读' },
+    style_id: string('输出风格 ID，空字符串表示恢复默认'),
+  }, ['thread_id']), 'write'),
   declare('delete_threads', '删除用户指定的对话（不可恢复，总是需要用户确认）。', object({ thread_ids: array(id) }, ['thread_ids']), 'delete_thread'),
+  declare('list_projects', '列出工作区所有项目空间（名称、说明、指令、参考文件、默认保存目录、写入权限与置顶状态）。', object({})),
+  declare('get_project', '读取指定项目空间的完整配置、参考笔记标题与近期关联对话。', object({ project_id: id }, ['project_id'])),
+  declare('save_project', '创建或修改项目空间（专属助理）：可设定名称、说明、固定指令、参考笔记列表、默认保存目录、笔记写入权限（normal/create_only/read_only）与置顶状态。已有项目仅填写需要修改的字段。', object({
+    project_id: id,
+    name: title,
+    description: string('简短说明'),
+    instructions: string('该项目空间的固定指令（每次在此项目对话时自动生效）'),
+    knowledge_page_ids: array(id),
+    default_parent_page_id: string('新建笔记默认保存到的父页面 ID，空字符串表示根目录'),
+    permission: { type: 'string', enum: ['normal', 'create_only', 'read_only'], description: '笔记权限：normal 正常读写 / create_only 只新建 / read_only 仅对话只读' },
+    default_style_id: string('可选，自定义风格 ID，空字符串清除'),
+    default_model_ref: string('可选，项目默认模型 provider:model，空字符串清除'),
+    pinned: boolean('是否置顶'),
+  }), 'write'),
+  declare('delete_project', '删除用户指定的项目空间（不删除其中的历史对话与笔记，仅解除归属）。', object({ project_id: id }, ['project_id']), 'delete_project'),
   declare('list_agents', '列出已有 AI 助手的配置。', object({})),
   declare('save_agent', '创建或修改 AI 助手；已有助手仅填写需要修改的字段。修改指令（instructions）需要用户确认。', object({ agent_id: id, name: title, icon: string('助手图标（emoji 或已有助手图标标识），与页面矢量图标目录不同'), description: string('简短说明'), instructions: string('助手指令'), scope: { type: 'string', enum: ['workspace', 'page'] }, capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] }, enable_youtube: boolean('是否开启 YouTube 视频检索与原文提取') }), 'write'),
   declare('delete_agent', '删除用户指定的自定义 AI 助手。', object({ agent_id: id }, ['agent_id']), 'delete_agent'),
@@ -141,15 +161,15 @@ export const workspaceTools = [
   declare('attachment_references', '查询附件被哪些页面内容块或对话引用。', object({ attachment_id: id }, ['attachment_id'])),
   declare('insert_attachment', '将已上传附件作为正确类型的块插到指定页面。', object({ attachment_id: id, page_id: id, base_revision: revision, after_block_id: id }, ['attachment_id', 'page_id', 'base_revision']), 'write'),
   declare('delete_attachment', '移除未被引用的指定附件。', object({ attachment_id: id }, ['attachment_id']), 'delete_attachment'),
-  declare('get_settings', '读取主题、AI 助手头像和默认模型等非敏感设置。', object({})),
-  declare('update_settings', '按用户要求修改主题、AI 助手头像、默认模型、编辑器模型或当前对话模型。', object({ theme: { type: 'string', enum: ['system', 'light', 'dark'] }, ai_avatar: { type: 'string', enum: [...AI_AVATAR_IDS] }, default_model: string('provider:model'), editor_model: string('provider:model 或空字符串'), current_model: string('provider:model') }), 'settings'),
+  declare('get_settings', '读取主题、全局个人偏好（global_rules）、AI 助手头像和默认模型等非敏感设置。', object({})),
+  declare('update_settings', '按用户要求修改主题、全局个人偏好（global_rules）、AI 助手头像、默认模型、编辑器模型或当前对话模型。', object({ theme: { type: 'string', enum: ['system', 'light', 'dark'] }, global_rules: string('全局个人偏好与长期规则（所有对话自动遵守），传空字符串可清空'), ai_avatar: { type: 'string', enum: [...AI_AVATAR_IDS] }, default_model: string('provider:model'), editor_model: string('provider:model 或空字符串'), current_model: string('provider:model') }), 'settings'),
   declare('import_markdown', '把用户提供的文件正文导入工作区。可以读取已上传的 txt 或 Markdown。', object({ parent_id: id, attachment_ids: array(id), files: array(object({ name: title, content: string('Markdown 正文') }, ['name', 'content'])) }), 'write'),
   declare('export_workspace', '创建包含工作区内容与附件的本地备份下载。', object({}), 'export'),
   declare('export_page', '导出指定页面为 Markdown。', object({ page_id: id }, ['page_id']), 'export'),
   declare('restore_backup', '从指定且已上传的有效工作区备份恢复。', object({ attachment_id: id }, ['attachment_id']), 'restore_backup'),
-  declare('navigate_workspace', '执行用户明确要求的界面定位、打开页面、对话、设置、回收站或搜索。', object({
-    action: { type: 'string', enum: ['open_page', 'open_thread', 'open_settings', 'open_trash', 'search'] },
-    page_id: id, block_id: id, thread_id: id, query: string('界面中显示的搜索词'),
+  declare('navigate_workspace', '执行界面定位：打开页面、对话、项目空间、项目列表、笔记列表、对话列表、设置、回收站或搜索。', object({
+    action: { type: 'string', enum: ['open_page', 'open_thread', 'open_project', 'open_projects', 'open_notes', 'open_chats', 'open_settings', 'open_trash', 'search'] },
+    page_id: id, block_id: id, thread_id: id, project_id: id, query: string('界面中显示的搜索词'),
   }, ['action']), 'navigate'),
   declare('ask_user_choices', '当用户意图有多种合理方案、落点不明确或需要选择偏好时，生成 2~4 个可一键点选的交互选项卡片，让用户轻点即可继续，而不是报错或让用户手动打长字。', object({
     question: string('简短明确的引导问题'),
@@ -233,10 +253,12 @@ export function getCompactSchemasForAllowed(allowedTools?: ReadonlySet<string> |
   const compact = getCompactToolSchemasForProfile(allowedTools && !allowedTools.has('patch_blocks') ? 'dialogue_notes' : 'workspace_admin');
   const represented = new Set(['search_workspace', 'list_pages', 'get_page', 'batch_get_pages',
     'list_trash', 'list_recent', 'find_duplicate_pages', 'find_broken_references', 'list_page_revisions',
-    'read_page_revision', 'list_threads', 'get_thread', 'list_agents', 'list_attachments', 'read_attachment',
+    'read_page_revision', 'list_threads', 'get_thread', 'list_agents', 'list_projects', 'get_project',
+    'list_attachments', 'read_attachment',
     'attachment_references', 'get_settings', 'list_tool_operations', 'update_page', 'move_page', 'patch_blocks',
     'reorganize_pages', 'trash_page', 'batch_trash_pages', 'permanently_delete_page', 'empty_trash', 'restore_page',
-    'restore_pages', 'restore_page_revision', 'update_thread', 'delete_threads', 'save_agent', 'delete_agent',
+    'restore_pages', 'restore_page_revision', 'update_thread', 'delete_threads', 'save_project', 'delete_project',
+    'save_agent', 'delete_agent',
     'delete_attachment', 'insert_attachment', 'update_settings', 'export_workspace', 'restore_backup']);
   const names = new Set(compact.openai.map(t => t.function.name));
   const extras = workspaceTools.filter(t => !represented.has(t.name) && !names.has(t.name)
@@ -487,6 +509,11 @@ function buildConfirmationSummary(store: WorkspaceStore, name: string, args: Arg
       const aid = typeof args.agent_id === 'string' ? args.agent_id.trim() : '';
       const agent = store.listAgents().find((a) => a.id === aid);
       return `确认删除 AI 助手「${agent?.name || aid || '指定助手'}」？`;
+    }
+    case 'delete_project': {
+      const pid = typeof args.project_id === 'string' ? args.project_id.trim() : '';
+      const project = pid ? store.getProject(pid) : null;
+      return `确认删除项目空间「${project?.name || pid || '指定项目'}」？（其中的历史对话与笔记会被保留）`;
     }
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
@@ -904,11 +931,30 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         }
         modelRef = args.model_ref;
       }
+      let projectId: string | null | undefined;
+      if (typeof args.project_id === 'string') {
+        const trimmed = args.project_id.trim();
+        if (trimmed) {
+          if (!store.getProject(trimmed)) throw new Error('项目空间不存在');
+          projectId = trimmed;
+        } else {
+          projectId = null;
+        }
+      }
+      let styleId: string | null | undefined;
+      if (args.permission === 'read_only') styleId = 'style-read-only';
+      else if (args.permission === 'create_only') styleId = 'style-create-only';
+      else if (args.permission === 'normal') styleId = 'style-structured';
+      else if (typeof args.style_id === 'string') styleId = args.style_id.trim() || null;
       const updated = store.updateThread(threadId, {
-        title: typeof args.title === 'string' ? args.title : undefined, pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
-        modelRef, scope,
+        title: typeof args.title === 'string' ? args.title : undefined,
+        pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
+        modelRef,
+        scope,
+        projectId,
+        styleId,
       });
-      return success('已更新对话', { thread_id: updated.id });
+      return success('已更新对话', { thread_id: updated.id, project_id: updated.projectId ?? null, style_id: updated.styleId ?? null });
     }
     case 'delete_threads': {
       // Deleting conversations is irreversible (their undo records go too), so it only ever runs from a confirmation card.
@@ -920,6 +966,106 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         store.deleteThread(id);
       }
       return success('已删除 ' + threadIds.length + ' 条对话', { thread_ids: threadIds });
+    }
+    case 'list_projects': {
+      const projects = store.listProjects().map((project) => ({
+        id: project.id,
+        name: project.name,
+        description: project.description,
+        instructions: project.instructions,
+        knowledge_page_ids: project.knowledgePageIds,
+        default_parent_page_id: project.defaultParentPageId,
+        permission: project.defaultStyleId === 'style-read-only' ? 'read_only' : project.defaultStyleId === 'style-create-only' ? 'create_only' : 'normal',
+        default_model_ref: project.defaultModelRef,
+        pinned: Boolean(project.pinned),
+        updated_at: project.updatedAt,
+      }));
+      return success(`列出 ${projects.length} 个项目空间`, { projects });
+    }
+    case 'get_project': {
+      const project = store.getProject(value(args, 'project_id'));
+      if (!project) throw new Error('项目空间不存在');
+      const knowledgePages = project.knowledgePageIds
+        .map((pid) => store.getPageMeta(pid))
+        .filter((page): page is NonNullable<typeof page> => Boolean(page && !page.deletedAt))
+        .map((page) => ({ id: page.id, title: page.title || '无标题' }));
+      const defaultParent = project.defaultParentPageId ? store.getPageMeta(project.defaultParentPageId) : null;
+      const threads = store.listThreads()
+        .filter((thread) => thread.projectId === project.id)
+        .slice(0, 20)
+        .map((thread) => ({ id: thread.id, title: thread.title, updated_at: thread.updatedAt }));
+      return success(`读取项目空间「${project.name}」`, {
+        id: project.id,
+        name: project.name,
+        description: project.description,
+        instructions: project.instructions,
+        knowledge_pages: knowledgePages,
+        default_parent_page: defaultParent && !defaultParent.deletedAt ? { id: defaultParent.id, title: defaultParent.title || '无标题' } : null,
+        permission: project.defaultStyleId === 'style-read-only' ? 'read_only' : project.defaultStyleId === 'style-create-only' ? 'create_only' : 'normal',
+        default_model_ref: project.defaultModelRef,
+        pinned: Boolean(project.pinned),
+        threads,
+      });
+    }
+    case 'save_project': {
+      const prior = typeof args.project_id === 'string' && args.project_id.trim()
+        ? store.getProject(args.project_id.trim())
+        : null;
+      if (typeof args.project_id === 'string' && args.project_id.trim() && !prior) {
+        throw new Error('项目空间不存在');
+      }
+      const knowledgePageIds = args.knowledge_page_ids !== undefined ? ids(args.knowledge_page_ids, 30) : prior?.knowledgePageIds;
+      knowledgePageIds?.forEach((pid) => requirePage(store, pid));
+      let defaultParentPageId: string | null | undefined = prior?.defaultParentPageId;
+      if (typeof args.default_parent_page_id === 'string') {
+        const trimmed = args.default_parent_page_id.trim();
+        if (trimmed) {
+          requirePage(store, trimmed);
+          defaultParentPageId = trimmed;
+        } else {
+          defaultParentPageId = null;
+        }
+      }
+      let defaultStyleId: string | null | undefined = prior?.defaultStyleId;
+      if (args.permission === 'read_only') defaultStyleId = 'style-read-only';
+      else if (args.permission === 'create_only') defaultStyleId = 'style-create-only';
+      else if (args.permission === 'normal') defaultStyleId = null;
+      else if (typeof args.default_style_id === 'string') defaultStyleId = args.default_style_id.trim() || null;
+
+      let defaultModelRef: string | null | undefined = prior?.defaultModelRef;
+      if (typeof args.default_model_ref === 'string') {
+        const trimmed = args.default_model_ref.trim();
+        if (trimmed && !resolveModelRef(trimmed)) throw new Error('无效的模型标识 ' + trimmed);
+        defaultModelRef = trimmed || null;
+      }
+      const saved = store.upsertProject({
+        id: prior?.id,
+        name: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : prior?.name || value(args, 'name'),
+        description: typeof args.description === 'string' ? args.description : prior?.description,
+        instructions: typeof args.instructions === 'string' ? args.instructions : prior?.instructions,
+        knowledgePageIds,
+        defaultParentPageId,
+        defaultStyleId,
+        defaultModelRef,
+        pinned: typeof args.pinned === 'boolean' ? args.pinned : prior?.pinned,
+      });
+      return success(`${prior ? '已更新' : '已创建'}项目空间「${saved.name}」`, {
+        project_id: saved.id,
+        name: saved.name,
+        permission: saved.defaultStyleId === 'style-read-only' ? 'read_only' : saved.defaultStyleId === 'style-create-only' ? 'create_only' : 'normal',
+      });
+    }
+    case 'delete_project': {
+      const project = store.getProject(value(args, 'project_id'));
+      if (!project) throw new Error('项目空间不存在');
+      if (!context.confirmed && !matchNamedTarget(context.userInstruction, project.name, project.id, /这个(?:项目|空间)|当前(?:项目|空间)|this project/i)) {
+        if (shouldOfferConfirmation('delete_project', context.userInstruction)) {
+          throw new NeedsConfirmationError(buildConfirmationSummary(store, name, args));
+        }
+        throw new Error('无法确认用户指向的项目空间');
+      }
+      store.deleteProject(project.id);
+      return success(`已删除项目空间「${project.name}」`, { project_id: project.id });
     }
     case 'list_agents': return success('列出 AI 助手', { agents: store.listAgents() });
     case 'save_agent': {
@@ -1015,7 +1161,13 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       return success('已移除附件，原文件将后台清理', { attachment_id: attachment.id });
     }
     case 'get_settings':
-      return success('读取应用设置', { theme: store.getTheme(), ai_avatar: store.getAiAvatar(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
+      return success('读取应用设置', {
+        theme: store.getTheme(),
+        global_rules: store.getGlobalRules(),
+        ai_avatar: store.getAiAvatar(),
+        default_model: store.getDefaultModelRef(),
+        editor_model: store.getFastModelRef(),
+      });
     case 'update_settings': {
       if (typeof args.default_model === 'string' && args.default_model !== '' && !resolveModelRef(args.default_model)) {
         throw new Error('无效的默认模型标识 ' + args.default_model);
@@ -1027,11 +1179,18 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         throw new Error('无效的当前对话模型标识 ' + args.current_model);
       }
       if (args.theme === 'system' || args.theme === 'light' || args.theme === 'dark') store.setTheme(args.theme);
+      if (typeof args.global_rules === 'string') store.setGlobalRules(args.global_rules);
       if (isAiAvatarId(args.ai_avatar)) store.setAiAvatar(args.ai_avatar);
       if (typeof args.default_model === 'string') store.setDefaultModelRef(args.default_model);
       if (typeof args.editor_model === 'string') store.setFastModelRef(args.editor_model);
       if (context.threadId && typeof args.current_model === 'string' && args.current_model !== '') store.updateThread(context.threadId, { modelRef: args.current_model });
-      return success('已更新指定应用设置', { theme: store.getTheme(), ai_avatar: store.getAiAvatar(), default_model: store.getDefaultModelRef(), editor_model: store.getFastModelRef() });
+      return success('已更新指定应用设置', {
+        theme: store.getTheme(),
+        global_rules: store.getGlobalRules(),
+        ai_avatar: store.getAiAvatar(),
+        default_model: store.getDefaultModelRef(),
+        editor_model: store.getFastModelRef(),
+      });
     }
     case 'import_markdown': {
       const files = args.files ? records(args.files, 30).map((item) => ({ name: value(item, 'name'), content: String(item.content ?? '') })) : [];
@@ -1063,8 +1222,15 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         if (!thread) throw new Error('对话不存在');
         return action({ type: 'open_thread', threadId: thread.id }, '已请求打开指定对话');
       }
+      if (args.action === 'open_project') {
+        const project = store.getProject(value(args, 'project_id'));
+        if (!project) throw new Error('项目空间不存在');
+        return action({ type: 'open_project', projectId: project.id }, `已请求打开项目「${project.name}」`);
+      }
       if (args.action === 'search') return action({ type: 'search', query: value(args, 'query') }, '已请求打开搜索结果');
-      if (args.action === 'open_settings' || args.action === 'open_trash') return action({ type: args.action }, '已请求打开应用入口');
+      if (args.action === 'open_settings' || args.action === 'open_trash' || args.action === 'open_projects' || args.action === 'open_notes' || args.action === 'open_chats') {
+        return action({ type: args.action }, '已请求打开应用入口');
+      }
       throw new Error('未知界面指令');
     case 'ask_user_choices': {
       const question = value(args, 'question');
@@ -1111,6 +1277,8 @@ function validatePendingConfirmationTarget(store: WorkspaceStore, name: string, 
     }
   } else if (name === 'delete_agent') {
     if (!store.listAgents().some((a) => a.id === value(args, 'agent_id'))) throw new Error('AI 助手不存在');
+  } else if (name === 'delete_project') {
+    if (!store.getProject(value(args, 'project_id'))) throw new Error('项目空间不存在');
   } else if (name === 'delete_attachment') {
     parsedAttachment(store, value(args, 'attachment_id'));
   } else if (name === 'restore_backup') {

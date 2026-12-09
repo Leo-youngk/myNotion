@@ -8,6 +8,7 @@ export type ToolIntent =
   | 'restore'
   | 'delete_thread'
   | 'delete_agent'
+  | 'delete_project'
   | 'delete_attachment'
   | 'settings'
   | 'navigate'
@@ -23,6 +24,7 @@ const destructiveInstructions: Partial<Record<ToolIntent, RegExp>> = {
   empty_trash: /清空.{0,6}回收站|回收站.{0,6}清空|清除回收站(里的)?所有|\b(empty|clear|purge) (the )?(trash|recycle bin)\b/i,
   delete_thread: /删除|删掉|删这|删它|删了|删吧|全删|都删|删光|移除|清掉|\b(delete|remove)\b/i,
   delete_agent: /删除|删掉|删这|删它|删了|删吧|移除|\b(delete|remove)\b/i,
+  delete_project: /删除|删掉|删这|删它|删了|删吧|移除|\b(delete|remove)\b/i,
   delete_attachment: /删除|删掉|删这|删它|删了|删吧|清理|移除|\b(delete|remove)\b/i,
   restore_backup: /从.{0,30}备份恢复|用.{0,30}备份.{0,6}(恢复|还原)|恢复.{0,12}备份|\brestore (from )?(the )?backup\b/i,
 };

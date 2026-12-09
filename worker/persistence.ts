@@ -5,7 +5,8 @@ import type { StorePersistence } from '../server/db/store';
 const chunkLength = 350_000;
 const arrayIdentifiers: Partial<Record<WorkspaceField, string>> = {
   pages: 'id', blocks: 'id', revisions: 'id', threads: 'id', messages: 'id',
-  agents: 'id', attachments: 'id', aiRuns: 'runId', workspaceEvents: 'seq',
+  agents: 'id', projects: 'id', rulePresets: 'id', outputStyles: 'id',
+  attachments: 'id', aiRuns: 'runId', workspaceEvents: 'seq',
 };
 const orderIndependent = new Set<WorkspaceField>(['pages', 'blocks', 'threads', 'messages', 'aiRuns']);
 const recordFields = new Set<WorkspaceField>(['appliedOps', 'toolOperations']);

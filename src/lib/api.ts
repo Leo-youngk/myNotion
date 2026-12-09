@@ -14,15 +14,20 @@ import type {
   ContextScope,
   ImportPreviewItem,
   MessageAttachment,
+  OutputStyle,
   Page,
   PageRevision,
   PageWithBlocks,
   PersonalAgent,
   ProviderProtocol,
   RecentItem,
+  RulePreset,
+  RuleWritePolicy,
   SearchResultItem,
+  StyleWriteMode,
   ThemePreference,
   ToolReceipt,
+  WorkspaceProject,
 } from '../types/workspace';
 import { PAGE_ICON_FORMAT_HEADER, PAGE_ICON_FORMAT } from './pageSymbols';
 import { generateUuid } from './uuid';
@@ -143,8 +148,8 @@ export const api = {
   getWorkspaceEvents: (after: number) => requestJson<{ cursor: number; reset: boolean; events: import('../types/workspace').WorkspaceEvent[] }>('/api/workspace/events?after=' + after),
   getBootstrap: () => requestJson<BootstrapPayload>('/api/bootstrap'),
 
-  updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string; fastModelRef?: string; aiAvatar?: AiAvatarId }) =>
-    requestJson<{ theme: ThemePreference; defaultModelRef: string; fastModelRef: string; aiAvatar: AiAvatarId }>('/api/settings', {
+  updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string; fastModelRef?: string; aiAvatar?: AiAvatarId; globalRules?: string }) =>
+    requestJson<{ theme: ThemePreference; defaultModelRef: string; fastModelRef: string; aiAvatar: AiAvatarId; globalRules: string }>('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
@@ -248,7 +253,7 @@ export const api = {
 
   updateThread: (
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'projectId' | 'styleId' | 'activePresetId' | 'linkedPageId'>>
   ) =>
     requestJson<ChatThread>(`/api/threads/${encodeURIComponent(threadId)}`, {
       method: 'PATCH',
@@ -286,6 +291,79 @@ export const api = {
       method: 'DELETE',
     }),
 
+  // Projects, Rule Presets & Output Styles
+  saveProject: (project: {
+    id?: string;
+    name: string;
+    icon?: string;
+    description?: string;
+    instructions?: string;
+    knowledgePageIds?: string[];
+    defaultParentPageId?: string | null;
+    defaultStyleId?: string | null;
+    defaultAgentId?: string | null;
+    defaultModelRef?: string | null;
+    pinned?: boolean;
+  }) =>
+    requestJson<{ project: WorkspaceProject; projects: WorkspaceProject[] }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(project),
+    }),
+
+  deleteProject: (projectId: string) =>
+    requestJson<{ ok: boolean; projects: WorkspaceProject[] }>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE',
+    }),
+
+  draftProjectInstructions: (payload: { name?: string; description?: string; currentInstructions?: string }) =>
+    requestJson<{ instructions: string }>('/api/ai/draft-instructions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30_000,
+    }),
+
+  saveRulePreset: (preset: {
+    id?: string;
+    name: string;
+    icon?: string;
+    description?: string;
+    triggerHint?: string;
+    promptInstruction: string;
+    structureOutline?: string[];
+    titleTemplate?: string;
+    targetParentPageId?: string | null;
+    targetPageId?: string | null;
+    writePolicy: RuleWritePolicy;
+    showInQuickActions?: boolean;
+    projectId?: string | null;
+  }) =>
+    requestJson<{ preset: RulePreset; rulePresets: RulePreset[] }>('/api/presets', {
+      method: 'POST',
+      body: JSON.stringify(preset),
+    }),
+
+  deleteRulePreset: (presetId: string) =>
+    requestJson<{ ok: boolean; rulePresets: RulePreset[] }>(`/api/presets/${encodeURIComponent(presetId)}`, {
+      method: 'DELETE',
+    }),
+
+  saveOutputStyle: (style: {
+    id?: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    writeMode: StyleWriteMode;
+  }) =>
+    requestJson<{ style: OutputStyle; outputStyles: OutputStyle[] }>('/api/styles', {
+      method: 'POST',
+      body: JSON.stringify(style),
+    }),
+
+  deleteOutputStyle: (styleId: string) =>
+    requestJson<{ ok: boolean; outputStyles: OutputStyle[] }>(`/api/styles/${encodeURIComponent(styleId)}`, {
+      method: 'DELETE',
+    }),
+
   // AI Runs & SSE
   startAiRun: (payload: {
     requestId: string;
@@ -297,6 +375,9 @@ export const api = {
     reasoningEffort?: ReasoningEffort;
     agentId: string;
     scope: ContextScope;
+    projectId?: string | null;
+    styleId?: string | null;
+    presetId?: string | null;
     attachments?: MessageAttachment[];
     /** Replace this assistant reply ("重新生成"): the server reuses its user message and hides the old reply. */
     regenerateOf?: string;

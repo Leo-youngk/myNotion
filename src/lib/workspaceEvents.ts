@@ -42,6 +42,20 @@ export function applyWorkspaceEvents(data: BootstrapPayload, events: WorkspaceEv
       next.agents = upsert(next.agents, event.agent);
     } else if (event.type === 'agent.deleted') {
       next.agents = next.agents.filter((item) => item.id !== event.entityId);
+    } else if (event.type === 'project.updated') {
+      next.projects = upsert(next.projects || [], event.project).sort(
+        (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt.localeCompare(a.updatedAt)
+      );
+    } else if (event.type === 'project.deleted') {
+      next.projects = (next.projects || []).filter((item) => item.id !== event.entityId);
+    } else if (event.type === 'preset.updated') {
+      next.rulePresets = upsert(next.rulePresets || [], event.preset);
+    } else if (event.type === 'preset.deleted') {
+      next.rulePresets = (next.rulePresets || []).filter((item) => item.id !== event.entityId);
+    } else if (event.type === 'style.updated') {
+      next.outputStyles = upsert(next.outputStyles || [], event.style);
+    } else if (event.type === 'style.deleted') {
+      next.outputStyles = (next.outputStyles || []).filter((item) => item.id !== event.entityId);
     } else if (event.type === 'settings.updated') {
       Object.assign(next, event.settings);
     } else if (event.type === 'recent.updated') {

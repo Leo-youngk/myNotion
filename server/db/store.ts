@@ -14,15 +14,21 @@ import type {
   ChatThreadWithMessages,
   ContextScope,
   ImportPreviewItem,
+  OutputStyle,
   Page,
   PageRevision,
   PageWithBlocks,
   PersonalAgent,
   RecentItem,
+  RulePreset,
+  RuleWritePolicy,
   SearchResultItem,
+  StyleWriteMode,
   ThemePreference,
   ToolReceipt,
+  WorkspaceProject,
 } from '../../src/types/workspace';
+import { BUILT_IN_OUTPUT_STYLES, BUILT_IN_RULE_PRESETS } from '../../src/lib/workspaceRules';
 import { isAiAvatarId, normalizeAiAvatarId } from '../../src/lib/aiAvatar';
 import {
   applyBlockOperations,
@@ -106,12 +112,47 @@ export class WorkspaceStore {
     const loaded = persistence?.load();
     this.db = loaded ?? createSeedDatabase();
     const migratedAgents = this.ensureBuiltInAgents();
+    const migratedRules = this.ensureBuiltInRules();
     this.events = new WorkspaceEvents(this.db);
     if (!loaded && persistence) {
       persistence.save(this.db, new Set(Object.keys(this.db) as WorkspaceField[]));
-    } else if (migratedAgents && persistence) {
-      persistence.save(this.db, new Set<WorkspaceField>(['agents']));
+    } else if ((migratedAgents || migratedRules.length > 0) && persistence) {
+      const changed = new Set<WorkspaceField>(migratedRules);
+      if (migratedAgents) changed.add('agents');
+      persistence.save(this.db, changed);
     }
+  }
+
+  private ensureBuiltInRules(): WorkspaceField[] {
+    const changed: WorkspaceField[] = [];
+    if (!Array.isArray(this.db.projects)) {
+      this.db.projects = [];
+      changed.push('projects');
+    }
+    if (!Array.isArray(this.db.rulePresets) || this.db.rulePresets.length === 0) {
+      this.db.rulePresets = BUILT_IN_RULE_PRESETS.map((preset) => ({
+        ...preset,
+        structureOutline: preset.structureOutline ? [...preset.structureOutline] : undefined,
+      }));
+      changed.push('rulePresets');
+    }
+    if (!Array.isArray(this.db.outputStyles) || this.db.outputStyles.length === 0) {
+      this.db.outputStyles = BUILT_IN_OUTPUT_STYLES.map((style) => ({ ...style }));
+      changed.push('outputStyles');
+    } else {
+      let styleAdded = false;
+      for (const builtIn of BUILT_IN_OUTPUT_STYLES) {
+        if (!this.db.outputStyles.some((item) => item.id === builtIn.id)) {
+          this.db.outputStyles.push({ ...builtIn });
+          styleAdded = true;
+        }
+      }
+      if (styleAdded) changed.push('outputStyles');
+    }
+    if (typeof this.db.globalRules !== 'string') {
+      this.db.globalRules = '';
+    }
+    return changed;
   }
 
   private ensureBuiltInAgents(): boolean {
@@ -404,9 +445,17 @@ export class WorkspaceStore {
       }
     }
 
+    const projects = arrayField(cloned.projects);
+    const rulePresets = arrayField(cloned.rulePresets);
+    const outputStyles = arrayField(cloned.outputStyles);
+    assertNonEmptyIds(projects, 'project');
+    assertNonEmptyIds(rulePresets, 'rulePreset');
+    assertNonEmptyIds(outputStyles, 'outputStyle');
+
     this.db = {
       ...seed,
       theme: cloned.theme === 'light' || cloned.theme === 'dark' || cloned.theme === 'system' ? cloned.theme : previous.theme,
+      globalRules: typeof cloned.globalRules === 'string' ? cloned.globalRules.slice(0, 16_000) : (previous.globalRules ?? ''),
       defaultModelRef: typeof cloned.defaultModelRef === 'string' ? cloned.defaultModelRef : previous.defaultModelRef,
       fastModelRef: typeof cloned.fastModelRef === 'string' ? cloned.fastModelRef : previous.fastModelRef,
       aiAvatar: isAiAvatarId(cloned.aiAvatar) ? cloned.aiAvatar : normalizeAiAvatarId(previous.aiAvatar),
@@ -416,6 +465,9 @@ export class WorkspaceStore {
       threads,
       messages,
       agents,
+      projects: Array.isArray(cloned.projects) ? projects : (previous.projects || []),
+      rulePresets: Array.isArray(cloned.rulePresets) ? rulePresets : seed.rulePresets,
+      outputStyles: Array.isArray(cloned.outputStyles) ? outputStyles : seed.outputStyles,
       attachments,
       recent,
       aiRuns,
@@ -445,6 +497,17 @@ export class WorkspaceStore {
     this.db.theme = theme;
     this.persist('theme');
     return theme;
+  }
+
+  getGlobalRules(): string {
+    return typeof this.db.globalRules === 'string' ? this.db.globalRules : '';
+  }
+
+  setGlobalRules(rules: string): string {
+    const normalized = rules.slice(0, 16_000);
+    this.db.globalRules = normalized;
+    this.persist('globalRules');
+    return normalized;
   }
 
   getDefaultModelRef(): string {
@@ -973,7 +1036,36 @@ export class WorkspaceStore {
       if (thread.scope?.pageIds.includes(pageId)) thread.scope = { ...thread.scope, pageIds: thread.scope.pageIds.filter((id) => id !== pageId) };
       if (thread.scope?.selection?.pageId === pageId) thread.scope = { ...thread.scope, selection: undefined };
     }
-    this.persist('pages', 'blocks', 'revisions', 'recent', 'threads', 'appliedOps');
+    const touchedExtra: WorkspaceField[] = [];
+    if (Array.isArray(this.db.projects)) {
+      let projectChanged = false;
+      for (const project of this.db.projects) {
+        if (project.knowledgePageIds.includes(pageId)) {
+          project.knowledgePageIds = project.knowledgePageIds.filter((id) => id !== pageId);
+          projectChanged = true;
+        }
+        if (project.defaultParentPageId === pageId) {
+          project.defaultParentPageId = null;
+          projectChanged = true;
+        }
+      }
+      if (projectChanged) touchedExtra.push('projects');
+    }
+    if (Array.isArray(this.db.rulePresets)) {
+      let presetChanged = false;
+      for (const preset of this.db.rulePresets) {
+        if (preset.targetParentPageId === pageId) {
+          preset.targetParentPageId = null;
+          presetChanged = true;
+        }
+        if (preset.targetPageId === pageId) {
+          preset.targetPageId = null;
+          presetChanged = true;
+        }
+      }
+      if (presetChanged) touchedExtra.push('rulePresets');
+    }
+    this.persist('pages', 'blocks', 'revisions', 'recent', 'threads', 'appliedOps', ...touchedExtra);
     for (const [id, operations] of referencing) {
       if (this.db.pages.some((p) => p.id === id && !p.deletedAt)) this.applyPageOps(id, {
         operations, summary: '移除已删除页面引用', actor: this.eventContext.source === 'ai' ? 'ai' : 'user',
@@ -1019,6 +1111,9 @@ export class WorkspaceStore {
     agentId: string;
     scope: ContextScope;
     linkedPageId?: string | null;
+    projectId?: string | null;
+    styleId?: string | null;
+    activePresetId?: string | null;
   }): ChatThread {
     if (!this.depth) return this.atomic(() => this.createThread(input));
     const now = new Date().toISOString();
@@ -1032,6 +1127,9 @@ export class WorkspaceStore {
       draft: '',
       state: 'idle',
       linkedPageId: input.linkedPageId ?? (input.scope.pageIds[0] || null),
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.styleId !== undefined ? { styleId: input.styleId } : {}),
+      ...(input.activePresetId !== undefined ? { activePresetId: input.activePresetId } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1043,7 +1141,7 @@ export class WorkspaceStore {
 
   updateThread(
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'contextCheckpoint'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'projectId' | 'styleId' | 'activePresetId' | 'contextCheckpoint'>>
   ): ChatThread {
     const thread = this.db.threads.find((t) => t.id === threadId);
     if (!thread) throw new Error('对话不存在');
@@ -1057,6 +1155,9 @@ export class WorkspaceStore {
     if (patch.contextCheckpoint !== undefined) thread.contextCheckpoint = structuredClone(patch.contextCheckpoint);
     if (patch.state !== undefined) thread.state = patch.state;
     if (patch.linkedPageId !== undefined) thread.linkedPageId = patch.linkedPageId;
+    if (patch.projectId !== undefined) thread.projectId = patch.projectId;
+    if (patch.styleId !== undefined) thread.styleId = patch.styleId;
+    if (patch.activePresetId !== undefined) thread.activePresetId = patch.activePresetId;
     thread.updatedAt = new Date().toISOString();
     this.persistEntities('threads', [threadId]);
     return thread;
@@ -1199,6 +1300,244 @@ export class WorkspaceStore {
     }
     this.db.agents = this.db.agents.filter((a) => a.id !== agentId);
     this.persist('agents');
+  }
+
+  // ---- Projects (Claude-style Knowledge & Rule Spaces) ----
+
+  listProjects(): WorkspaceProject[] {
+    return (this.db.projects || [])
+      .slice()
+      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  getProject(projectId: string): WorkspaceProject | null {
+    return (this.db.projects || []).find((p) => p.id === projectId) ?? null;
+  }
+
+  upsertProject(input: {
+    id?: string;
+    name: string;
+    icon?: string;
+    description?: string;
+    instructions?: string;
+    knowledgePageIds?: string[];
+    defaultParentPageId?: string | null;
+    defaultStyleId?: string | null;
+    defaultAgentId?: string | null;
+    defaultModelRef?: string | null;
+    pinned?: boolean;
+  }): WorkspaceProject {
+    if (!Array.isArray(this.db.projects)) this.db.projects = [];
+    const now = new Date().toISOString();
+    const validPageIds = (ids?: string[]) =>
+      Array.isArray(ids)
+        ? [...new Set(ids)].filter((id) => typeof id === 'string' && Boolean(this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt)).slice(0, 30)
+        : [];
+    const validParent = (id?: string | null) =>
+      id && this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt ? id : null;
+
+    if (input.id) {
+      const existing = this.db.projects.find((p) => p.id === input.id);
+      if (existing) {
+        existing.name = (input.name ?? existing.name).trim().slice(0, 80) || existing.name;
+        if (input.icon !== undefined) existing.icon = input.icon.trim().slice(0, 32) || 'folder';
+        if (input.description !== undefined) existing.description = input.description.slice(0, 400);
+        if (input.instructions !== undefined) existing.instructions = input.instructions.slice(0, 16_000);
+        if (input.knowledgePageIds !== undefined) existing.knowledgePageIds = validPageIds(input.knowledgePageIds);
+        if (input.defaultParentPageId !== undefined) existing.defaultParentPageId = validParent(input.defaultParentPageId);
+        if (input.defaultStyleId !== undefined) existing.defaultStyleId = input.defaultStyleId || null;
+        if (input.defaultAgentId !== undefined) existing.defaultAgentId = input.defaultAgentId || null;
+        if (input.defaultModelRef !== undefined) existing.defaultModelRef = input.defaultModelRef || null;
+        if (input.pinned !== undefined) existing.pinned = Boolean(input.pinned);
+        existing.updatedAt = now;
+        this.persistEntities('projects', [existing.id]);
+        return existing;
+      }
+    }
+
+    const project: WorkspaceProject = {
+      id: this.nextId('proj'),
+      name: (input.name || '').trim().slice(0, 80) || '新项目空间',
+      icon: (input.icon || '').trim().slice(0, 32) || 'folder',
+      description: (input.description || '').slice(0, 400),
+      instructions: (input.instructions || '').slice(0, 16_000),
+      knowledgePageIds: validPageIds(input.knowledgePageIds),
+      defaultParentPageId: validParent(input.defaultParentPageId),
+      defaultStyleId: input.defaultStyleId || null,
+      defaultAgentId: input.defaultAgentId || null,
+      defaultModelRef: input.defaultModelRef || null,
+      pinned: Boolean(input.pinned),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db.projects.unshift(project);
+    this.persistEntities('projects', [project.id]);
+    return project;
+  }
+
+  deleteProject(projectId: string): void {
+    if (!Array.isArray(this.db.projects)) return;
+    this.db.projects = this.db.projects.filter((p) => p.id !== projectId);
+    for (const thread of this.db.threads) {
+      if (thread.projectId === projectId) thread.projectId = null;
+    }
+    if (Array.isArray(this.db.rulePresets)) {
+      for (const preset of this.db.rulePresets) {
+        if (preset.projectId === projectId) preset.projectId = null;
+      }
+    }
+    this.persist('projects', 'threads', 'rulePresets');
+  }
+
+  // ---- Rule & Template Presets ----
+
+  listRulePresets(): RulePreset[] {
+    return (this.db.rulePresets || []).slice();
+  }
+
+  getRulePreset(presetId: string): RulePreset | null {
+    return (this.db.rulePresets || []).find((item) => item.id === presetId) ?? null;
+  }
+
+  upsertRulePreset(input: {
+    id?: string;
+    name: string;
+    icon?: string;
+    description?: string;
+    triggerHint?: string;
+    promptInstruction: string;
+    structureOutline?: string[];
+    titleTemplate?: string;
+    targetParentPageId?: string | null;
+    targetPageId?: string | null;
+    writePolicy: RuleWritePolicy;
+    showInQuickActions?: boolean;
+    projectId?: string | null;
+  }): RulePreset {
+    if (!Array.isArray(this.db.rulePresets)) this.db.rulePresets = [];
+    const now = new Date().toISOString();
+    const policy: RuleWritePolicy = ['chat_only', 'create_new', 'append_target', 'ask_first'].includes(input.writePolicy)
+      ? input.writePolicy
+      : 'create_new';
+    const outline = Array.isArray(input.structureOutline)
+      ? input.structureOutline.map((item) => String(item).trim()).filter(Boolean).slice(0, 20)
+      : undefined;
+    const validPage = (id?: string | null) =>
+      id && this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt ? id : null;
+
+    if (input.id) {
+      const existing = this.db.rulePresets.find((item) => item.id === input.id);
+      if (existing) {
+        existing.name = (input.name || existing.name).trim().slice(0, 60) || existing.name;
+        if (input.icon !== undefined) existing.icon = input.icon.trim().slice(0, 32) || 'file-text';
+        if (input.description !== undefined) existing.description = input.description.slice(0, 240);
+        if (input.triggerHint !== undefined) existing.triggerHint = input.triggerHint.slice(0, 200);
+        existing.promptInstruction = (input.promptInstruction ?? existing.promptInstruction).slice(0, 12_000);
+        if (outline !== undefined) existing.structureOutline = outline;
+        if (input.titleTemplate !== undefined) existing.titleTemplate = input.titleTemplate.slice(0, 120);
+        if (input.targetParentPageId !== undefined) existing.targetParentPageId = validPage(input.targetParentPageId);
+        if (input.targetPageId !== undefined) existing.targetPageId = validPage(input.targetPageId);
+        existing.writePolicy = policy;
+        if (input.showInQuickActions !== undefined) existing.showInQuickActions = Boolean(input.showInQuickActions);
+        if (input.projectId !== undefined) existing.projectId = input.projectId || null;
+        existing.updatedAt = now;
+        this.persistEntities('rulePresets', [existing.id]);
+        return existing;
+      }
+    }
+
+    const preset: RulePreset = {
+      id: this.nextId('preset'),
+      name: (input.name || '').trim().slice(0, 60) || '新规则预设',
+      icon: (input.icon || '').trim().slice(0, 32) || 'file-text',
+      description: (input.description || '').slice(0, 240),
+      triggerHint: (input.triggerHint || '').slice(0, 200),
+      promptInstruction: (input.promptInstruction || '').slice(0, 12_000),
+      structureOutline: outline,
+      titleTemplate: (input.titleTemplate || '').slice(0, 120),
+      targetParentPageId: validPage(input.targetParentPageId),
+      targetPageId: validPage(input.targetPageId),
+      writePolicy: policy,
+      showInQuickActions: input.showInQuickActions ?? true,
+      projectId: input.projectId || null,
+      isBuiltIn: false,
+      updatedAt: now,
+    };
+    this.db.rulePresets.push(preset);
+    this.persistEntities('rulePresets', [preset.id]);
+    return preset;
+  }
+
+  deleteRulePreset(presetId: string): void {
+    if (!Array.isArray(this.db.rulePresets)) return;
+    this.db.rulePresets = this.db.rulePresets.filter((item) => item.id !== presetId);
+    for (const thread of this.db.threads) {
+      if (thread.activePresetId === presetId) thread.activePresetId = null;
+    }
+    this.persist('rulePresets', 'threads');
+  }
+
+  // ---- Output Styles ----
+
+  listOutputStyles(): OutputStyle[] {
+    return (this.db.outputStyles || []).slice();
+  }
+
+  getOutputStyle(styleId: string): OutputStyle | null {
+    return (this.db.outputStyles || []).find((item) => item.id === styleId) ?? null;
+  }
+
+  upsertOutputStyle(input: {
+    id?: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    writeMode: StyleWriteMode;
+  }): OutputStyle {
+    if (!Array.isArray(this.db.outputStyles)) this.db.outputStyles = [];
+    const writeMode: StyleWriteMode = ['inherit', 'read_only', 'create_only', 'auto_write'].includes(input.writeMode)
+      ? input.writeMode
+      : 'inherit';
+
+    if (input.id) {
+      const existing = this.db.outputStyles.find((item) => item.id === input.id);
+      if (existing) {
+        existing.name = (input.name || existing.name).trim().slice(0, 48) || existing.name;
+        if (input.description !== undefined) existing.description = input.description.slice(0, 200);
+        existing.instructions = (input.instructions ?? existing.instructions).slice(0, 8_000);
+        existing.writeMode = writeMode;
+        this.persistEntities('outputStyles', [existing.id]);
+        return existing;
+      }
+    }
+
+    const style: OutputStyle = {
+      id: this.nextId('style'),
+      name: (input.name || '').trim().slice(0, 48) || '自定义风格',
+      description: (input.description || '').slice(0, 200),
+      instructions: (input.instructions || '').slice(0, 8_000),
+      writeMode,
+      isBuiltIn: false,
+    };
+    this.db.outputStyles.push(style);
+    this.persistEntities('outputStyles', [style.id]);
+    return style;
+  }
+
+  deleteOutputStyle(styleId: string): void {
+    if (!Array.isArray(this.db.outputStyles)) return;
+    const target = this.db.outputStyles.find((item) => item.id === styleId);
+    if (!target || target.isBuiltIn) {
+      throw new Error('内置输出风格不能删除');
+    }
+    this.db.outputStyles = this.db.outputStyles.filter((item) => item.id !== styleId);
+    for (const thread of this.db.threads) {
+      if (thread.styleId === styleId) thread.styleId = null;
+    }
+    for (const project of this.db.projects || []) {
+      if (project.defaultStyleId === styleId) project.defaultStyleId = null;
+    }
+    this.persist('outputStyles', 'threads', 'projects');
   }
 
   // ---- Search (Pages + Blocks + Threads with CN Simplified/Traditional normalization) ----

@@ -44,15 +44,15 @@ export const COMPACT_TOOLS: readonly CompactToolSpec[] = [
   {
     name: 'workspace_query',
     dialogueAllowed: true,
-    description: '统一只读查询：搜索(可附带正文)、批量读页(紧凑格式)、目录/回收站/最近访问/重复页/失效引用/历史版本/对话/助手/附件/设置/操作记录。',
+    description: '统一只读查询：搜索(可附带正文)、批量读页(紧凑格式)、目录/回收站/最近访问/重复页/失效引用/历史版本/项目空间/对话/助手/附件/设置/操作记录。',
     schema: obj({
       action: {
         type: 'string',
         enum: [
           'search', 'get_pages', 'list_pages', 'list_trash', 'list_recent',
           'find_duplicates', 'find_broken_refs', 'list_revisions', 'read_revision',
-          'list_threads', 'get_thread', 'list_agents', 'list_attachments',
-          'read_attachment', 'attachment_refs', 'get_settings', 'list_operations',
+          'list_projects', 'get_project', 'list_threads', 'get_thread', 'list_agents',
+          'list_attachments', 'read_attachment', 'attachment_refs', 'get_settings', 'list_operations',
         ],
       },
       query: str('搜索词(search / list_attachments)'),
@@ -66,6 +66,7 @@ export const COMPACT_TOOLS: readonly CompactToolSpec[] = [
       heading_id: str('仅读指定标题章节'),
       include_trash: bool('允许只读查看回收站页面'),
       revision: int('历史版本号(read_revision)'),
+      project_id: str('项目空间 ID(get_project)'),
       thread_id: str('对话 ID'),
       attachment_id: str('附件 ID'),
       task_id: str('任务 ID'),
@@ -146,36 +147,43 @@ export const COMPACT_TOOLS: readonly CompactToolSpec[] = [
   },
   {
     name: 'manage_workspace',
-    description: '工作区与系统管理：界面导航、修改设置、管理对话/助手/附件、导出/恢复备份。',
+    description: '工作区与系统管理：界面导航、修改设置与全局个人偏好、管理项目空间/对话/助手/附件、导出/恢复备份。',
     schema: obj({
       action: {
         type: 'string',
         enum: [
-          'navigate', 'update_settings', 'update_thread', 'delete_threads',
-          'save_agent', 'delete_agent', 'delete_attachment',
-          'export_workspace', 'restore_backup',
+          'navigate', 'update_settings', 'save_project', 'delete_project',
+          'update_thread', 'delete_threads', 'save_agent', 'delete_agent',
+          'delete_attachment', 'export_workspace', 'restore_backup',
         ],
       },
-      nav_action: { type: 'string', enum: ['open_page', 'open_thread', 'open_settings', 'open_trash', 'search'] },
+      nav_action: { type: 'string', enum: ['open_page', 'open_thread', 'open_project', 'open_projects', 'open_notes', 'open_chats', 'open_settings', 'open_trash', 'search'] },
       page_id: str('页面 ID'),
       block_id: str('块 ID'),
+      project_id: str('项目空间 ID（update_thread 传空字符串可移出项目）'),
       thread_id: str('对话 ID'),
       thread_ids: arr(str('对话 ID')),
       query: str('搜索词'),
       theme: { type: 'string', enum: ['system', 'light', 'dark'] },
+      global_rules: str('全局个人偏好与长期规则（所有对话自动遵守）'),
       ai_avatar: { type: 'string', enum: [...AI_AVATAR_IDS] },
       default_model: str('provider:model'),
       editor_model: str('provider:model 或空字符串'),
       current_model: str('provider:model'),
+      default_model_ref: str('项目默认模型 provider:model 或空字符串'),
       title: str('对话标题'),
       pinned: bool('是否置顶'),
       page_ids: arr(str('页面 ID')),
+      knowledge_page_ids: arr(str('项目参考笔记 ID 列表')),
+      default_parent_page_id: str('项目新建笔记默认父页面 ID，空字符串表示根目录'),
+      permission: { type: 'string', enum: ['normal', 'create_only', 'read_only'], description: '笔记权限：normal 正常读写 / create_only 只新建 / read_only 仅对话只读' },
+      style_id: str('对话输出风格 ID'),
       agent_id: str('助手 ID'),
-      name: str('助手名'),
+      name: str('项目名或助手名'),
       icon: str('助手图标（emoji 或已有助手图标标识）'),
       enable_youtube: bool('启用 YouTube 搜索和字幕提取'),
       description: str('简短说明'),
-      instructions: str('助手指令'),
+      instructions: str('项目或助手固定指令'),
       scope: { type: 'string', enum: ['workspace', 'page'] },
       capability_profile: { type: 'string', enum: ['workspace_admin', 'dialogue_notes'] },
       attachment_id: str('附件 ID'),
@@ -247,6 +255,8 @@ const QUERY_ACTION_TO_LEGACY: Record<string, string> = {
   find_broken_refs: 'find_broken_references',
   list_revisions: 'list_page_revisions',
   read_revision: 'read_page_revision',
+  list_projects: 'list_projects',
+  get_project: 'get_project',
   list_threads: 'list_threads',
   get_thread: 'get_thread',
   list_agents: 'list_agents',
@@ -550,6 +560,8 @@ export async function executeHighLevelTool(
     }
     const map: Record<string, string> = {
       update_settings: 'update_settings',
+      save_project: 'save_project',
+      delete_project: 'delete_project',
       update_thread: 'update_thread',
       delete_threads: 'delete_threads',
       save_agent: 'save_agent',
@@ -568,6 +580,8 @@ export async function executeHighLevelTool(
     if (!steps.length || steps.length > 12) return errResult('workspace_batch 需要 1~12 个步骤');
     const outputs: Record<string, unknown>[] = [];
     let lastReceipt = null as ToolExecutionResult['receipt'] | null;
+    let lastClientAction: ToolExecutionResult['receipt']['clientAction'];
+    let anyWorkspaceChanged = false;
     for (let i = 0; i < steps.length; i++) {
       const stepTool = typeof steps[i]?.tool === 'string' ? steps[i].tool as string : '';
       const rawStepArgs = steps[i]?.args && typeof steps[i].args === 'object' ? (steps[i].args as Arguments) : {};
@@ -576,6 +590,8 @@ export async function executeHighLevelTool(
       const res = await execLegacy(stepTool, resolvedArgs, `step${i}`);
       outputs.push(res.modelOutput);
       lastReceipt = res.receipt;
+      if (res.receipt.clientAction) lastClientAction = res.receipt.clientAction;
+      if (res.receipt.workspaceChanged) anyWorkspaceChanged = true;
       if (res.receipt.status === 'pending_confirmation' || res.receipt.status === 'error') {
         return {
           receipt: res.receipt,
@@ -592,7 +608,8 @@ export async function executeHighLevelTool(
         pageId: lastReceipt?.pageId,
         pageTitle: lastReceipt?.pageTitle,
         revision: lastReceipt?.revision,
-        workspaceChanged: outputs.some(out => Boolean(out.page_id || out.workspace_changed)),
+        ...(lastClientAction ? { clientAction: lastClientAction } : {}),
+        workspaceChanged: anyWorkspaceChanged || outputs.some(out => Boolean(out.page_id || out.project_id || out.workspace_changed)),
       },
       modelOutput: { ok: true, completed: steps.length, results: outputs },
     };

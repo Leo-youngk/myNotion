@@ -201,16 +201,38 @@ export function createApiApp(deps: AppDeps): Hono {
     c.res = new Response(JSON.stringify(payload),{status:c.res.status,headers});
   });
 
+  const isSameOriginRequest = (c: { req: { url: string; header: (name: string) => string | undefined } }, origin: string): boolean => {
+    let originHost: string;
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      return false;
+    }
+    const allowedHosts = new Set<string>([new URL(c.req.url).host.toLowerCase()]);
+    const hostHeader = c.req.header('Host')?.trim().toLowerCase();
+    if (hostHeader) allowedHosts.add(hostHeader);
+    const forwardedHost = c.req.header('X-Forwarded-Host')?.split(',')[0]?.trim().toLowerCase();
+    if (forwardedHost) allowedHosts.add(forwardedHost);
+    return allowedHosts.has(originHost);
+  };
+
+  const isHttpsRequest = (c: { req: { url: string; header: (name: string) => string | undefined } }): boolean => {
+    const forwardedProto = c.req.header('X-Forwarded-Proto')?.split(',')[0]?.trim().toLowerCase();
+    return new URL(c.req.url).protocol === 'https:' || forwardedProto === 'https';
+  };
+
   app.use('/api/*', async (c, next) => {
     const started = performance.now();
     c.header('Cache-Control', 'no-store');
     c.header('X-MyNotion-Release', '2.5.0');
     c.header('X-MyNotion-Backend', '20261204.4');
     const origin = c.req.header('Origin');
-    if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && origin !== new URL(c.req.url).origin) {
+    if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && !isSameOriginRequest(c, origin)) {
       return c.json({ error: '请求来源无效' }, 403);
     }
-    if (deps.requireAuthentication && !deps.accessCode()) return c.json({ error: '工作区尚未配置访问认证', authRequired: true }, 503);
+    if (c.req.path !== '/api/health' && deps.requireAuthentication && !deps.accessCode()) {
+      return c.json({ error: '工作区尚未配置访问认证', authRequired: true }, 503);
+    }
     await next();
     c.header('Server-Timing', `app;dur=${Math.max(0, performance.now() - started).toFixed(1)}`);
   });
@@ -220,6 +242,8 @@ export function createApiApp(deps: AppDeps): Hono {
     console.error('Workspace request failed', error.name);
     return c.json({ error: '工作区请求失败' }, 500);
   });
+
+  app.get('/api/health', (c) => c.json({ ok: true, status: 'healthy' }));
 
   // ---- Auth ----
   app.get('/api/auth/status', (c) => {
@@ -238,10 +262,11 @@ export function createApiApp(deps: AppDeps): Hono {
     if (typeof body.code !== 'string' || !safeEqual(body.code.trim(), code)) {
       return c.json({ error: '访问码不正确' }, 401);
     }
+    const secure = isHttpsRequest(c);
     setCookie(c, SESSION_COOKIE, sessionToken(code), {
       httpOnly: true,
-      secure: new URL(c.req.url).protocol === 'https:',
-      sameSite: 'Lax',
+      secure,
+      sameSite: secure ? 'None' : 'Lax',
       path: '/',
       maxAge: 60 * 60 * 24 * 365,
     });
@@ -255,7 +280,7 @@ export function createApiApp(deps: AppDeps): Hono {
 
   app.use('/api/*', async (c, next) => {
     const code = deps.accessCode();
-    if (!code || c.req.path.startsWith('/api/auth/')) return next();
+    if (!code || c.req.path === '/api/health' || c.req.path.startsWith('/api/auth/')) return next();
     const cookie = getCookie(c, SESSION_COOKIE) || '';
     if (!safeEqual(cookie, sessionToken(code))) {
       return c.json({ error: '需要访问码', authRequired: true }, 401);
@@ -267,16 +292,20 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/bootstrap', (c) => {
     const overrides = providers.read();
     const metadata = getProvidersMetadata(overrides);
-    const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault')
+    const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'projects', 'rulePresets', 'outputStyles', 'theme', 'globalRules', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault')
       + ':' + store.eventsSince(0).cursor + ':' + JSON.stringify(metadata);
     return cachedJson(c, 'bootstrap', version, (): BootstrapPayload => ({
       user: { initial: 'L', name: '个人工作区' },
       theme: store.getTheme(),
+      globalRules: store.getGlobalRules(),
       pages: store.listActivePages(),
       trashedPages: store.listTrashedPages(),
       threads: store.listThreads(),
       recent: store.getRecent(),
       agents: store.listAgents(),
+      projects: store.listProjects(),
+      rulePresets: store.listRulePresets(),
+      outputStyles: store.listOutputStyles(),
       providers: metadata,
       defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), overrides),
       fastModelRef: store.getFastModelRef(),
@@ -291,18 +320,21 @@ export function createApiApp(deps: AppDeps): Hono {
   });
 
   app.patch('/api/settings', async (c) => {
-    const { theme, defaultModelRef, fastModelRef, aiAvatar } = (await c.req.json().catch(() => ({}))) as {
+    const { theme, defaultModelRef, fastModelRef, aiAvatar, globalRules } = (await c.req.json().catch(() => ({}))) as {
       theme?: ThemePreference;
       defaultModelRef?: string;
       fastModelRef?: string;
       aiAvatar?: AiAvatarId;
+      globalRules?: string;
     };
     if (theme && ['system', 'dark', 'light'].includes(theme)) store.setTheme(theme);
     if (typeof defaultModelRef === 'string' && (defaultModelRef === '' || resolveModelRef(defaultModelRef))) store.setDefaultModelRef(defaultModelRef);
     if (typeof fastModelRef === 'string' && (fastModelRef === '' || resolveModelRef(fastModelRef))) store.setFastModelRef(fastModelRef);
     if (isAiAvatarId(aiAvatar)) store.setAiAvatar(aiAvatar);
+    if (typeof globalRules === 'string') store.setGlobalRules(globalRules);
     return c.json({
       theme: store.getTheme(),
+      globalRules: store.getGlobalRules(),
       defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), providers.read()),
       fastModelRef: store.getFastModelRef(),
       aiAvatar: store.getAiAvatar(),
@@ -569,6 +601,18 @@ export function createApiApp(deps: AppDeps): Hono {
         if (raw.linkedPageId !== null && typeof raw.linkedPageId !== 'string') return c.json({ error: 'linkedPageId 参数无效' }, 400);
         patch.linkedPageId = raw.linkedPageId;
       }
+      if (raw.projectId !== undefined) {
+        if (raw.projectId !== null && typeof raw.projectId !== 'string') return c.json({ error: 'projectId 参数无效' }, 400);
+        patch.projectId = raw.projectId;
+      }
+      if (raw.styleId !== undefined) {
+        if (raw.styleId !== null && typeof raw.styleId !== 'string') return c.json({ error: 'styleId 参数无效' }, 400);
+        patch.styleId = raw.styleId;
+      }
+      if (raw.activePresetId !== undefined) {
+        if (raw.activePresetId !== null && typeof raw.activePresetId !== 'string') return c.json({ error: 'activePresetId 参数无效' }, 400);
+        patch.activePresetId = raw.activePresetId;
+      }
       return c.json(store.updateThread(c.req.param('id'), patch));
     } catch (err) {
       if (err instanceof WorkspacePersistenceError) throw err;
@@ -627,6 +671,67 @@ export function createApiApp(deps: AppDeps): Hono {
     }
   });
 
+  // ---- Projects, Rule Presets & Output Styles ----
+  app.post('/api/projects', async (c) => {
+    try {
+      const project = store.upsertProject(await c.req.json());
+      return c.json({ project, projects: store.listProjects() });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '保存项目空间失败') }, 400);
+    }
+  });
+
+  app.delete('/api/projects/:id', (c) => {
+    try {
+      store.deleteProject(c.req.param('id'));
+      return c.json({ ok: true, projects: store.listProjects() });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '删除项目空间失败') }, 400);
+    }
+  });
+
+  app.post('/api/presets', async (c) => {
+    try {
+      const preset = store.upsertRulePreset(await c.req.json());
+      return c.json({ preset, rulePresets: store.listRulePresets() });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '保存规则预设失败') }, 400);
+    }
+  });
+
+  app.delete('/api/presets/:id', (c) => {
+    try {
+      store.deleteRulePreset(c.req.param('id'));
+      return c.json({ ok: true, rulePresets: store.listRulePresets() });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '删除规则预设失败') }, 400);
+    }
+  });
+
+  app.post('/api/styles', async (c) => {
+    try {
+      const style = store.upsertOutputStyle(await c.req.json());
+      return c.json({ style, outputStyles: store.listOutputStyles() });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '保存输出风格失败') }, 400);
+    }
+  });
+
+  app.delete('/api/styles/:id', (c) => {
+    try {
+      store.deleteOutputStyle(c.req.param('id'));
+      return c.json({ ok: true, outputStyles: store.listOutputStyles() });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '删除输出风格失败') }, 400);
+    }
+  });
+
   // ---- Agent runs (SSE) ----
   app.post('/api/ai/runs', async (c) => {
     if (rateLimited(providerTestTimestamps, 'run:' + clientIp(c), 35)) return c.json({ error: '新任务发起过于频繁' }, 429);
@@ -635,6 +740,7 @@ export function createApiApp(deps: AppDeps): Hono {
         requestId?: string; threadId?: string | null; prompt: string; modelRef?: string; agentId?: string;
         scope?: ContextScope; attachments?: MessageAttachment[]; continuationOf?: string; timeZone?: string;
         regenerateOf?: string; origin?: string; reasoningEffort?: ReasoningEffort;
+        projectId?: string | null; styleId?: string | null; presetId?: string | null;
       }>();
       if (body.reasoningEffort !== undefined && !isReasoningEffort(body.reasoningEffort)) return c.json({ error: '思考强度参数无效' }, 400);
       if (body.threadId && compactingThreads.has(body.threadId)) return c.json({ error: '该对话正在整理上下文，请稍后发送' }, 409);
@@ -647,6 +753,9 @@ export function createApiApp(deps: AppDeps): Hono {
         modelRef: requested || pickEffectiveModelRef(store.getDefaultModelRef(), overrides),
         reasoningEffort: body.reasoningEffort,
         agentId: body.agentId || 'agent-personal', scope: body.scope || { mode: 'workspace', pageIds: [] },
+        projectId: body.projectId === null || typeof body.projectId === 'string' ? body.projectId : undefined,
+        styleId: body.styleId === null || typeof body.styleId === 'string' ? body.styleId : undefined,
+        presetId: body.presetId === null || typeof body.presetId === 'string' ? body.presetId : undefined,
         attachments: body.attachments, continuationOf: body.continuationOf, timeZone: typeof body.timeZone === 'string' ? body.timeZone.slice(0, 80) : undefined,
         regenerateOf: typeof body.regenerateOf === 'string' ? body.regenerateOf : undefined, origin,
       });
@@ -984,6 +1093,59 @@ export function createApiApp(deps: AppDeps): Hono {
     if (!job || job.state !== 'running') return c.json({ ok: false });
     job.abort.abort();
     return c.json({ ok: true });
+  });
+
+  app.post('/api/ai/draft-instructions', async (c) => {
+    try {
+      const body = await readJsonWithLimit<{ name?: string; description?: string; currentInstructions?: string }>(
+        c,
+        32_000,
+        '请求内容过大',
+      );
+      const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      const description = typeof body?.description === 'string' ? body.description.trim().slice(0, 600) : '';
+      const current = typeof body?.currentInstructions === 'string' ? body.currentInstructions.trim().slice(0, 3000) : '';
+      if (!name && !description && !current) {
+        return c.json({ error: '请先填写项目名称、目标或草稿想法' }, 400);
+      }
+      const overrides = providers.read();
+      const modelRef = resolveInlineModel();
+      if (!modelRef) {
+        return c.json({ error: '请先在设置中连接一个 AI 服务' }, 400);
+      }
+      const system =
+        '你是擅长设计个人工作流规则的助手。请把用户对项目助理的简短描述，改写成一份简洁、清晰、可直接执行的「项目指令」。\n' +
+        '要求：\n' +
+        '1. 用简体中文，总字数控制在 120-260 字以内，不要写废话、不要加开场白或总结语。\n' +
+        '2. 用 3-5 条短小明确的编号规则，覆盖：输出结构/固定章节、语言风格、整理或保存成笔记的习惯，以及避免的误区。\n' +
+        '3. 规则写给 AI 执行，用第二人称或祈使句，直接输出规则正文。';
+      const userPrompt = [
+        name ? `项目名称：${name}` : '',
+        description ? `项目目标：${description}` : '',
+        current ? `我目前的零散想法：\n${current}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      let drafted = '';
+      await streamCompletionWithUsage({
+        modelRef,
+        overrides,
+        system,
+        messages: [{ role: 'user', content: userPrompt }],
+        signal: c.req.raw.signal,
+        fast: true,
+        maxTokens: 600,
+        onDelta: (delta) => {
+          drafted += delta;
+        },
+      });
+      const cleaned = drafted.trim();
+      if (!cleaned) return c.json({ error: '未能生成有效指令，请重试' }, 500);
+      return c.json({ instructions: cleaned });
+    } catch (error) {
+      return c.json({ error: errMessage(error, '生成项目指令失败') }, 400);
+    }
   });
 
   // ---- Providers and attachments ----

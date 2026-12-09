@@ -184,6 +184,53 @@ export interface ChatMessage {
   createdAt: string;
 }
 
+export type RuleWritePolicy = 'chat_only' | 'create_new' | 'append_target' | 'ask_first';
+export type StyleWriteMode = 'inherit' | 'read_only' | 'create_only' | 'auto_write';
+
+export interface WorkspaceProject {
+  id: string;
+  name: string;
+  icon: string;
+  description: string;
+  instructions: string;
+  knowledgePageIds: string[];
+  defaultParentPageId?: string | null;
+  defaultStyleId?: string | null;
+  defaultAgentId?: string | null;
+  defaultModelRef?: string | null;
+  pinned?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RulePreset {
+  id: string;
+  name: string;
+  icon: string;
+  description: string;
+  /** Short matching cue used for progressive-disclosure discovery (Level 1). */
+  triggerHint?: string;
+  promptInstruction: string;
+  structureOutline?: string[];
+  titleTemplate?: string;
+  targetParentPageId?: string | null;
+  targetPageId?: string | null;
+  writePolicy: RuleWritePolicy;
+  showInQuickActions?: boolean;
+  projectId?: string | null;
+  isBuiltIn?: boolean;
+  updatedAt: string;
+}
+
+export interface OutputStyle {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  writeMode: StyleWriteMode;
+  isBuiltIn?: boolean;
+}
+
 export interface ChatThread {
   id: string;
   title: string;
@@ -195,6 +242,9 @@ export interface ChatThread {
   draft: string;
   state: 'idle' | 'streaming' | 'error' | 'interrupted';
   linkedPageId: string | null;
+  projectId?: string | null;
+  styleId?: string | null;
+  activePresetId?: string | null;
   createdAt: string;
   updatedAt: string;
   /** Model-independent checkpoint; original messages remain untouched. */
@@ -342,11 +392,15 @@ export interface BootstrapPayload {
     name: string;
   };
   theme: ThemePreference;
+  globalRules?: string;
   pages: Page[];
   trashedPages: Page[];
   threads: ChatThread[];
   recent: RecentItem[];
   agents: PersonalAgent[];
+  projects?: WorkspaceProject[];
+  rulePresets?: RulePreset[];
+  outputStyles?: OutputStyle[];
   providers: ProviderMetadata[];
   defaultModelRef: string;
   fastModelRef?: string;
@@ -481,16 +535,20 @@ export interface AiTelemetrySummary {
 export type ClientAction =
   | { type: 'open_page'; pageId: string; blockId?: string }
   | { type: 'open_thread'; threadId: string }
+  | { type: 'open_project'; projectId: string }
   | { type: 'search'; query: string }
-  | { type: 'open_settings' | 'open_trash' | 'export_workspace' }
+  | { type: 'open_settings' | 'open_trash' | 'open_projects' | 'open_notes' | 'open_chats' | 'export_workspace' }
   | { type: 'export_page'; pageId: string };
 
 export type WorkspaceChange =
   | { seq: number; type: 'page.created' | 'page.updated' | 'page.moved' | 'page.trashed' | 'page.restored'; entityId: string; revision: number; page: Page }
-  | { seq: number; type: 'page.deleted' | 'thread.deleted' | 'agent.deleted' | 'attachment.updated'; entityId: string }
+  | { seq: number; type: 'page.deleted' | 'thread.deleted' | 'agent.deleted' | 'project.deleted' | 'preset.deleted' | 'style.deleted' | 'attachment.updated'; entityId: string }
   | { seq: number; type: 'thread.updated'; entityId: string; thread: ChatThread }
   | { seq: number; type: 'agent.updated'; entityId: string; agent: PersonalAgent }
-  | { seq: number; type: 'settings.updated'; entityId: string; settings: Pick<BootstrapPayload, 'theme' | 'defaultModelRef' | 'fastModelRef' | 'aiAvatar'> }
+  | { seq: number; type: 'project.updated'; entityId: string; project: WorkspaceProject }
+  | { seq: number; type: 'preset.updated'; entityId: string; preset: RulePreset }
+  | { seq: number; type: 'style.updated'; entityId: string; style: OutputStyle }
+  | { seq: number; type: 'settings.updated'; entityId: string; settings: Pick<BootstrapPayload, 'theme' | 'defaultModelRef' | 'fastModelRef' | 'aiAvatar' | 'globalRules'> }
   | { seq: number; type: 'recent.updated'; entityId: string; recent: RecentItem[] }
   | { seq: number; type: 'block.created' | 'block.updated' | 'block.deleted'; entityId: string; pageId: string; revision: number };
 
@@ -517,6 +575,9 @@ export interface AiRunSnapshot {
   timeZone?: string;
   scope?: ContextScope;
   agentId?: string;
+  projectId?: string | null;
+  styleId?: string | null;
+  presetId?: string | null;
   /** The user's original instruction, carried through every "继续" so its authorization survives continuations. */
   rootInstruction?: string;
   /** Assistant message this run replaces ("重新生成"). */

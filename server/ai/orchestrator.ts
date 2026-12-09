@@ -5,6 +5,7 @@ import type { AttachmentService } from '../files/attachments';
 import type { BlobStorage } from '../app';
 import { assertModelReady, getProvidersMetadata, resolveModelRef, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
 import { buildAgentSystemPrompt, getAllowedToolNamesForAgent, isYoutubeEnabledForAgent, resolveAgentCapabilityProfile } from './agentProfiles';
+import { applyRuleToolGuardrails, compileRuleContract, mergeRuleContextScope } from './ruleCompiler';
 import { workspaceTools, getToolSchemasForAllowed, getCompactSchemasForAllowed } from './tools';
 import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
 import {
@@ -55,6 +56,9 @@ interface RunInput {
   reasoningEffort?: ReasoningEffort;
   agentId: string;
   scope: ContextScope;
+  projectId?: string | null;
+  styleId?: string | null;
+  presetId?: string | null;
   attachments?: MessageAttachment[];
   continuationOf?: string;
   timeZone?: string;
@@ -151,10 +155,23 @@ export class AgentOrchestrator {
         replaced = { message: target, run };
       }
 
+      const resolvedProjectId = input.projectId !== undefined ? input.projectId : existing?.projectId ?? null;
+      const resolvedProject = resolvedProjectId ? this.store.getProject(resolvedProjectId) : null;
+      const resolvedStyleId = input.styleId !== undefined ? input.styleId : existing?.styleId ?? resolvedProject?.defaultStyleId ?? null;
+      const resolvedPresetId = input.presetId !== undefined ? input.presetId : existing?.activePresetId ?? null;
+
       const thread = existing || this.store.createThread({
         title: deriveThreadTitle(prompt), modelRef: input.modelRef, agentId: input.agentId, scope,
+        projectId: resolvedProject ? resolvedProject.id : null,
+        styleId: resolvedStyleId,
+        activePresetId: resolvedPresetId,
       });
-      this.store.updateThread(thread.id, { modelRef: input.modelRef, reasoningEffort, agentId: input.agentId, scope, draft: '', state: 'streaming' });
+      this.store.updateThread(thread.id, {
+        modelRef: input.modelRef, reasoningEffort, agentId: input.agentId, scope, draft: '', state: 'streaming',
+        projectId: resolvedProject ? resolvedProject.id : null,
+        styleId: resolvedStyleId,
+        activePresetId: resolvedPresetId,
+      });
       if (!replaced) {
         const attachments = Array.isArray(input.attachments) ? input.attachments.slice(0, 12).flatMap((entry) => {
           const item = this.store.getAttachment(entry.id);
@@ -176,6 +193,9 @@ export class AgentOrchestrator {
         userMessageId: userMessage!.id, assistantMessageId: assistantMessage.id,
         modelRef: input.modelRef, reasoningEffort, state: 'queued', seq: 0, text: '', receipts: carried, startedAt: now, updatedAt: now,
         continuationOf: prior?.runId, scope, agentId: input.agentId, timeZone: resolveTimeZone(input.timeZone),
+        projectId: resolvedProject ? resolvedProject.id : null,
+        styleId: resolvedStyleId,
+        presetId: resolvedPresetId,
         rootInstruction: priorRoot || userMessage!.content,
         regenerateOf: replaced?.message.id,
         origin: input.origin,
@@ -458,15 +478,38 @@ export class AgentOrchestrator {
         latest = thread?.messages.find((message) => message.id === snapshot.userMessageId);
         if (!thread || !latest) throw new Error('对话已不存在');
       }
-      const scope = snapshot.scope || thread.scope;
+      const rawScope = snapshot.scope || thread.scope;
+      const activeProjectId = snapshot.projectId ?? thread.projectId ?? null;
+      const activeProject = activeProjectId ? this.store.getProject(activeProjectId) : null;
+      const activeStyleId = snapshot.styleId ?? thread.styleId ?? activeProject?.defaultStyleId ?? null;
+      const activeStyle = activeStyleId ? this.store.getOutputStyle(activeStyleId) : null;
+      const activePresetId = snapshot.presetId ?? thread.activePresetId ?? null;
+      const activePreset = activePresetId ? this.store.getRulePreset(activePresetId) : null;
+      const scope = mergeRuleContextScope(rawScope, activeProject, activePreset, this.store);
       const overrides = this.overrides();
       const model = getProvidersMetadata(overrides).flatMap((provider) => provider.models).find((option) => option.id === snapshot.modelRef);
       const agent = this.store.listAgents().find((item) => item.id === (snapshot.agentId || thread!.agentId));
       const capabilityProfile = resolveAgentCapabilityProfile(agent);
-      const youtubeEnabled = isYoutubeEnabledForAgent(agent);
-      const allowedTools = getAllowedToolNamesForAgent(agent, workspaceTools.map((tool) => tool.name));
+      const agentYoutubeEnabled = isYoutubeEnabledForAgent(agent);
+      const youtubeContextDetected =
+        agentYoutubeEnabled ||
+        extractYoutubeVideoIdsFromText(latest.content, 1).length > 0 ||
+        (latest.attachments || []).some((att) => isYoutubeTranscriptFileName(att.name)) ||
+        /youtube|youtu\.be|油管|视频字幕|播客字幕|视频解读/i.test(
+          [latest.content, activeProject?.name, activeProject?.description, activeProject?.instructions]
+            .filter(Boolean)
+            .join(' '),
+        );
+      const youtubeToolsEnabled = capabilityProfile === 'workspace_admin' || youtubeContextDetected;
+      const allToolNames = workspaceTools.map((tool) => tool.name);
+      const rawAllowedTools = getAllowedToolNamesForAgent(agent, allToolNames);
+      const baseAllowedTools =
+        rawAllowedTools && youtubeToolsEnabled
+          ? new Set([...rawAllowedTools, 'search_youtube_videos', 'get_youtube_transcript'])
+          : rawAllowedTools;
+      const allowedTools = applyRuleToolGuardrails(baseAllowedTools, allToolNames, activeStyle, activePreset);
       let youtubeNotes: string[] = [];
-      if (youtubeEnabled) {
+      if (youtubeContextDetected) {
         const prefetched = await this.prefetchYoutubeUrls(run, latest, signal);
         latest = prefetched.latest;
         youtubeNotes = prefetched.notes;
@@ -475,12 +518,34 @@ export class AgentOrchestrator {
       const now = new Date();
       this.reportProgress(run, 'context');
       const timeZone = resolveTimeZone(snapshot.timeZone);
+      const ruleContract = compileRuleContract({
+        store: this.store,
+        globalRules: this.store.getGlobalRules(),
+        project: activeProject,
+        preset: activePreset,
+        style: activeStyle,
+        availablePresets: this.store.listRulePresets(),
+        now,
+        timeZone,
+      });
+      const dynamicYoutubeHint =
+        youtubeToolsEnabled && !agentYoutubeEnabled
+          ? '\nYouTube 原生能力已开启：需要检索视频或抓取字幕时直接调用 search_youtube_videos / get_youtube_transcript；若已附带字幕附件正文，直接基于原文回答。'
+          : '';
+      const systemPowerHint =
+        capabilityProfile === 'workspace_admin'
+          ? '\n全系统调用权限：你可以直接管理整个工作区——读写/批量整理笔记与子页面树、创建或更新项目空间（含固定指令、参考笔记与默认保存目录）、更新全局个人偏好（global_rules）与设置、归类对话到项目、搜索与提取 YouTube 视频字幕、导入导出备份以及跳转打开页面/项目/笔记/设置。遇到多步任务优先用 workspace_batch 一次串联执行。'
+          : '';
       const system = buildAgentSystemPrompt(agent, { now, timeZone })
-        + (this.opt.compactTools !== false ? '\n可用高层工具：workspace_query 可一次检索并读取命中页正文；create_page 可用 markdown 与 subpages 创建完整内容；edit_page 可用局部替换或追加完成编辑；workspace_batch 按顺序组合明确的任务。每步都受相同权限、版本和确认规则约束。仅使用实际返回的内容，未读部分按需继续读取；完成修改后说明具体改动。' : '')
+        + systemPowerHint
+        + dynamicYoutubeHint
+        + ruleContract
+        + (this.opt.compactTools !== false ? '\n可用高层工具：workspace_query 可一次检索并读取命中页正文或查询项目/设置；create_page 可用 markdown 与 subpages 创建完整内容；edit_page 可用局部替换或追加完成编辑；manage_workspace 可管理项目、全局个人偏好、对话与界面导航；workspace_batch 按顺序组合明确的任务。每步都受相同权限、版本和确认规则约束。仅使用实际返回的内容，未读部分按需继续读取；完成修改后说明具体改动。' : '')
         + uiReplyRulesForPrompt(latest.content);
       const previous = snapshot.continuationOf ? this.getRun(snapshot.continuationOf) : null;
       const replacedRun = snapshot.regenerateOf ? this.store.listRuns().find((item) => item.assistantMessageId === snapshot.regenerateOf) : undefined;
-      if (this.opt.fastPath !== false) {
+      const bypassFastPath = Boolean(activePreset || activeStyle?.writeMode === 'read_only' || activeStyle?.writeMode === 'create_only' || activeProject?.instructions?.trim());
+      if (this.opt.fastPath !== false && !bypassFastPath) {
         const match = await tryFastPath({ store: this.store, prompt: latest.content, scope,
           runId: snapshot.runId, threadId: thread.id, timeZone, now, allowedTools, capabilityProfile,
           forceConfirm: Boolean(snapshot.confirmDestructive), customInstructions: agent?.instructions,
@@ -503,7 +568,7 @@ export class AgentOrchestrator {
       const prior = retained.filter(m => m.id !== latest!.id && m.id !== snapshot.assistantMessageId && !m.supersededBy);
       // Only deterministic summaries of explicitly scoped documents are reused. Free-form chat and actions always run.
       const canCache = this.opt.responseCache !== false && !prior.length && !thread.contextCheckpoint
-        && !snapshot.regenerateOf && !snapshot.continuationOf && !latest.attachments?.length && !youtubeEnabled
+        && !snapshot.regenerateOf && !snapshot.continuationOf && !latest.attachments?.length && !youtubeContextDetected
         && scope.mode === 'page' && scope.pageIds.length > 0 && /总结|概括|提炼/.test(latest.content)
         && !/今天|现在|当前时间|最新|随机|重新|再来|today|now|latest|random/i.test(latest.content);
       const cacheKey = canCache ? buildChatCacheKey({modelRef:snapshot.modelRef,reasoningEffort:snapshot.reasoningEffort,

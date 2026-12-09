@@ -7,7 +7,7 @@ export const CACHEABLE_READ_TOOLS: ReadonlySet<string> = new Set([
   'workspace_query', 'search_workspace', 'list_pages', 'get_page', 'batch_get_pages', 'list_children',
   'find_duplicate_pages', 'find_broken_references', 'list_trash', 'list_recent',
   'list_page_revisions', 'read_page_revision', 'list_tool_operations', 'list_threads',
-  'get_thread', 'list_agents', 'list_attachments', 'read_attachment', 'read_conversation',
+  'get_thread', 'list_agents', 'list_projects', 'get_project', 'list_attachments', 'read_attachment', 'read_conversation',
   'attachment_references', 'get_settings', 'search_youtube_videos',
 ]);
 export const PARALLEL_READ_LIMIT = 4;
@@ -39,7 +39,7 @@ export class ToolReadCache {
   async read(name: string, args: Record<string, unknown>, opId: string, execute: () => Promise<ToolExecutionResult>): Promise<ToolExecutionResult> {
     // All observable dependencies, including backlinks, parsing status and undo history.
     const version = this.store.cacheVersion('pages', 'blocks', 'revisions', 'threads', 'messages', 'attachments',
-      'agents', 'recent', 'theme', 'aiAvatar', 'defaultModelRef', 'fastModelRef', 'toolOperations');
+      'agents', 'projects', 'recent', 'theme', 'globalRules', 'aiAvatar', 'defaultModelRef', 'fastModelRef', 'toolOperations');
     const key = version + ':' + canonicalArguments([name, args]);
     let entry = this.entries.get(key);
     if (entry) this.metrics.readCacheHits++;

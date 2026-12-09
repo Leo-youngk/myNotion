@@ -9,18 +9,23 @@ import {
   FolderInput,
   History,
   Image as ImageIcon,
+  Maximize2,
   Menu,
+  Minimize2,
   MoreHorizontal,
   Redo2,
   RotateCcw,
   Share,
+  SlidersHorizontal,
   Smile,
   Sparkles,
   Star,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
-import type { Block, Page, PageRevision, PageWithBlocks } from '../types/workspace';
+import type { Block, Page, PageRevision, PageWithBlocks, RulePreset } from '../types/workspace';
+import { WRITE_POLICY_LABELS } from '../lib/workspaceRules';
 import { api } from '../lib/api';
 import { getPageSync } from '../lib/offlineSync';
 import { pageCache } from '../lib/workspaceCache';
@@ -72,6 +77,14 @@ interface PageEditorViewProps {
   trackRecent?: boolean;
   /** Hide the back button (desktop default pane). */
   hideBack?: boolean;
+  /** Render inside the Claude right-hand split-screen artifact/note canvas. */
+  splitMode?: boolean;
+  splitExpanded?: boolean;
+  onToggleSplitExpand?: () => void;
+  onCloseSplit?: () => void;
+  /** One-tap Quick Action rule presets (inspired by Open Canvas) that run against this open note. */
+  quickActionPresets?: RulePreset[];
+  onRunQuickAction?: (preset: RulePreset, page: PageWithBlocks) => void;
 }
 
 function autoResizeTextarea(el: HTMLTextAreaElement | null) {
@@ -99,6 +112,12 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   onEditModeChange,
   trackRecent = true,
   hideBack = false,
+  splitMode = false,
+  splitExpanded = false,
+  onToggleSplitExpand,
+  onCloseSplit,
+  quickActionPresets = [],
+  onRunQuickAction,
 }) => {
   const initialCachedPage = pageCache.getSync(pageId) ?? null;
   const [page, setPage] = useState<PageWithBlocks | null>(() => initialCachedPage);
@@ -132,6 +151,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const [showCoverPicker, setShowCoverPicker] = useState(false);
   const [showMovePicker, setShowMovePicker] = useState(false);
   const [showOutlineSheet, setShowOutlineSheet] = useState(false);
+  const [showQuickActions, setShowQuickActions] = useState(false);
   const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
   const scrollY = useMotionValue(0);
   const headerTitleOpacity = useTransform(scrollY, [24, 72], [0, 1]);
@@ -513,14 +533,14 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     <div
       ref={setPortalContainer}
       data-glass-backdrop=""
-      className="relative flex-1 flex flex-col h-full min-h-0 bg-[#FFFFFF] dark:bg-[#191919]"
+      className="relative flex-1 flex flex-col h-full min-h-0 bg-[var(--surface-elevated)]"
     >
-      {/* Top bar — Native Notion iOS sticky collapsed title + editing undo/redo/done */}
+      {/* Top bar — Claude Split Canvas / Native iOS sticky collapsed title + Quick Actions */}
       <header
         data-ui-header
         data-glass-skip=""
-        className="relative shrink-0 z-20 px-2.5 sm:px-3.5 pb-1.5 min-h-[44px] flex items-center justify-between gap-2 bg-[#FFFFFF]/[0.97] dark:bg-[#191919]/[0.97]"
-        style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 8px))' }}
+        className="relative shrink-0 z-20 px-2.5 sm:px-3.5 pb-1.5 min-h-[46px] flex items-center justify-between gap-2 bg-[var(--surface-elevated)]/96"
+        style={{ paddingTop: splitMode ? '10px' : 'calc(var(--safe-top) + var(--top-clearance, 8px))' }}
       >
         <motion.div
           aria-hidden="true"
@@ -604,7 +624,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                   setEditorFocused(false);
                 }}
                 aria-label="完成编辑"
-                className="notion-press h-8 px-2.5 rounded-full text-[15px] font-semibold text-[#2383E2] hover:bg-[#2383E2]/10"
+                className="notion-press h-8 px-2.5 rounded-full text-[15px] font-semibold text-[var(--accent-brand)] hover:bg-[var(--accent-soft)]"
               >
                 完成
               </button>
@@ -615,9 +635,22 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               data-glass-press="subtle"
               onClick={exportPageMarkdown}
               aria-label="导出或分享页面"
-              className="sm:hidden notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+              className="sm:hidden notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#141413] dark:text-[#ECEBE6] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
             >
               <Share className="w-[18px] h-[18px]" strokeWidth={1.8} />
+            </button>
+          )}
+
+          {!isReadOnly && quickActionPresets.length > 0 && onRunQuickAction && (
+            <button
+              type="button"
+              onClick={() => setShowQuickActions(true)}
+              aria-label="对当前笔记运行快捷规则"
+              title="对当前笔记运行快捷规则"
+              className="h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent-brand)] bg-[var(--accent-soft)] hover:brightness-95 transition-all whitespace-nowrap shrink-0"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">快捷规则</span>
             </button>
           )}
 
@@ -626,11 +659,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             data-glass-press="subtle"
             onClick={(e) => askPageAi(rectOf(e.currentTarget))}
             aria-label="向当前页提问 AI"
-            title="针对此页问 AI"
-            className="hidden sm:flex h-8 px-2.5 rounded-lg items-center gap-1.5 text-[14px] text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            title="引用此页问 AI"
+            className="hidden sm:flex h-8 px-2.5 rounded-lg items-center gap-1.5 text-[13.5px] text-[#141413] dark:text-[#ECEBE6] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] whitespace-nowrap shrink-0"
           >
-            <NotionAiAvatar size={18} />
-            <span>问 AI</span>
+            <NotionAiAvatar size={17} />
+            <span>{splitMode ? '引用到对话' : '问 AI'}</span>
           </button>
 
           {!isEditing && (
@@ -639,9 +672,37 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               data-glass-press="subtle"
               onClick={() => setShowPageActions(true)}
               aria-label="页面更多操作"
-              className="notion-press w-9 h-9 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+              className="notion-press w-9 h-9 rounded-lg flex items-center justify-center text-[#141413] dark:text-[#ECEBE6] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
             >
-              <MoreHorizontal className="w-[19px] h-[19px]" />
+              <MoreHorizontal className="w-[18px] h-[18px]" />
+            </button>
+          )}
+
+          {splitMode && onToggleSplitExpand && (
+            <button
+              type="button"
+              onClick={onToggleSplitExpand}
+              aria-label={splitExpanded ? '恢复分屏' : '展开全屏编辑'}
+              title={splitExpanded ? '恢复分屏' : '展开全屏编辑'}
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-[#5E5D59] dark:text-[#A3A29C] hover:text-[#141413] dark:hover:text-[#ECEBE6] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            >
+              {splitExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
+          )}
+
+          {splitMode && onCloseSplit && (
+            <button
+              type="button"
+              onClick={() => {
+                editorRef.current?.flush();
+                void sync.flush();
+                onCloseSplit();
+              }}
+              aria-label="关闭分屏笔记"
+              title="关闭分屏笔记"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-[#5E5D59] dark:text-[#A3A29C] hover:text-[#141413] dark:hover:text-[#ECEBE6] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+            >
+              <X className="w-4 h-4" />
             </button>
           )}
         </div>
@@ -828,7 +889,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               rows={1}
               placeholder="无标题"
               aria-label="页面标题"
-              className="notion-title w-full bg-transparent resize-none overflow-hidden text-[30px] sm:text-[40px] font-bold tracking-[-0.015em] leading-[1.2] text-[#191919] dark:text-[#EBEBEB] placeholder:text-[#191919]/20 dark:placeholder:text-white/15 focus:outline-none"
+              className="notion-title claude-serif w-full bg-transparent resize-none overflow-hidden text-[30px] sm:text-[38px] font-medium tracking-[-0.02em] leading-[1.2] text-[#141413] dark:text-[#ECEBE6] placeholder:text-[#141413]/20 dark:placeholder:text-white/15 focus:outline-none"
             />
           </div>
 
@@ -876,9 +937,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       </main>
 
-      {/* Native Notion iOS 26 Reading Mode Floating Liquid Glass Dock */}
+      {/* Native iOS Reading Mode Floating Dock (hidden in desktop splitMode) */}
       <AnimatePresence initial={false}>
-        {!isEditing && (
+        {!isEditing && !splitMode && (
           <motion.div
             key="reading-dock"
             data-glass-skip=""
@@ -893,19 +954,19 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
               variant="dock"
               onClick={openOutlineSheet}
               aria-label="页面目录大纲"
-              className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+              className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#141413] dark:text-[#ECEBE6]"
             >
               <Menu className="relative z-10 w-[22px] h-[22px]" strokeWidth={2} />
             </NotionGlassButton>
             <NotionGlassButton
               variant="dock"
               onClick={(e) => askPageAi(rectOf(e.currentTarget))}
-              aria-label="万事问 AI"
+              aria-label="引用此页问 AI"
               className="notion-glass-clear pointer-events-auto flex-1 h-12 rounded-full pl-2 pr-4 flex items-center gap-2.5 text-left min-w-0"
             >
               <NotionAiAvatar size={32} disc="white" className="relative z-10 shrink-0" />
-              <span className="relative z-10 text-[17px] text-[#73726E] dark:text-[#9B9A97] truncate select-none">
-                万事问 AI
+              <span className="relative z-10 text-[16px] text-[#5E5D59] dark:text-[#A3A29C] truncate select-none">
+                引用此页问 AI
               </span>
             </NotionGlassButton>
             {!isReadOnly && (
@@ -913,7 +974,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
                 variant="dock"
                 onClick={createSubpage}
                 aria-label="新建子页面"
-                className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#191919] dark:text-[#EBEBEB]"
+                className="notion-glass-clear pointer-events-auto shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-[#141413] dark:text-[#ECEBE6]"
               >
                 <NotionComposeIcon className="relative z-10 w-[24px] h-[24px]" />
               </NotionGlassButton>
@@ -921,6 +982,49 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* One-Tap Quick Actions Sheet (runs a fixed RulePreset directly against this note) */}
+      <ActionSheet
+        open={showQuickActions}
+        title="快捷规则动作"
+        subtitle={`一键按固定规则处理《${titleLabel}》`}
+        onClose={() => setShowQuickActions(false)}
+      >
+        <div className="space-y-1 p-1">
+          {quickActionPresets.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={async () => {
+                setShowQuickActions(false);
+                editorRef.current?.flush();
+                await sync.flush();
+                if (pageRef.current && onRunQuickAction) {
+                  onRunQuickAction(preset, pageRef.current);
+                }
+              }}
+              className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.045] dark:hover:bg-white/[0.06]"
+            >
+              <span className="w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-brand)] flex items-center justify-center shrink-0">
+                <SlidersHorizontal className="w-4 h-4" />
+              </span>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[14.5px] font-medium text-[#141413] dark:text-[#ECEBE6] truncate">
+                    {preset.name}
+                  </span>
+                  <span className="text-[11.5px] text-[#8F8E8A] shrink-0">
+                    {WRITE_POLICY_LABELS[preset.writePolicy].short}
+                  </span>
+                </div>
+                <div className="text-[12.5px] text-[#73726C] dark:text-[#9A9993] truncate">
+                  {preset.description || preset.promptInstruction}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+      </ActionSheet>
 
       {/* Page Outline / Table of Contents Sheet */}
       <ActionSheet

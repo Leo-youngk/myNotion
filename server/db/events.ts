@@ -11,7 +11,7 @@ export class WorkspaceEvents {
   private snapshots = new Map<string, string>();
 
   constructor(db: WorkspaceDatabase) {
-    this.capture(db, new Set(['pages', 'threads', 'agents', 'attachments', 'theme', 'recent']));
+    this.capture(db, new Set(['pages', 'threads', 'agents', 'projects', 'rulePresets', 'outputStyles', 'attachments', 'theme', 'globalRules', 'recent']));
   }
 
   append(db: WorkspaceDatabase, fields: ReadonlySet<WorkspaceField>, context: EventContext, entities?: ReadonlyMap<WorkspaceField, ReadonlySet<string>>): WorkspaceEvent[] {
@@ -33,7 +33,15 @@ export class WorkspaceEvents {
       remove: (item: T) => Change,
     ) => {
       const seen = new Set<string>();
-      const field = ({ 'page:': 'pages', 'thread:': 'threads', 'agent:': 'agents', 'attachment:': 'attachments' } as const)[prefix as 'page:'];
+      const field = ({
+        'page:': 'pages',
+        'thread:': 'threads',
+        'agent:': 'agents',
+        'project:': 'projects',
+        'preset:': 'rulePresets',
+        'style:': 'outputStyles',
+        'attachment:': 'attachments',
+      } as const)[prefix as 'page:'];
       const hint = entities?.get(field);
       for (const item of records) {
         const key = prefix + item.id;
@@ -66,13 +74,26 @@ export class WorkspaceEvents {
       diff('agent:', db.agents, (agent) => ({ type: 'agent.updated', entityId: agent.id, agent }),
         (agent) => ({ type: 'agent.deleted', entityId: agent.id }));
     }
+    if (fields.has('projects')) {
+      diff('project:', db.projects || [], (project) => ({ type: 'project.updated', entityId: project.id, project }),
+        (project) => ({ type: 'project.deleted', entityId: project.id }));
+    }
+    if (fields.has('rulePresets')) {
+      diff('preset:', db.rulePresets || [], (preset) => ({ type: 'preset.updated', entityId: preset.id, preset }),
+        (preset) => ({ type: 'preset.deleted', entityId: preset.id }));
+    }
+    if (fields.has('outputStyles')) {
+      diff('style:', db.outputStyles || [], (style) => ({ type: 'style.updated', entityId: style.id, style }),
+        (style) => ({ type: 'style.deleted', entityId: style.id }));
+    }
     if (fields.has('attachments')) {
       diff('attachment:', db.attachments.map(({ id, parseStatus, parseError }) => ({ id, parseStatus, parseError })),
         ({ id }) => ({ type: 'attachment.updated', entityId: id }), ({ id }) => ({ type: 'attachment.updated', entityId: id }));
     }
-    if (fields.has('theme') || fields.has('defaultModelRef') || fields.has('fastModelRef') || fields.has('aiAvatar')) {
+    if (fields.has('theme') || fields.has('defaultModelRef') || fields.has('fastModelRef') || fields.has('aiAvatar') || fields.has('globalRules')) {
       changes.push({ type: 'settings.updated', entityId: 'workspace', settings: {
         theme: db.theme,
+        globalRules: db.globalRules ?? '',
         defaultModelRef: db.defaultModelRef,
         fastModelRef: db.fastModelRef || '',
         aiAvatar: normalizeAiAvatarId(db.aiAvatar),

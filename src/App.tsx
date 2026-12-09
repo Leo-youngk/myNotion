@@ -1,6 +1,6 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { animate, AnimatePresence, motion, MotionConfig, useMotionValue, useTransform } from 'motion/react';
+import { AnimatePresence, motion, MotionConfig, useTransform } from 'motion/react';
 import type {
   AiAvatarId,
   BootstrapPayload,
@@ -9,7 +9,9 @@ import type {
   ContextScope,
   Page,
   PageWithBlocks,
+  RulePreset,
   ThemePreference,
+  WorkspaceProject,
 } from './types/workspace';
 import { api } from './lib/api';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
@@ -19,17 +21,24 @@ import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCach
 import { blocksToMarkdown } from './lib/workspaceLogic';
 import { clearPagePresentations } from './lib/pagePresentation';
 import { applyWorkspaceEvents } from './lib/workspaceEvents';
+import { BUILT_IN_OUTPUT_STYLES, BUILT_IN_RULE_PRESETS, DEFAULT_STYLE_ID } from './lib/workspaceRules';
 import { NOTION_SPRINGS } from './lib/motion';
 import { warmWhenIdle } from './lib/idleWarmup';
 import { CoalescedTask } from './lib/coalescedTask';
 import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
-import { TopCapsuleNav, type MainTab } from './components/TopCapsuleNav';
-import { HomeView } from './components/HomeView';
-import { ChatsView } from './components/ChatsView';
-import { FloatingDock } from './components/FloatingDock';
+import { useKeyboardOpen } from './lib/viewport';
+import { ClaudeSidebar } from './components/ClaudeSidebar';
+import { ClaudeBottomTabs, type ClaudePrimaryTab } from './components/ClaudeBottomTabs';
+import { ClaudeChatsListView, ClaudeNotesListView } from './components/ClaudeListsView';
+import {
+  ClaudeProjectsListView,
+  ProjectEditorModal,
+  ProjectWorkspaceView,
+  type ProjectStarterTemplate,
+} from './components/ProjectWorkspaceView';
 import { PageEditorView } from './components/PageEditorView';
-import { NotionAiAvatar } from './components/NotionIcons';
+import type { PendingQuickAction } from './components/AiChatPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
 import {
@@ -45,9 +54,6 @@ import {
 } from './components/MobileOverlayShell';
 import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT, requestBlockNavigation, setRegisteredPages } from './editor/pagesRegistry';
 
-// Secondary screens load on demand (and are warmed on idle) to keep cold start light.
-// Caching the resolved AiChatPanel component lets blank chat open mount synchronously inside
-// flushSync so tapping "万事问 AI" focuses the textarea on the very first tap (including iOS).
 type AiChatPanelComponent = typeof import('./components/AiChatPanel').AiChatPanel;
 let resolvedAiChatPanel: AiChatPanelComponent | null = null;
 let aiChatPanelImport: Promise<{ default: AiChatPanelComponent }> | null = null;
@@ -68,61 +74,81 @@ const SettingsView = lazyWithReload(() => loadSettingsView().then((m) => ({ defa
 
 const screenFallback = <div className="flex-1 bg-[var(--surface-home)]" />;
 
+type MainView = 'chat' | 'chats' | 'projects' | 'project' | 'notes';
+
 type OverlayRoute =
   | { kind: 'page'; pageId: string }
-  | { kind: 'chat'; threadId: string | null; scope: ContextScope; agentId: string }
   | { kind: 'search' }
   | { kind: 'settings' };
 
-type LocationRoute = OverlayRoute | { kind: 'none' };
+interface ChatSessionState {
+  threadId: string | null;
+  scope: ContextScope;
+  agentId: string;
+  projectId: string | null;
+  styleId: string | null;
+  presetId: string | null;
+  focusKey: number;
+}
 
 interface ToastAction {
   label: string;
   run: () => void;
 }
 
-/** One screen in the mobile navigation stack. Layers below the top stay mounted (page under the AI card). */
 interface NavEntry {
   key: number;
   route: OverlayRoute;
   presentation: Presentation;
   origin: RectLike | null;
   layer: LayerMotion;
-  /** We pushed a browser history entry for it, so closing it should `history.back()`. */
   tracked: boolean;
   animateIn: boolean;
 }
 
 const WORKSPACE_SCOPE: ContextScope = { mode: 'workspace', pageIds: [] };
 
-function parseLocationToRoute(pathname: string): { tab?: MainTab; overlay: LocationRoute } {
-  if (pathname === '/chats') return { tab: 'chats', overlay: { kind: 'none' } };
-  if (pathname === '/search') return { overlay: { kind: 'search' } };
-  if (pathname === '/settings') return { overlay: { kind: 'settings' } };
+function parseInitialPath(pathname: string): {
+  mainView: MainView;
+  threadId: string | null;
+  projectId: string | null;
+  pageId: string | null;
+  overlay: OverlayRoute | null;
+} {
+  if (pathname === '/rules') {
+    return { mainView: 'projects', threadId: null, projectId: null, pageId: null, overlay: null };
+  }
+  if (pathname === '/search') {
+    return { mainView: 'chat', threadId: null, projectId: null, pageId: null, overlay: { kind: 'search' } };
+  }
+  if (pathname === '/settings') {
+    return { mainView: 'chat', threadId: null, projectId: null, pageId: null, overlay: { kind: 'settings' } };
+  }
+  if (pathname.startsWith('/project/')) {
+    const projectId = decodeURIComponent(pathname.slice(9));
+    if (projectId) return { mainView: 'project', threadId: null, projectId, pageId: null, overlay: null };
+  }
   if (pathname.startsWith('/page/')) {
     const pageId = decodeURIComponent(pathname.slice(6));
-    if (pageId) return { overlay: { kind: 'page', pageId } };
+    if (pageId) return { mainView: 'chat', threadId: null, projectId: null, pageId, overlay: { kind: 'page', pageId } };
   }
   if (pathname.startsWith('/chat/')) {
     const rawId = decodeURIComponent(pathname.slice(6));
     return {
-      overlay: {
-        kind: 'chat',
-        threadId: rawId === 'new' ? null : rawId,
-        scope: WORKSPACE_SCOPE,
-        agentId: 'agent-personal',
-      },
+      mainView: 'chat',
+      threadId: rawId === 'new' ? null : rawId,
+      projectId: null,
+      pageId: null,
+      overlay: null,
     };
   }
-  return { tab: 'home', overlay: { kind: 'none' } };
+  return { mainView: 'chat', threadId: null, projectId: null, pageId: null, overlay: null };
 }
 
 function pathForRoute(route: OverlayRoute): string {
   switch (route.kind) {
     case 'page':
       return `/page/${encodeURIComponent(route.pageId)}`;
-    case 'chat':
-      return route.threadId ? `/chat/${encodeURIComponent(route.threadId)}` : '/chat/new';
     case 'search':
       return '/search';
     case 'settings':
@@ -130,14 +156,9 @@ function pathForRoute(route: OverlayRoute): string {
   }
 }
 
-const tabPath = (tab: MainTab) => (tab === 'home' ? '/' : '/chats');
-
 function sameRoute(a: OverlayRoute, b: OverlayRoute): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === 'page' && b.kind === 'page') return a.pageId === b.pageId;
-  if (a.kind === 'chat' && b.kind === 'chat') {
-    return a.threadId === b.threadId && (a.threadId !== null || a.agentId === b.agentId);
-  }
   return true;
 }
 
@@ -152,7 +173,7 @@ function applyThemeToDocument(theme: ThemePreference) {
     (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.classList.toggle('dark', isDark);
   const meta = document.getElementById('mynotion-theme-color');
-  if (meta) meta.setAttribute('content', isDark ? '#191919' : '#F9F9F8');
+  if (meta) meta.setAttribute('content', isDark ? '#262624' : '#FAF9F5');
   try {
     localStorage.setItem('notion_pwa_theme', theme);
   } catch {
@@ -175,35 +196,64 @@ function useMediaQuery(query: string): boolean {
 export default function App() {
   const isOnline = useOnlineStatus();
   const isDesktop = useMediaQuery('(min-width: 768px)');
-  const isWide = useMediaQuery('(min-width: 1180px)');
+  const isLargeDesktop = useMediaQuery('(min-width: 1024px)');
   const isDesktopRef = useRef(isDesktop);
   isDesktopRef.current = isDesktop;
 
-  const [sideAi, setSideAi] = useState<{
-    scope: ContextScope;
-    agentId: string;
-    threadId: string | null;
-    key: number;
-  } | null>(null);
+  const initialParsed = useMemo(() => parseInitialPath(window.location.pathname), []);
 
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const dataRef = useRef(data);
   dataRef.current = data;
-  const [activeTab, setActiveTab] = useState<MainTab>(() => {
-    const parsed = parseLocationToRoute(window.location.pathname);
-    if (parsed.tab) return parsed.tab;
-    try {
-      if (localStorage.getItem('notion_last_tab') === 'chats') return 'chats';
-    } catch {
-      // ignore
-    }
-    return 'home';
+
+  // Primary Claude App Stage State
+  const [mainView, setMainView] = useState<MainView>(initialParsed.mainView);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(initialParsed.projectId);
+  const [chatSession, setChatSession] = useState<ChatSessionState>({
+    threadId: initialParsed.threadId,
+    scope: WORKSPACE_SCOPE,
+    agentId: 'agent-personal',
+    projectId: initialParsed.projectId,
+    styleId: DEFAULT_STYLE_ID,
+    presetId: null,
+    focusKey: 1,
   });
-  const activeTabRef = useRef(activeTab);
-  activeTabRef.current = activeTab;
-  // The search field owns its keystrokes; remembering them must not re-render every overlay.
+  const [pendingQuickAction, setPendingQuickAction] = useState<PendingQuickAction | null>(null);
+  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ text: string; nonce: number } | null>(null);
+  const isKeyboardOpen = useKeyboardOpen();
+
+  // Sidebar & Split-Screen Canvas State
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const drawerSwipeRef = useRef<{
+    startX: number;
+    startY: number;
+    startTime: number;
+    mode: 'open' | 'close';
+    locked: 'h' | 'v' | null;
+  } | null>(null);
+  const [splitPageId, setSplitPageId] = useState<string | null>(() =>
+    typeof window !== 'undefined' && window.innerWidth >= 768 ? initialParsed.pageId : null
+  );
+  const [splitExpanded, setSplitExpanded] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [creatingProjectStarter, setCreatingProjectStarter] = useState<ProjectStarterTemplate | null>(null);
+
+  // Desktop modal overlays (Search / Settings)
+  const [desktopModal, setDesktopModal] = useState<'search' | 'settings' | null>(() => {
+    if (typeof window !== 'undefined' && window.innerWidth >= 768) {
+      if (initialParsed.overlay?.kind === 'search') return 'search';
+      if (initialParsed.overlay?.kind === 'settings') return 'settings';
+    }
+    return null;
+  });
+
   const searchQuery = useRef('');
-  const setSearchQuery = useStableCallback((query: string) => { searchQuery.current = query; });
+  const setSearchQuery = useStableCallback((query: string) => {
+    searchQuery.current = query;
+  });
   const [toast, setToast] = useState<{ msg: string; action?: ToastAction } | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
   const needsLoginRef = useRef(false);
@@ -211,15 +261,9 @@ export default function App() {
   const [sessionOpen, setSessionOpen] = useState(false);
   const [openTrashOnSettings, setOpenTrashOnSettings] = useState(false);
   const toastTimer = useRef<number | null>(null);
-  const pagerRef = useRef<HTMLDivElement | null>(null);
-  const pagerAnimRef = useRef<{ stop: () => void } | null>(null);
-  const pagerScrubbingRef = useRef(false);
-
-  // Pager position drives the top capsules directly — no React render per scroll frame.
-  const tabProgress = useMotionValue(activeTab === 'chats' ? 1 : 0);
 
   // ---------------------------------------------------------------------------------------------
-  // Navigation stack
+  // Mobile Navigation Stack (Edge-swipe-back overlays for iPhone PWA)
   // ---------------------------------------------------------------------------------------------
   const navSeq = useRef(0);
   const baseLayerRef = useRef<LayerMotion | null>(null);
@@ -241,24 +285,27 @@ export default function App() {
   });
 
   const [stack, setStack] = useState<NavEntry[]>(() => {
-    const parsed = parseLocationToRoute(window.location.pathname).overlay;
-    if (parsed.kind === 'none') return [];
-    const presentation: Presentation = parsed.kind === 'chat' && parsed.threadId === null ? 'modal' : 'push';
-    return [makeEntry(parsed, presentation, { tracked: false, open: true })];
+    if (typeof window !== 'undefined' && window.innerWidth >= 768) return [];
+    if (!initialParsed.overlay) return [];
+    return [makeEntry(initialParsed.overlay, 'push', { tracked: false, open: true })];
   });
   const [exiting, setExiting] = useState<NavEntry[]>([]);
   const stackRef = useRef(stack);
   const skipPopRef = useRef(0);
   const pendingReplaceRef = useRef<string | null>(null);
-  const lastPressRef = useRef<{ rect: RectLike; at: number } | null>(null);
 
   const commitStack = (next: NavEntry[]) => {
     stackRef.current = next;
     setStack(next);
   };
 
+  const basePath = () => {
+    if (mainView === 'project' && activeProjectId) return `/project/${encodeURIComponent(activeProjectId)}`;
+    return chatSession.threadId ? `/chat/${encodeURIComponent(chatSession.threadId)}` : '/';
+  };
+
   const topPathOf = (entries: NavEntry[]) =>
-    entries.length > 0 ? pathForRoute(entries[entries.length - 1].route) : tabPath(activeTabRef.current);
+    entries.length > 0 ? pathForRoute(entries[entries.length - 1].route) : basePath();
 
   const startExit = (entry: NavEntry) => {
     setExiting((prev) => [...prev, entry]);
@@ -267,14 +314,12 @@ export default function App() {
     });
   };
 
-  const pushRoute = (route: OverlayRoute, presentation: Presentation, origin?: RectLike | null) => {
+  const pushMobileRoute = (route: OverlayRoute) => {
     const cur = stackRef.current;
     const top = cur[cur.length - 1];
     if (top && sameRoute(top.route, route)) return;
-    const desktop = isDesktopRef.current;
-    const entry = makeEntry(route, presentation, { origin, tracked: true, open: desktop });
-    // Desktop shows a single detail pane, so it replaces instead of stacking.
-    const next = desktop ? [entry] : [...cur, entry];
+    const entry = makeEntry(route, 'push', { tracked: true, open: false });
+    const next = [...cur, entry];
     commitStack(next);
     window.history.pushState({ mynotionDepth: next.length }, '', pathForRoute(route));
   };
@@ -296,54 +341,18 @@ export default function App() {
     }
   };
 
-  /** Close the top card and push a new screen in the same history slot (AI card → "查看" page). */
-  const replaceTop = (route: OverlayRoute, presentation: Presentation) => {
+  const popAllMobile = () => {
     const cur = stackRef.current;
-    const top = cur[cur.length - 1];
-    if (!top || isDesktopRef.current) {
-      pushRoute(route, presentation);
-      return;
-    }
-    const below = cur[cur.length - 2];
-    if (below && sameRoute(below.route, route)) {
-      popTop();
-      return;
-    }
-    const entry = makeEntry(route, presentation, { tracked: top.tracked, open: false });
-    commitStack([...cur.slice(0, -1), entry]);
-    startExit(top);
-    window.history.replaceState(window.history.state, '', pathForRoute(route));
-  };
-
-  const popAll = (targetTab: MainTab) => {
-    const cur = stackRef.current;
-    if (cur.length === 0) {
-      window.history.replaceState({ mynotionDepth: 0 }, '', tabPath(targetTab));
-      return;
-    }
+    if (cur.length === 0) return;
     commitStack([]);
     if (!isDesktopRef.current) startExit(cur[cur.length - 1]);
     let tracked = 0;
     for (let i = cur.length - 1; i >= 0 && cur[i].tracked; i--) tracked += 1;
     if (!isDesktopRef.current && tracked > 0 && historyDepth() === cur.length) {
       skipPopRef.current += 1;
-      pendingReplaceRef.current = tabPath(targetTab);
+      pendingReplaceRef.current = basePath();
       window.history.go(-tracked);
-    } else {
-      window.history.replaceState({ mynotionDepth: 0 }, '', tabPath(targetTab));
     }
-  };
-
-  const updateEntryRoute = (key: number, update: (route: OverlayRoute) => OverlayRoute) => {
-    const cur = stackRef.current;
-    const idx = cur.findIndex((e) => e.key === key);
-    if (idx < 0) return;
-    const route = update(cur[idx].route);
-    if (route === cur[idx].route) return;
-    const next = cur.slice();
-    next[idx] = { ...cur[idx], route };
-    commitStack(next);
-    if (idx === next.length - 1) window.history.replaceState(window.history.state, '', pathForRoute(route));
   };
 
   const handleGestureDismissed = (key: number) => {
@@ -352,27 +361,13 @@ export default function App() {
     else commitStack(cur.filter((e) => e.key !== key));
   };
 
-  // Capture clicked control rect on capture-phase click on mobile only (desktop never runs origin-rect card zooms,
-  // so skipping getBoundingClientRect eliminates forced layout reflows on every desktop click).
+  // Sync sidebar open state when resizing across large desktop breakpoint
   useEffect(() => {
-    const onClickCapture = (e: MouseEvent) => {
-      if (isDesktopRef.current) return;
-      const el = (e.target as Element | null)?.closest?.('button, [role="button"], a');
-      if (!el) return;
-      const r = el.getBoundingClientRect();
-      lastPressRef.current = { rect: { x: r.left, y: r.top, width: r.width, height: r.height }, at: performance.now() };
-    };
-    document.addEventListener('click', onClickCapture, { capture: true, passive: true });
-    return () => document.removeEventListener('click', onClickCapture, { capture: true });
-  }, []);
-
-  const recentPressRect = (): RectLike | null => {
-    const lp = lastPressRef.current;
-    return lp && performance.now() - lp.at < 1200 ? lp.rect : null;
-  };
+    if (isLargeDesktop) setSidebarOpen(true);
+  }, [isLargeDesktop]);
 
   // ---------------------------------------------------------------------------------------------
-  // Data
+  // Notifications & Bootstrap
   // ---------------------------------------------------------------------------------------------
   const notify = useCallback((msg: string, action?: ToastAction) => {
     setToast({ msg, action });
@@ -385,19 +380,29 @@ export default function App() {
   const warmedThreadsRef = useRef(false);
   const refreshBootstrap = useCallback((): Promise<boolean> => {
     if (refreshRef.current) return refreshRef.current;
-    refreshRef.current = api.getBootstrap().then((fresh) => {
-      if (needsLoginRef.current) return false;
-      if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
-      cursorRef.current = fresh.eventCursor ?? 0;
-      try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
-      setSessionOpen(true);
-      dataRef.current = fresh;
-      setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
-      applyThemeToDocument(fresh.theme);
-      if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
-      void offlineStore.setBootstrap(fresh);
-      return true;
-    }).catch(() => false).finally(() => { refreshRef.current = null; });
+    refreshRef.current = api
+      .getBootstrap()
+      .then((fresh) => {
+        if (needsLoginRef.current) return false;
+        if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
+        cursorRef.current = fresh.eventCursor ?? 0;
+        try {
+          localStorage.setItem('mynotion-cache-session', 'active');
+        } catch {
+          /* storage unavailable */
+        }
+        setSessionOpen(true);
+        dataRef.current = fresh;
+        setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
+        applyThemeToDocument(fresh.theme);
+        if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
+        void offlineStore.setBootstrap(fresh);
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        refreshRef.current = null;
+      });
     return refreshRef.current;
   }, []);
 
@@ -412,14 +417,21 @@ export default function App() {
     warmedThreadsRef.current = false;
     commitStack([]);
     setExiting([]);
-    setSideAi(null);
+    setSplitPageId(null);
+    setSplitExpanded(false);
+    setDesktopModal(null);
+    setMobileDrawerOpen(false);
     setSearchQuery('');
     setOpenTrashOnSettings(false);
     clearPageSyncSessions();
     threadCache.clear();
     pageCache.clear();
     try {
-      try { localStorage.removeItem('mynotion-cache-session'); } catch { /* storage unavailable */ }
+      try {
+        localStorage.removeItem('mynotion-cache-session');
+      } catch {
+        /* storage unavailable */
+      }
       await offlineStore.clearPrivate();
     } catch {
       notify('本地缓存未能清理，请在 Safari 网站设置中删除本应用数据。');
@@ -427,17 +439,28 @@ export default function App() {
   });
 
   useEffect(() => {
-    const onAuth = () => { void endSession(); };
+    const onAuth = () => {
+      void endSession();
+    };
     window.addEventListener('mynotion:auth-required', onAuth);
     return () => window.removeEventListener('mynotion:auth-required', onAuth);
   }, [endSession]);
 
-  useEffect(() => warmWhenIdle([
-    loadAiChatPanel,
-    () => import('./editor/NotionEditor'),
-    loadSearchView,
-    loadSettingsView,
-  ]), []);
+  useEffect(
+    () =>
+      warmWhenIdle([
+        loadAiChatPanel,
+        () => import('./editor/NotionEditor'),
+        loadSearchView,
+        loadSettingsView,
+      ]),
+    []
+  );
+
+  // Immediately kick off AiChatPanel load since it's the primary landing stage
+  useEffect(() => {
+    void loadAiChatPanel();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -461,20 +484,20 @@ export default function App() {
       applyThemeToDocument(cached.theme);
       if (cached.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(cached.aiAvatar));
     };
-    // Stale-while-revalidate startup: paint cached workspace immediately (sub-50ms on iOS PWA)
-    // while refreshing from the server in parallel.
     const boot = async () => {
       if (cancelled || needsLoginRef.current) return;
       void loadOffline();
-      if (cancelled || needsLoginRef.current || await refreshBootstrap() || cancelled || needsLoginRef.current) return;
+      if (cancelled || needsLoginRef.current || (await refreshBootstrap()) || cancelled || needsLoginRef.current) return;
       await loadOffline();
       if (!cancelled && !needsLoginRef.current) timer = window.setTimeout(boot, Math.min(30_000, 1500 * 2 ** attempt++));
     };
     void boot();
-    return () => { cancelled = true; window.clearTimeout(timer); };
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [refreshBootstrap]);
 
-  // Warm top recent AI threads and recent pages on idle so opening recent items is instant.
   useEffect(() => {
     if (!sessionOpen || needsLogin || !data || warmedThreadsRef.current) return;
     const topThreads = data.threads.slice(0, 3);
@@ -487,12 +510,8 @@ export default function App() {
     warmedThreadsRef.current = true;
     const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
     const warmWorkspace = () => {
-      for (const t of topThreads) {
-        threadCache.prefetch(t.id);
-      }
-      for (const pid of fallbackPageIds) {
-        pageCache.prefetch(pid);
-      }
+      for (const t of topThreads) threadCache.prefetch(t.id);
+      for (const pid of fallbackPageIds) pageCache.prefetch(pid);
     };
     if (idle) idle(warmWorkspace);
     else window.setTimeout(warmWorkspace, 900);
@@ -512,7 +531,7 @@ export default function App() {
     };
   }, [isOnline, needsLogin]);
 
-  // Browser back / forward (and our own history.back() calls, which are skipped).
+  // Browser back / forward
   useEffect(() => {
     const onPopState = () => {
       if (skipPopRef.current > 0) {
@@ -523,39 +542,42 @@ export default function App() {
         }
         return;
       }
-      const parsed = parseLocationToRoute(window.location.pathname);
-      if (parsed.tab) {
-        activeTabRef.current = parsed.tab;
-        setActiveTab(parsed.tab);
-        scrollPagerTo(parsed.tab);
+      const parsed = parseInitialPath(window.location.pathname);
+      if (isDesktopRef.current) {
+        setMainView(parsed.mainView);
+        if (parsed.projectId) setActiveProjectId(parsed.projectId);
+        if (parsed.pageId) setSplitPageId(parsed.pageId);
+        if (parsed.overlay?.kind === 'search') setDesktopModal('search');
+        else if (parsed.overlay?.kind === 'settings') setDesktopModal('settings');
+        else setDesktopModal(null);
+        return;
       }
       const cur = stackRef.current;
-      const route = parsed.overlay;
-      if (route.kind === 'none') {
+      if (!parsed.overlay) {
         if (cur.length > 0) {
           commitStack([]);
-          if (!isDesktopRef.current) startExit(cur[cur.length - 1]);
+          startExit(cur[cur.length - 1]);
         }
+        setMainView(parsed.mainView);
+        if (parsed.projectId) setActiveProjectId(parsed.projectId);
         return;
       }
       const depth = historyDepth();
-      if (depth !== null && depth > 0 && depth < cur.length && sameRoute(cur[depth - 1].route, route)) {
+      if (depth !== null && depth > 0 && depth < cur.length && sameRoute(cur[depth - 1].route, parsed.overlay)) {
         commitStack(cur.slice(0, depth));
-        if (!isDesktopRef.current) startExit(cur[cur.length - 1]);
+        startExit(cur[cur.length - 1]);
         return;
       }
-      if (cur.length > 0 && sameRoute(cur[cur.length - 1].route, route)) return;
-      if (cur.length >= 2 && sameRoute(cur[cur.length - 2].route, route)) {
+      if (cur.length > 0 && sameRoute(cur[cur.length - 1].route, parsed.overlay)) return;
+      if (cur.length >= 2 && sameRoute(cur[cur.length - 2].route, parsed.overlay)) {
         popTop({ syncHistory: false });
         return;
       }
-      const presentation: Presentation = route.kind === 'chat' && route.threadId === null ? 'modal' : 'push';
-      const entry = makeEntry(route, presentation, { tracked: true, open: isDesktopRef.current });
-      commitStack(isDesktopRef.current ? [entry] : [...cur, entry]);
+      const entry = makeEntry(parsed.overlay, 'push', { tracked: true, open: false });
+      commitStack([...cur, entry]);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-    // Handlers only read refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -567,259 +589,28 @@ export default function App() {
     return () => mq.removeEventListener('change', handler);
   }, [data?.theme]);
 
-  // ---------------------------------------------------------------------------------------------
-  // Home ⇄ Chats pager (native scroll-snap)
-  // ---------------------------------------------------------------------------------------------
+  // Global keyboard shortcuts (Cmd/Ctrl+K Search, Cmd/Ctrl+\ Toggle Sidebar)
   useEffect(() => {
-    if (!sessionOpen || needsLogin) return;
-    const pager = pagerRef.current;
-    if (pager && activeTabRef.current === 'chats' && pager.clientWidth > 0) {
-      pager.scrollTo({ left: pager.clientWidth, behavior: 'instant' });
-      tabProgress.set(1);
-    } else if (pager && activeTabRef.current === 'home') {
-      tabProgress.set(0);
-    }
-  }, [tabProgress, sessionOpen, needsLogin]);
-
-  useEffect(() => {
-    if (!sessionOpen || needsLogin) return;
-    const pager = pagerRef.current;
-    if (!pager) return;
-    let settleTimer: number | null = null;
-
-    const commitTab = (idx: number) => {
-      const nextTab: MainTab = idx >= 1 ? 'chats' : 'home';
-      if (activeTabRef.current === nextTab) return;
-      activeTabRef.current = nextTab;
-      setActiveTab(nextTab);
-      try {
-        localStorage.setItem('notion_last_tab', nextTab);
-      } catch {
-        // ignore
-      }
-      if (stackRef.current.length === 0) {
-        window.history.replaceState(window.history.state, '', tabPath(nextTab));
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        handleOpenSearch();
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        if (isDesktopRef.current) setSidebarOpen((v) => !v);
+        else setMobileDrawerOpen((v) => !v);
+      } else if (e.key === 'Escape' && desktopModal) {
+        setDesktopModal(null);
       }
     };
-
-    const commitFromPosition = () => {
-      if (pagerAnimRef.current || pagerScrubbingRef.current) return;
-      const w = pager.clientWidth;
-      if (w > 0) {
-        const idx = Math.round(pager.scrollLeft / w);
-        tabProgress.set(Math.max(0, Math.min(1, pager.scrollLeft / w)));
-        commitTab(idx);
-      }
-    };
-
-    // `scrollsnapchange` / `scrollend` aren't fired reliably by every engine (or for every input type),
-    // so a settle timer backs them up. Committing is idempotent.
-    const onScroll = () => {
-      if (pagerAnimRef.current || pagerScrubbingRef.current) return;
-      const w = pager.clientWidth;
-      if (w > 0) tabProgress.set(Math.max(0, Math.min(1, pager.scrollLeft / w)));
-      if (settleTimer !== null) window.clearTimeout(settleTimer);
-      settleTimer = window.setTimeout(commitFromPosition, 140);
-    };
-
-    const cancelProgrammaticGlide = () => {
-      if (pagerAnimRef.current) {
-        pagerAnimRef.current.stop();
-        pagerAnimRef.current = null;
-        pager.style.scrollSnapType = '';
-      }
-    };
-
-    pager.addEventListener('scroll', onScroll, { passive: true });
-    pager.addEventListener('scrollsnapchange', commitFromPosition);
-    pager.addEventListener('scrollend', commitFromPosition);
-    pager.addEventListener('touchstart', cancelProgrammaticGlide, { passive: true });
-    pager.addEventListener('wheel', cancelProgrammaticGlide, { passive: true });
-    return () => {
-      cancelProgrammaticGlide();
-      pager.removeEventListener('scroll', onScroll);
-      pager.removeEventListener('scrollsnapchange', commitFromPosition);
-      pager.removeEventListener('scrollend', commitFromPosition);
-      pager.removeEventListener('touchstart', cancelProgrammaticGlide);
-      pager.removeEventListener('wheel', cancelProgrammaticGlide);
-      if (settleTimer !== null) window.clearTimeout(settleTimer);
-    };
-  }, [tabProgress, sessionOpen, needsLogin]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desktopModal]);
 
   // ---------------------------------------------------------------------------------------------
-  // Actions (stable identities so memoized Home / Chats / Dock skip unrelated renders)
+  // Workspace Event Sync
   // ---------------------------------------------------------------------------------------------
-  const scrollPagerTo = (tab: MainTab) => {
-    const pager = pagerRef.current;
-    const targetProgress = tab === 'chats' ? 1 : 0;
-    if (pagerAnimRef.current) {
-      pagerAnimRef.current.stop();
-      pagerAnimRef.current = null;
-      if (pager) pager.style.scrollSnapType = '';
-    }
-    if (pager && pager.clientWidth > 0) {
-      const w = pager.clientWidth;
-      const targetLeft = tab === 'chats' ? w : 0;
-      const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      if (prefersReduced || Math.abs(pager.scrollLeft - targetLeft) < 1) {
-        pager.scrollLeft = targetLeft;
-        pager.style.scrollSnapType = '';
-        tabProgress.set(targetProgress);
-        return;
-      }
-      // Temporarily suspend scroll-snap-type during spring glide so iOS Safari never fights programmatic scroll.
-      pager.style.scrollSnapType = 'none';
-      let finished = false;
-      const finalize = (snapToTarget: boolean) => {
-        if (finished) return;
-        finished = true;
-        if (snapToTarget) {
-          pager.scrollLeft = targetLeft;
-          tabProgress.set(targetProgress);
-        }
-        pager.style.scrollSnapType = '';
-        if (pagerAnimRef.current === controls) pagerAnimRef.current = null;
-      };
-      const controls = animate(pager.scrollLeft, targetLeft, {
-        type: 'spring',
-        stiffness: 380,
-        damping: 36,
-        mass: 0.85,
-        restDelta: 0.5,
-        onUpdate: (latest) => {
-          pager.scrollLeft = latest;
-          tabProgress.set(Math.max(0, Math.min(1, latest / w)));
-        },
-        onComplete: () => finalize(true),
-        onStop: () => finalize(false),
-      });
-      pagerAnimRef.current = controls;
-    } else {
-      if (pager) pager.style.scrollSnapType = '';
-      tabProgress.set(targetProgress);
-    }
-  };
-
-  const handleSelectTab = useStableCallback((tab: MainTab) => {
-    activeTabRef.current = tab;
-    setActiveTab(tab);
-    try {
-      localStorage.setItem('notion_last_tab', tab);
-    } catch {
-      // ignore
-    }
-    scrollPagerTo(tab);
-    if (!isDesktopRef.current && stackRef.current.length > 0) popAll(tab);
-    else if (stackRef.current.length === 0) window.history.replaceState(window.history.state, '', tabPath(tab));
-  });
-
-  const handleTabScrubStart = useStableCallback(() => {
-    const pager = pagerRef.current;
-    if (pagerAnimRef.current) {
-      pagerAnimRef.current.stop();
-      pagerAnimRef.current = null;
-    }
-    pagerScrubbingRef.current = true;
-    if (pager) pager.style.scrollSnapType = 'none';
-  });
-
-  const handleTabScrubProgress = useStableCallback((p: number) => {
-    const clamped = Math.max(0, Math.min(1, p));
-    tabProgress.set(clamped);
-    const pager = pagerRef.current;
-    if (pager && pager.clientWidth > 0) {
-      pager.scrollLeft = clamped * pager.clientWidth;
-    }
-  });
-
-  const handleTabScrubEnd = useStableCallback((target: MainTab) => {
-    pagerScrubbingRef.current = false;
-    if (pagerRef.current) pagerRef.current.style.scrollSnapType = '';
-    handleSelectTab(target);
-  });
-
-  const handleOpenPage = useStableCallback((pageId: string) => {
-    pageCache.prefetch(pageId);
-    const route: OverlayRoute = { kind: 'page', pageId };
-    const cur = stackRef.current;
-    const top = cur[cur.length - 1];
-    if (!isDesktopRef.current && top?.presentation === 'modal') replaceTop(route, 'push');
-    else pushRoute(route, 'push');
-  });
-
-  const handleOpenThread = useStableCallback((threadId: string) => {
-    pushRoute(
-      { kind: 'chat', threadId, scope: WORKSPACE_SCOPE, agentId: dataRef.current?.agents[0]?.id || 'agent-personal' },
-      'push'
-    );
-  });
-
-  const handleOpenBlankAi = useStableCallback(
-    (options?: { scope?: ContextScope; agentId?: string; presentation?: Presentation; origin?: RectLike | null }) => {
-      const open = () => {
-        pushRoute(
-          {
-            kind: 'chat',
-            threadId: null,
-            scope: options?.scope || WORKSPACE_SCOPE,
-            agentId: options?.agentId || dataRef.current?.agents[0]?.id || 'agent-personal',
-          },
-          options?.presentation ?? 'modal',
-          options?.origin ?? recentPressRect()
-        );
-      };
-      if (resolvedAiChatPanel) {
-        try {
-          flushSync(open);
-          return;
-        } catch {
-          // Fall back to regular async state update if invoked inside an active render/effect.
-        }
-      }
-      open();
-    }
-  );
-
-  const handleOpenSearch = useStableCallback(() => pushRoute({ kind: 'search' }, 'push'));
-  const handleOpenSettings = useStableCallback(() => pushRoute({ kind: 'settings' }, 'push'));
-  const handleOpenTrash = useStableCallback(() => {
-    setOpenTrashOnSettings(true);
-    handleOpenSettings();
-  });
-  const handleCloseOverlay = useStableCallback(() => popTop());
-
-  const handleCreatePage = useStableCallback(async (parentId: string | null) => {
-    try {
-      const created = await api.createPage({ parentId, title: '' });
-      pageCache.commit(created);
-      getPageSync(created.id).seedSnapshotIfEmpty(created);
-      void refreshBootstrap();
-      handleOpenPage(created.id);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '新建页面失败');
-    }
-  });
-
-  const handleToggleFavorite = useStableCallback(async (page: Page) => {
-    try {
-      await api.updatePageMeta(page.id, { favorite: !page.favorite });
-      await handleWorkspaceMutated();
-      notify(page.favorite ? '已取消收藏' : '已加入收藏');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '操作失败');
-    }
-  });
-
-  const handleMovePage = useStableCallback(async (pageId: string, newParentId: string | null) => {
-    try {
-      await api.updatePageMeta(pageId, { parentId: newParentId });
-      await handleWorkspaceMutated();
-      notify('已移动页面');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '移动失败');
-    }
-  });
-
   const removeEntriesWhere = (match: (route: OverlayRoute) => boolean) => {
     const cur = stackRef.current;
     if (cur.length > 0 && match(cur[cur.length - 1].route)) popTop();
@@ -827,219 +618,78 @@ export default function App() {
     if (rest.length !== stackRef.current.length) commitStack(rest);
   };
 
-  const handleTrashPage = useStableCallback(async (pageId: string) => {
-    try {
-      await api.trashPage(pageId);
-      removeEntriesWhere((r) => r.kind === 'page' && r.pageId === pageId);
-      await handleWorkspaceMutated();
-      notify('已移入回收站', { label: '撤销', run: () => void handleRestorePage(pageId) });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '删除失败');
-    }
-  });
-
-  const handleRestorePage = useStableCallback(async (pageId: string) => {
-    try {
-      await api.restorePage(pageId);
-      await handleWorkspaceMutated();
-      notify('已恢复页面');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '恢复失败');
-    }
-  });
-
-  const handlePermanentDeletePage = useStableCallback(async (pageId: string) => {
-    try {
-      await api.permanentlyDeletePage(pageId);
-      await handleWorkspaceMutated();
-      notify('已彻底删除页面');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '删除失败');
-    }
-  });
-
-  // Autosaves call this constantly; only touch app state when something the lists show changed.
-  const handlePageMutated = useStableCallback((updated: PageWithBlocks) => {
-    setData((prev) => {
-      if (!prev) return prev;
-      const existing = prev.pages.find((p) => p.id === updated.id);
-      if (
-        existing &&
-        existing.title === updated.title &&
-        existing.icon === updated.icon &&
-        existing.coverKey === updated.coverKey &&
-        existing.favorite === updated.favorite &&
-        existing.parentId === updated.parentId
-      ) {
-        return prev;
-      }
-      const pages = prev.pages.map((p) =>
-        p.id === updated.id
-          ? {
-              ...p,
-              title: updated.title,
-              icon: updated.icon,
-              coverKey: updated.coverKey,
-              favorite: updated.favorite,
-              parentId: updated.parentId,
-              revision: updated.revision,
-              updatedAt: updated.updatedAt,
-            }
-          : p
-      );
-      const recent = prev.recent.map((r) =>
-        r.kind === 'page' && r.targetId === updated.id ? { ...r, title: updated.title || '无标题', icon: updated.icon } : r
-      );
-      return { ...prev, pages, recent };
-    });
-  });
-
-  const handleRenameThread = useStableCallback(async (threadId: string, title: string) => {
-    try {
-      await api.updateThread(threadId, { title });
-      await handleWorkspaceMutated();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '重命名失败');
-    }
-  });
-
-  const handleTogglePinThread = useStableCallback(async (thread: ChatThread) => {
-    try {
-      await api.updateThread(thread.id, { pinned: !thread.pinned });
-      await handleWorkspaceMutated();
-      notify(thread.pinned ? '已取消置顶' : '已置顶对话');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '操作失败');
-    }
-  });
-
-  const handleDeleteThread = useStableCallback(async (threadId: string) => {
-    try {
-      await api.deleteThread(threadId);
-      threadCache.remove(threadId);
-      removeEntriesWhere((r) => r.kind === 'chat' && r.threadId === threadId);
-      await handleWorkspaceMutated();
-      notify('已删除对话');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '删除失败');
-    }
-  });
-
-  const handleSaveAgent = useStableCallback(async (agent: Parameters<typeof api.saveAgent>[0]) => {
-    try {
-      await api.saveAgent(agent);
-      await handleWorkspaceMutated();
-      notify('已保存个人代理');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '保存代理失败');
-      throw err;
-    }
-  });
-
-  const handleDeleteAgent = useStableCallback(async (agentId: string) => {
-    try {
-      await api.deleteAgent(agentId);
-      await handleWorkspaceMutated();
-      notify('已删除代理');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '删除代理失败');
-      throw err;
-    }
-  });
-
-  const handleChangeTheme = useStableCallback(async (theme: ThemePreference) => {
-    applyThemeToDocument(theme);
-    setData((prev) => (prev ? { ...prev, theme } : prev));
-    try {
-      await api.updateSettings({ theme });
-    } catch {
-      // local preference already applied
-    }
-  });
-
-  const handleChangeAiAvatar = useStableCallback(async (aiAvatar: AiAvatarId) => {
-    setGlobalAiAvatar(aiAvatar);
-    setData((prev) => (prev ? { ...prev, aiAvatar } : prev));
-    notify(`已切换头像为「${getAiAvatarMeta(aiAvatar).name}」`);
-    try {
-      await api.updateSettings({ aiAvatar });
-    } catch {
-      // local preference already applied and will persist on next sync
-    }
-  });
-
-  const handleChangeDefaultModel = useStableCallback(async (defaultModelRef: string) => {
-    setData((prev) => (prev ? { ...prev, defaultModelRef } : prev));
-    try {
-      await api.updateSettings({ defaultModelRef });
-      notify('已更新默认模型');
-    } catch {
-      notify('更新默认模型失败');
-    }
-  });
-
-  const handleChangeFastModel = useStableCallback((m: string) => {
-    setData((prev) => (prev ? { ...prev, fastModelRef: m } : prev));
-    api
-      .updateSettings({ fastModelRef: m })
-      .then(() => notify('已更新编辑器 AI 模型'))
-      .catch(() => notify('更新失败'));
-  });
-
-  const handleOpenHistory = useStableCallback(() => {
-    handleSelectTab('chats');
-    if (stackRef.current.length > 0) popAll('chats');
-  });
-
   const eventFetch = useRef(new CoalescedTask());
-  const handleWorkspaceMutated = useStableCallback((): Promise<void> => eventFetch.current.run(async () => {
-    const after = cursorRef.current;
-    if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
-    await api.getWorkspaceEvents(after).then(async ({ cursor, reset, events }) => {
-      if (cursorRef.current !== after || !dataRef.current) return;
-      if (reset) {
-        cursorRef.current = null;
-        await refreshBootstrap();
-        return;
-      }
-      if (!events.length) return;
-      const fresh = applyWorkspaceEvents(dataRef.current, events, cursor);
-      cursorRef.current = cursor;
-      dataRef.current = fresh;
-      setData(fresh);
-      if (events.some((event) => event.type === 'settings.updated')) {
-        applyThemeToDocument(fresh.theme);
-        if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
-      }
-      void offlineStore.setBootstrap(fresh);
-      const changedPages = new Set<string>();
-      const removedPages = new Set<string>();
-      const removedThreads = new Set<string>();
-      for (const event of events) {
-        if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
-        else if ('page' in event) { changedPages.add(event.entityId); removedPages.delete(event.entityId); }
-        if ('pageId' in event) changedPages.add(event.pageId);
-        if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
-        if (event.type === 'thread.updated' && event.source === 'ai') window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
-      }
-      for (const id of removedPages) {
-        pageCache.remove(id);
-        getPageSync(id).receiveMissing();
-      }
-      for (const id of removedThreads) threadCache.remove(id);
-      removeEntriesWhere((route) => (route.kind === 'page' && removedPages.has(route.pageId))
-        || (route.kind === 'chat' && Boolean(route.threadId && removedThreads.has(route.threadId))));
-      for (const id of changedPages) if (!removedPages.has(id)) {
-        pageCache.invalidate(id);
-        window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
-      }
-      window.dispatchEvent(new Event('mynotion:workspace-index'));
-    }).catch(() => {});
-  }));
+  const handleWorkspaceMutated = useStableCallback((): Promise<void> =>
+    eventFetch.current.run(async () => {
+      const after = cursorRef.current;
+      if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
+      await api
+        .getWorkspaceEvents(after)
+        .then(async ({ cursor, reset, events }) => {
+          if (cursorRef.current !== after || !dataRef.current) return;
+          if (reset) {
+            cursorRef.current = null;
+            await refreshBootstrap();
+            return;
+          }
+          if (!events.length) return;
+          const fresh = applyWorkspaceEvents(dataRef.current, events, cursor);
+          cursorRef.current = cursor;
+          dataRef.current = fresh;
+          setData(fresh);
+          if (events.some((event) => event.type === 'settings.updated')) {
+            applyThemeToDocument(fresh.theme);
+            if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
+          }
+          void offlineStore.setBootstrap(fresh);
+          const changedPages = new Set<string>();
+          const removedPages = new Set<string>();
+          const removedThreads = new Set<string>();
+          for (const event of events) {
+            if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
+            else if ('page' in event) {
+              changedPages.add(event.entityId);
+              removedPages.delete(event.entityId);
+            }
+            if ('pageId' in event) changedPages.add(event.pageId);
+            if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
+            if (event.type === 'thread.updated' && event.source === 'ai') {
+              window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
+              setChatSession((prev) =>
+                prev.threadId === event.thread.id
+                  ? {
+                      ...prev,
+                      projectId: event.thread.projectId ?? null,
+                      styleId: event.thread.styleId ?? prev.styleId,
+                    }
+                  : prev
+              );
+            }
+          }
+          for (const id of removedPages) {
+            pageCache.remove(id);
+            getPageSync(id).receiveMissing();
+          }
+          if (splitPageId && removedPages.has(splitPageId)) {
+            setSplitPageId(null);
+            setSplitExpanded(false);
+          }
+          for (const id of removedThreads) threadCache.remove(id);
+          removeEntriesWhere((route) => route.kind === 'page' && removedPages.has(route.pageId));
+          for (const id of changedPages) {
+            if (!removedPages.has(id)) {
+              pageCache.invalidate(id);
+              window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
+            }
+          }
+          window.dispatchEvent(new Event('mynotion:workspace-index'));
+        })
+        .catch(() => {});
+    })
+  );
 
   const workspaceReady = Boolean(data);
   const hasActiveThreads = Boolean(data?.threads.some((thread) => thread.state === 'streaming'));
-  const runningThreadIds = useMemo(() => new Set(data?.threads.filter((thread) => thread.state === 'streaming').map((thread) => thread.id) ?? []), [data?.threads]);
   useEffect(() => {
     if (!isOnline || needsLogin || !workspaceReady) return;
     let timer: number | undefined;
@@ -1084,29 +734,9 @@ export default function App() {
     };
   }, [isOnline, needsLogin, workspaceReady, hasActiveThreads, handleWorkspaceMutated]);
 
-  useEffect(() => {
-    const onSaved = (event: Event) => {
-      handlePageMutated((event as CustomEvent<PageWithBlocks>).detail);
-      void handleWorkspaceMutated();
-    };
-    window.addEventListener(PAGE_SYNC_EVENT, onSaved);
-    return () => window.removeEventListener(PAGE_SYNC_EVENT, onSaved);
-  }, [handlePageMutated, handleWorkspaceMutated]);
-
-  const handleStartNewChat = useStableCallback((agentId?: string) => handleOpenBlankAi({ agentId, presentation: 'modal' }));
-  const handleDockAskAi = useStableCallback((origin: RectLike) => handleOpenBlankAi({ presentation: 'modal', origin }));
-  const handleDockCompose = useStableCallback(() => {
-    if (activeTabRef.current === 'home') void handleCreatePage(null);
-    else handleOpenBlankAi({ presentation: 'modal' });
-  });
-  const handleHomeCreatePage = useStableCallback((pid: string | null) => void handleCreatePage(pid));
-  const handleHomeToggleFavorite = useStableCallback((p: Page) => void handleToggleFavorite(p));
-  const handleHomeMovePage = useStableCallback((pid: string, parent: string | null) => void handleMovePage(pid, parent));
-  const handleHomeTrashPage = useStableCallback((pid: string) => void handleTrashPage(pid));
-  const handleChatsRename = useStableCallback((tid: string, title: string) => void handleRenameThread(tid, title));
-  const handleChatsTogglePin = useStableCallback((t: ChatThread) => void handleTogglePinThread(t));
-  const handleChatsDelete = useStableCallback((tid: string) => void handleDeleteThread(tid));
-
+  // ---------------------------------------------------------------------------------------------
+  // Navigation & Workspace Actions
+  // ---------------------------------------------------------------------------------------------
   const pages = data?.pages || [];
   useEffect(() => {
     setRegisteredPages(data?.pages || []);
@@ -1116,42 +746,494 @@ export default function App() {
   const recent = data?.recent || [];
   const agents = data?.agents || [];
   const providers = data?.providers || [];
+  const projects = data?.projects || [];
+  const rulePresets = useMemo(
+    () => (data?.rulePresets?.length ? data.rulePresets : [...BUILT_IN_RULE_PRESETS]),
+    [data?.rulePresets]
+  );
+  const outputStyles = useMemo(
+    () => (data?.outputStyles?.length ? data.outputStyles : [...BUILT_IN_OUTPUT_STYLES]),
+    [data?.outputStyles]
+  );
+  const globalRules = data?.globalRules || '';
   const defaultModelRef = data?.defaultModelRef || '';
 
-  const topEntry = stack[stack.length - 1] || null;
-  const activePageId = topEntry?.route.kind === 'page' ? topEntry.route.pageId : null;
-  const activeThreadId = topEntry?.route.kind === 'chat' ? topEntry.route.threadId : null;
+  const quickActionPresets = useMemo(
+    () => rulePresets.filter((p) => p.showInQuickActions !== false),
+    [rulePresets]
+  );
 
-  // Wide desktop: page AI opens as a side panel next to the page (like Notion), so edits are visible live.
+  const handleOpenPage = useStableCallback((pageId: string) => {
+    pageCache.prefetch(pageId);
+    setMobileDrawerOpen(false);
+    setDesktopModal(null);
+    if (isDesktopRef.current) {
+      setSplitPageId(pageId);
+      return;
+    }
+    pushMobileRoute({ kind: 'page', pageId });
+  });
+
+  const handleStartNewChat = useStableCallback(
+    (opts?: { projectId?: string | null; presetId?: string | null; scope?: ContextScope; agentId?: string }) => {
+      const targetProjectId = opts?.projectId ?? null;
+      const proj = targetProjectId ? dataRef.current?.projects?.find((p) => p.id === targetProjectId) : null;
+      const nextSession: ChatSessionState = {
+        threadId: null,
+        scope: opts?.scope || WORKSPACE_SCOPE,
+        agentId: opts?.agentId || proj?.defaultAgentId || dataRef.current?.agents[0]?.id || 'agent-personal',
+        projectId: targetProjectId,
+        styleId: proj?.defaultStyleId || DEFAULT_STYLE_ID,
+        presetId: opts?.presetId ?? null,
+        focusKey: Date.now(),
+      };
+      const apply = () => {
+        setMobileDrawerOpen(false);
+        setDesktopModal(null);
+        setSplitExpanded(false);
+        setMainView('chat');
+        setActiveProjectId(targetProjectId);
+        setChatSession(nextSession);
+        if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
+        window.history.replaceState({ mynotionDepth: 0 }, '', '/');
+      };
+      if (resolvedAiChatPanel) {
+        try {
+          flushSync(apply);
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      apply();
+    }
+  );
+
+  const handleSelectThread = useStableCallback((thread: ChatThread) => {
+    setMobileDrawerOpen(false);
+    setDesktopModal(null);
+    setSplitExpanded(false);
+    setMainView('chat');
+    setActiveProjectId(thread.projectId ?? null);
+    setChatSession({
+      threadId: thread.id,
+      scope: thread.scope || WORKSPACE_SCOPE,
+      agentId: thread.agentId || dataRef.current?.agents[0]?.id || 'agent-personal',
+      projectId: thread.projectId ?? null,
+      styleId: thread.styleId || DEFAULT_STYLE_ID,
+      presetId: thread.activePresetId ?? null,
+      focusKey: Date.now(),
+    });
+    if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
+    window.history.replaceState({ mynotionDepth: 0 }, '', `/chat/${encodeURIComponent(thread.id)}`);
+  });
+
+  const handleOpenThreadById = useStableCallback((threadId: string) => {
+    const found = dataRef.current?.threads.find((t) => t.id === threadId);
+    if (found) {
+      handleSelectThread(found);
+      return;
+    }
+    setMobileDrawerOpen(false);
+    setDesktopModal(null);
+    setSplitExpanded(false);
+    setMainView('chat');
+    setChatSession((prev) => ({ ...prev, threadId, focusKey: Date.now() }));
+    if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
+  });
+
+  const handleSelectProject = useStableCallback((projectId: string) => {
+    setMobileDrawerOpen(false);
+    setDesktopModal(null);
+    setSplitExpanded(false);
+    setActiveProjectId(projectId);
+    setMainView('project');
+    if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
+    window.history.replaceState({ mynotionDepth: 0 }, '', `/project/${encodeURIComponent(projectId)}`);
+  });
+
+  const handleOpenCreateProject = useStableCallback((starter?: ProjectStarterTemplate) => {
+    setMobileDrawerOpen(false);
+    setCreatingProjectStarter(starter ?? null);
+    setCreatingProject(true);
+  });
+
+  const handleOpenSearch = useStableCallback(() => {
+    setMobileDrawerOpen(false);
+    if (isDesktopRef.current) {
+      setDesktopModal('search');
+      return;
+    }
+    pushMobileRoute({ kind: 'search' });
+  });
+
+  const handleOpenSettings = useStableCallback(() => {
+    setMobileDrawerOpen(false);
+    if (isDesktopRef.current) {
+      setDesktopModal('settings');
+      return;
+    }
+    pushMobileRoute({ kind: 'settings' });
+  });
+
+  const handleCloseOverlay = useStableCallback(() => {
+    if (isDesktopRef.current) {
+      setDesktopModal(null);
+      return;
+    }
+    popTop();
+  });
+
+  const handleToggleSplitNote = useStableCallback(() => {
+    if (splitPageId) {
+      setSplitPageId(null);
+      setSplitExpanded(false);
+      return;
+    }
+    const candidate =
+      chatSession.scope.pageIds[0] ||
+      recent.find((r) => r.kind === 'page')?.targetId ||
+      pages[0]?.id ||
+      null;
+    if (candidate) {
+      pageCache.prefetch(candidate);
+      setSplitPageId(candidate);
+    } else {
+      void handleCreatePage(null);
+    }
+  });
+
+  const handleCreatePage = useStableCallback(async (parentId: string | null = null) => {
+    try {
+      const created = await api.createPage({ parentId, title: '' });
+      pageCache.commit(created);
+      getPageSync(created.id).seedSnapshotIfEmpty(created);
+      void refreshBootstrap();
+      handleOpenPage(created.id);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '新建页面失败');
+    }
+  });
+
+  const handleTrashPage = useStableCallback(async (pageId: string) => {
+    try {
+      await api.trashPage(pageId);
+      if (splitPageId === pageId) {
+        setSplitPageId(null);
+        setSplitExpanded(false);
+      }
+      removeEntriesWhere((r) => r.kind === 'page' && r.pageId === pageId);
+      await handleWorkspaceMutated();
+      notify('已移入回收站', { label: '撤销', run: () => void handleRestorePage(pageId) });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除失败');
+    }
+  });
+
+  const handleRestorePage = useStableCallback(async (pageId: string) => {
+    try {
+      await api.restorePage(pageId);
+      await handleWorkspaceMutated();
+      notify('已恢复页面');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '恢复失败');
+    }
+  });
+
+  const handlePermanentDeletePage = useStableCallback(async (pageId: string) => {
+    try {
+      await api.permanentlyDeletePage(pageId);
+      await handleWorkspaceMutated();
+      notify('已彻底删除页面');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除失败');
+    }
+  });
+
+  const handlePageMutated = useStableCallback((updated: PageWithBlocks) => {
+    setData((prev) => {
+      if (!prev) return prev;
+      const existing = prev.pages.find((p) => p.id === updated.id);
+      if (
+        existing &&
+        existing.title === updated.title &&
+        existing.icon === updated.icon &&
+        existing.coverKey === updated.coverKey &&
+        existing.favorite === updated.favorite &&
+        existing.parentId === updated.parentId
+      ) {
+        return prev;
+      }
+      const nextPages = prev.pages.map((p) =>
+        p.id === updated.id
+          ? {
+              ...p,
+              title: updated.title,
+              icon: updated.icon,
+              coverKey: updated.coverKey,
+              favorite: updated.favorite,
+              parentId: updated.parentId,
+              revision: updated.revision,
+              updatedAt: updated.updatedAt,
+            }
+          : p
+      );
+      const nextRecent = prev.recent.map((r) =>
+        r.kind === 'page' && r.targetId === updated.id ? { ...r, title: updated.title || '无标题', icon: updated.icon } : r
+      );
+      return { ...prev, pages: nextPages, recent: nextRecent };
+    });
+  });
+
+  useEffect(() => {
+    const onSaved = (event: Event) => {
+      handlePageMutated((event as CustomEvent<PageWithBlocks>).detail);
+      void handleWorkspaceMutated();
+    };
+    window.addEventListener(PAGE_SYNC_EVENT, onSaved);
+    return () => window.removeEventListener(PAGE_SYNC_EVENT, onSaved);
+  }, [handlePageMutated, handleWorkspaceMutated]);
+
+  const handleTogglePinThread = useStableCallback(async (thread: ChatThread) => {
+    try {
+      await api.updateThread(thread.id, { pinned: !thread.pinned });
+      await handleWorkspaceMutated();
+      notify(thread.pinned ? '已取消置顶' : '已置顶对话');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '操作失败');
+    }
+  });
+
+  const handleDeleteThread = useStableCallback(async (threadId: string) => {
+    try {
+      await api.deleteThread(threadId);
+      threadCache.remove(threadId);
+      if (chatSession.threadId === threadId) {
+        setChatSession((prev) => ({ ...prev, threadId: null, focusKey: Date.now() }));
+      }
+      await handleWorkspaceMutated();
+      notify('已删除对话');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除失败');
+    }
+  });
+
+  // Rules, Projects, Presets & Styles CRUD
+  const handleSaveGlobalRules = useStableCallback(async (rules: string) => {
+    try {
+      await api.updateSettings({ globalRules: rules });
+      setData((prev) => (prev ? { ...prev, globalRules: rules } : prev));
+      await handleWorkspaceMutated();
+      notify('已保存个人偏好');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '保存个人偏好失败');
+      throw err;
+    }
+  });
+
+  const handleSaveProject = useStableCallback(async (project: Parameters<typeof api.saveProject>[0]) => {
+    try {
+      const res = await api.saveProject(project);
+      setData((prev) => (prev ? { ...prev, projects: res.projects } : prev));
+      await handleWorkspaceMutated();
+      notify(project.id ? '已更新项目' : '已创建项目');
+      if (!project.id && res.project?.id) {
+        setActiveProjectId(res.project.id);
+        setMainView('project');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '保存项目失败');
+      throw err;
+    }
+  });
+
+  const handleDeleteProject = useStableCallback(async (projectId: string) => {
+    try {
+      const res = await api.deleteProject(projectId);
+      setData((prev) => (prev ? { ...prev, projects: res.projects } : prev));
+      if (activeProjectId === projectId) {
+        setActiveProjectId(null);
+        setMainView('projects');
+      }
+      if (chatSession.projectId === projectId) {
+        setChatSession((prev) => ({ ...prev, projectId: null }));
+      }
+      await handleWorkspaceMutated();
+      notify('已删除项目');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除项目失败');
+      throw err;
+    }
+  });
+
+  const handleCreateKnowledgePage = useStableCallback(async (project: WorkspaceProject) => {
+    try {
+      const created = await api.createPage({
+        parentId: project.defaultParentPageId ?? null,
+        title: '',
+      });
+      pageCache.commit(created);
+      getPageSync(created.id).seedSnapshotIfEmpty(created);
+      const nextKnowledgeIds = Array.from(new Set([...project.knowledgePageIds, created.id]));
+      const res = await api.saveProject({
+        id: project.id,
+        name: project.name,
+        knowledgePageIds: nextKnowledgeIds,
+      });
+      setData((prev) => (prev ? { ...prev, projects: res.projects } : prev));
+      void refreshBootstrap();
+      handleOpenPage(created.id);
+      notify(`已新建并挂载到「${project.name}」`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '新建参考笔记失败');
+    }
+  });
+
+  // Page -> AI handoffs
   const openPageAi = useStableCallback(
-    (pageObj: PageWithBlocks, selection?: { blockId: string; text: string }, origin?: RectLike) => {
+    (pageObj: PageWithBlocks, selection?: { blockId: string; text: string }) => {
       const scope: ContextScope = {
         mode: 'page',
         pageIds: [pageObj.id],
         selection: selection ? { pageId: pageObj.id, blockId: selection.blockId, text: selection.text } : undefined,
       };
-      if (isDesktopRef.current && isWide) {
-        const openSide = () => {
-          setSideAi({ scope, agentId: dataRef.current?.agents[0]?.id || 'agent-personal', threadId: null, key: Date.now() });
-        };
-        if (resolvedAiChatPanel) {
-          try {
-            flushSync(openSide);
-            return;
-          } catch {
-            // Fall through to async update.
-          }
-        }
-        openSide();
-        return;
+      setSplitExpanded(false);
+      setMainView('chat');
+      setChatSession((prev) => ({
+        ...prev,
+        scope,
+        focusKey: Date.now(),
+      }));
+      if (!isDesktopRef.current && stackRef.current.length > 0) {
+        popAllMobile();
       }
-      handleOpenBlankAi({ scope, origin });
+      notify(`已将《${pageObj.title || '无标题'}》引用到对话`);
     }
   );
 
+  const handleRunQuickAction = useStableCallback((preset: RulePreset, pageObj: PageWithBlocks) => {
+    setSplitExpanded(false);
+    setMainView('chat');
+    if (!isDesktopRef.current && stackRef.current.length > 0) {
+      popAllMobile();
+    }
+    setPendingQuickAction({
+      presetId: preset.id,
+      pageId: pageObj.id,
+      pageTitle: pageObj.title || '无标题',
+      nonce: Date.now(),
+    });
+  });
+
+  const handleChangeTheme = useStableCallback(async (theme: ThemePreference) => {
+    applyThemeToDocument(theme);
+    setData((prev) => (prev ? { ...prev, theme } : prev));
+    try {
+      await api.updateSettings({ theme });
+    } catch {
+      // local preference already applied
+    }
+  });
+
+  const handleChangeAiAvatar = useStableCallback(async (aiAvatar: AiAvatarId) => {
+    setGlobalAiAvatar(aiAvatar);
+    setData((prev) => (prev ? { ...prev, aiAvatar } : prev));
+    notify(`已切换头像为「${getAiAvatarMeta(aiAvatar).name}」`);
+    try {
+      await api.updateSettings({ aiAvatar });
+    } catch {
+      // local preference already applied
+    }
+  });
+
+  const handleChangeDefaultModel = useStableCallback(async (nextDefault: string) => {
+    setData((prev) => (prev ? { ...prev, defaultModelRef: nextDefault } : prev));
+    try {
+      await api.updateSettings({ defaultModelRef: nextDefault });
+      notify('已更新默认模型');
+    } catch {
+      notify('更新默认模型失败');
+    }
+  });
+
+  const handleChangeFastModel = useStableCallback((m: string) => {
+    setData((prev) => (prev ? { ...prev, fastModelRef: m } : prev));
+    api
+      .updateSettings({ fastModelRef: m })
+      .then(() => notify('已更新编辑器 AI 模型'))
+      .catch(() => notify('更新失败'));
+  });
+
+  // External custom events (open page / client actions from AI tools)
+  useEffect(() => {
+    const open = (event: Event) => handleOpenPage((event as CustomEvent<string>).detail);
+    window.addEventListener(OPEN_PAGE_EVENT, open);
+    return () => window.removeEventListener(OPEN_PAGE_EVENT, open);
+  }, [handleOpenPage]);
+
+  useEffect(() => {
+    const runAction = async (event: Event) => {
+      const action = (event as CustomEvent<ClientAction>).detail;
+      if (action.type === 'open_page') {
+        handleOpenPage(action.pageId);
+        if (action.blockId) requestBlockNavigation(action.pageId, action.blockId);
+      } else if (action.type === 'open_thread') {
+        handleOpenThreadById(action.threadId);
+      } else if (action.type === 'open_project') {
+        handleSelectProject(action.projectId);
+      } else if (action.type === 'open_projects') {
+        setMobileDrawerOpen(false);
+        setDesktopModal(null);
+        setSplitExpanded(false);
+        setMainView('projects');
+        if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
+      } else if (action.type === 'open_notes') {
+        setMobileDrawerOpen(false);
+        setDesktopModal(null);
+        setSplitExpanded(false);
+        setMainView('notes');
+        if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
+      } else if (action.type === 'open_chats') {
+        setMobileDrawerOpen(false);
+        setDesktopModal(null);
+        setSplitExpanded(false);
+        setMainView('chats');
+        if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
+      } else if (action.type === 'search') {
+        setSearchQuery(action.query);
+        handleOpenSearch();
+      } else if (action.type === 'open_settings' || action.type === 'open_trash') {
+        handleOpenSettings();
+        if (action.type === 'open_trash') setOpenTrashOnSettings(true);
+      } else if (action.type === 'export_workspace') {
+        const download = document.createElement('a');
+        download.href = '/api/export';
+        download.download = 'mynotion-workspace.json';
+        download.click();
+      } else if (action.type === 'export_page') {
+        try {
+          const page = await api.getPage(action.pageId);
+          const blob = new Blob([blocksToMarkdown(page.title, page.blocks)], { type: 'text/markdown;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const download = document.createElement('a');
+          download.href = url;
+          download.download = page.title.replace(/[\/:*?"<>|]/g, '_') + '.md';
+          download.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {
+          notify('无法导出指定页面。');
+        }
+      }
+    };
+    const dispatch = (event: Event) => void runAction(event);
+    window.addEventListener('mynotion:client-action', dispatch);
+    return () => window.removeEventListener('mynotion:client-action', dispatch);
+  }, [handleOpenPage, handleOpenThreadById, handleSelectProject, handleOpenSearch, handleOpenSettings, popAllMobile, notify, setSearchQuery]);
+
   // ---------------------------------------------------------------------------------------------
-  // Layer wiring: each layer's coverage drives parallax / dimming of the layer right below it.
+  // Mobile Overlay Layer Motion
   // ---------------------------------------------------------------------------------------------
+  const topEntry = stack[stack.length - 1] || null;
   const renderEntries = useMemo(() => {
     const visible = stack.slice(-2);
     const extra = exiting.filter((e) => !visible.some((v) => v.key === e.key));
@@ -1187,89 +1269,86 @@ export default function App() {
   const baseScrimOpacity = useTransform([baseLayer.coveredByPush, baseLayer.coveredByModal], coveredScrimOpacity);
 
   // ---------------------------------------------------------------------------------------------
-  // Rendering
+  // Render Helpers
   // ---------------------------------------------------------------------------------------------
-  useEffect(() => {
-    const open = (event: Event) => handleOpenPage((event as CustomEvent<string>).detail);
-    window.addEventListener(OPEN_PAGE_EVENT, open);
-    return () => window.removeEventListener(OPEN_PAGE_EVENT, open);
-  }, [handleOpenPage]);
+  const activeProject = useMemo(
+    () => (activeProjectId ? projects.find((p) => p.id === activeProjectId) || null : null),
+    [projects, activeProjectId]
+  );
 
-  useEffect(() => {
-    const runAction = async (event: Event) => {
-      const action = (event as CustomEvent<ClientAction>).detail;
-      if (action.type === 'open_page') {
-        handleOpenPage(action.pageId);
-        if (action.blockId) requestBlockNavigation(action.pageId, action.blockId);
-      } else if (action.type === 'open_thread') {
-        handleOpenThread(action.threadId);
-      } else if (action.type === 'search') {
-        setSearchQuery(action.query);
-        handleOpenSearch();
-      } else if (action.type === 'open_settings' || action.type === 'open_trash') {
-        handleOpenSettings();
-        if (action.type === 'open_trash') setOpenTrashOnSettings(true);
-      } else if (action.type === 'export_workspace') {
-        const download = document.createElement('a');
-        download.href = '/api/export';
-        download.download = 'mynotion-workspace.json';
-        download.click();
-      } else if (action.type === 'export_page') {
-        try {
-          const page = await api.getPage(action.pageId);
-          const blob = new Blob([blocksToMarkdown(page.title, page.blocks)], { type: 'text/markdown;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const download = document.createElement('a');
-          download.href = url;
-          download.download = page.title.replace(/[\/:*?"<>|]/g, '_') + '.md';
-          download.click();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        } catch { notify('无法导出指定页面。'); }
+  const activePageIdForSidebar = isDesktop
+    ? splitPageId
+    : topEntry?.route.kind === 'page'
+    ? topEntry.route.pageId
+    : null;
+
+  const activePrimaryTab: ClaudePrimaryTab =
+    mainView === 'projects' || mainView === 'project'
+      ? 'projects'
+      : mainView === 'notes'
+      ? 'notes'
+      : 'chats';
+
+  const handleSelectPrimaryTab = useStableCallback((tab: ClaudePrimaryTab) => {
+    setMobileDrawerOpen(false);
+    setDesktopModal(null);
+    if (tab === 'chats') {
+      if (mainView === 'chat') {
+        setMainView('chats');
+      } else {
+        setMainView('chat');
       }
-    };
-    const dispatch = (event: Event) => void runAction(event);
-    window.addEventListener('mynotion:client-action', dispatch);
-    return () => window.removeEventListener('mynotion:client-action', dispatch);
-  }, [handleOpenPage, handleOpenThread, handleOpenSearch, handleOpenSettings, notify]);
+      return;
+    }
+    if (tab === 'projects') {
+      setMainView('projects');
+      return;
+    }
+    setMainView('notes');
+  });
 
-  const renderSideAi = () => {
-    if (!sideAi) return null;
-    const ActiveAiChatPanel = resolvedAiChatPanel ?? AiChatPanel;
-    return (
-      <aside className="w-[420px] shrink-0 h-full flex flex-col border-l border-black/[0.07] dark:border-white/[0.07]">
-        <ErrorBoundary key={`side-err-${sideAi.key}`} fallbackTitle="侧边 AI 视图出现异常" onReset={() => setSideAi(null)}>
-          <Suspense fallback={screenFallback}>
-            <ActiveAiChatPanel
-              key={`side-${sideAi.key}`}
-              threadId={sideAi.threadId}
-              initialScope={sideAi.scope}
-              initialAgentId={sideAi.agentId}
-              defaultModelRef={defaultModelRef}
-              pages={pages}
-              agents={agents}
-              providers={providers}
-              compact
-              focusRequestKey={sideAi.key}
-              onClose={() => setSideAi(null)}
-              onOpenHistory={() => handleSelectTab('chats')}
-              onOpenPage={handleOpenPage}
-              onNewChat={() => setSideAi((prev) => (prev ? { ...prev, threadId: null, key: Date.now() } : prev))}
-              onThreadChanged={(newTid) => setSideAi((prev) => (prev ? { ...prev, threadId: newTid } : prev))}
-              onWorkspaceMutated={handleWorkspaceMutated}
-              onOpenSettings={handleOpenSettings}
-              aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
-              onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
-              onNotify={notify}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      </aside>
-    );
-  };
+  const handleStartNewChatWithPrompt = useStableCallback((promptText?: string) => {
+    handleStartNewChat({ projectId: null });
+    if (promptText && promptText.trim()) {
+      setPendingInitialPrompt({ text: promptText.trim(), nonce: Date.now() });
+    }
+  });
 
-  const renderRoute = (entry: NavEntry | null, modalPullHandlers?: ModalPullHandlers) => {
-    const route = entry?.route;
-    if (route?.kind === 'page') {
+  const sidebarElement = (mobile: boolean) => (
+    <ClaudeSidebar
+      threads={threads}
+      projects={projects}
+      pages={pages}
+      activeTab={activePrimaryTab}
+      activeThreadId={mainView === 'chat' ? chatSession.threadId : null}
+      activeProjectId={mainView === 'project' ? activeProjectId : null}
+      isMobileDrawer={mobile}
+      onCloseMobile={() => setMobileDrawerOpen(false)}
+      onCollapseDesktop={() => setSidebarOpen(false)}
+      onNewChat={() => handleStartNewChat({ projectId: null })}
+      onSelectThread={handleSelectThread}
+      onViewAllChats={() => {
+        setMobileDrawerOpen(false);
+        setDesktopModal(null);
+        setMainView('chats');
+      }}
+      onSelectTab={(tab) => {
+        if (tab === 'chats') {
+          setMobileDrawerOpen(false);
+          setDesktopModal(null);
+          setMainView('chats');
+        } else {
+          handleSelectPrimaryTab(tab);
+        }
+      }}
+      onSelectProject={handleSelectProject}
+      onCreateProject={() => handleOpenCreateProject()}
+      onOpenSettings={handleOpenSettings}
+    />
+  );
+
+  const renderOverlayContent = (route: OverlayRoute) => {
+    if (route.kind === 'page') {
       return (
         <PageEditorView
           key={route.pageId}
@@ -1280,47 +1359,16 @@ export default function App() {
           onBack={handleCloseOverlay}
           onOpenPage={handleOpenPage}
           onOpenPageAi={openPageAi}
-          onCreateSubpage={handleHomeCreatePage}
+          onCreateSubpage={(pid) => void handleCreatePage(pid)}
           onPageMutated={handlePageMutated}
-          onTrashPage={handleHomeTrashPage}
+          onTrashPage={(pid) => void handleTrashPage(pid)}
           onNotify={notify}
+          quickActionPresets={quickActionPresets}
+          onRunQuickAction={handleRunQuickAction}
         />
       );
     }
-
-    if (route?.kind === 'chat' && entry) {
-      const isModal = !isDesktop && entry.presentation === 'modal';
-      const ActiveAiChatPanel = resolvedAiChatPanel ?? AiChatPanel;
-      return (
-        <ActiveAiChatPanel
-          key={isDesktop ? 'ai-chat-panel' : `ai-chat-${entry.key}`}
-          threadId={route.threadId}
-          initialScope={route.scope}
-          initialAgentId={route.agentId}
-          defaultModelRef={defaultModelRef}
-          pages={pages}
-          agents={agents}
-          providers={providers}
-          isModal={isModal}
-          modalPullHandlers={isModal ? modalPullHandlers : undefined}
-          focusRequestKey={entry.key}
-          onClose={handleCloseOverlay}
-          onOpenHistory={handleOpenHistory}
-          onOpenPage={handleOpenPage}
-          onNewChat={() => updateEntryRoute(entry.key, (r) => (r.kind === 'chat' ? { ...r, threadId: null } : r))}
-          onThreadChanged={(newTid) =>
-            updateEntryRoute(entry.key, (r) => (r.kind === 'chat' && r.threadId !== newTid ? { ...r, threadId: newTid } : r))
-          }
-          onWorkspaceMutated={handleWorkspaceMutated}
-          onOpenSettings={handleOpenSettings}
-          aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
-          onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
-          onNotify={notify}
-        />
-      );
-    }
-
-    if (route?.kind === 'search') {
+    if (route.kind === 'search') {
       return (
         <SearchView
           initialQuery={searchQuery.current}
@@ -1330,65 +1378,160 @@ export default function App() {
           onQueryChange={setSearchQuery}
           onClose={handleCloseOverlay}
           onOpenPage={handleOpenPage}
-          onOpenThread={handleOpenThread}
+          onOpenThread={handleOpenThreadById}
+        />
+      );
+    }
+    return (
+      <SettingsView
+        theme={data?.theme || 'dark'}
+        aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
+        defaultModelRef={defaultModelRef}
+        fastModelRef={data?.fastModelRef || ''}
+        onChangeFastModel={handleChangeFastModel}
+        providers={providers}
+        trashedPages={trashedPages}
+        onClose={() => {
+          setOpenTrashOnSettings(false);
+          handleCloseOverlay();
+        }}
+        openTrash={openTrashOnSettings}
+        onTrashHandled={() => setOpenTrashOnSettings(false)}
+        onLogout={async () => {
+          await api.logout();
+          await endSession();
+        }}
+        onProvidersChanged={(nextProviders) => setData((previous) => previous && { ...previous, providers: nextProviders })}
+        onChangeTheme={(t) => void handleChangeTheme(t)}
+        onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
+        onChangeDefaultModel={(m) => void handleChangeDefaultModel(m)}
+        onRestorePage={(pid) => void handleRestorePage(pid)}
+        onPermanentDeletePage={(pid) => void handlePermanentDeletePage(pid)}
+        onImportCommitted={handleWorkspaceMutated}
+        onNotify={notify}
+        globalRules={globalRules}
+        onSaveGlobalRules={handleSaveGlobalRules}
+      />
+    );
+  };
+
+  const showSidebarToggle = !isDesktop || !sidebarOpen;
+  const openSidebarHandler = () => {
+    if (isDesktop) setSidebarOpen(true);
+    else setMobileDrawerOpen(true);
+  };
+
+  const renderMainStage = () => {
+    const ActiveAiChatPanel = resolvedAiChatPanel ?? AiChatPanel;
+
+    if (mainView === 'chats') {
+      return (
+        <ClaudeChatsListView
+          threads={threads}
+          showSidebarToggle={showSidebarToggle}
+          onOpenSidebar={openSidebarHandler}
+          onSelectThread={handleSelectThread}
+          onStartNewChat={handleStartNewChatWithPrompt}
+          onOpenSearch={handleOpenSearch}
         />
       );
     }
 
-    if (route?.kind === 'settings') {
+    if (mainView === 'projects') {
       return (
-        <SettingsView
-          theme={data?.theme || 'dark'}
-          aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
-          defaultModelRef={defaultModelRef}
-          fastModelRef={data?.fastModelRef || ''}
-          onChangeFastModel={handleChangeFastModel}
-          providers={providers}
-          trashedPages={trashedPages}
-          onClose={() => { setOpenTrashOnSettings(false); handleCloseOverlay(); }}
-          openTrash={openTrashOnSettings}
-          onTrashHandled={() => setOpenTrashOnSettings(false)}
-          onLogout={async () => { await api.logout(); await endSession(); }}
-          onProvidersChanged={(providers) => setData((previous) => previous && { ...previous, providers })}
-          onChangeTheme={(t) => void handleChangeTheme(t)}
-          onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
-          onChangeDefaultModel={(m) => void handleChangeDefaultModel(m)}
-          onRestorePage={(pid) => void handleRestorePage(pid)}
-          onPermanentDeletePage={(pid) => void handlePermanentDeletePage(pid)}
-          onImportCommitted={handleWorkspaceMutated}
-          onNotify={notify}
+        <ClaudeProjectsListView
+          projects={projects}
+          threads={threads}
+          showSidebarToggle={showSidebarToggle}
+          onOpenSidebar={openSidebarHandler}
+          onSelectProject={handleSelectProject}
+          onCreateProject={(starter) => handleOpenCreateProject(starter)}
+          onOpenSearch={handleOpenSearch}
         />
       );
     }
 
-    // Desktop default right pane: show a page right away so wide screens are immediately productive.
-    const fallbackPage = pages.find((p) => p.id === 'page-4000-weeks') || pages[0] || null;
-    if (fallbackPage) {
+    if (mainView === 'project' && activeProject) {
       return (
-        <PageEditorView
-          key={`desktop-${fallbackPage.id}`}
-          pageId={fallbackPage.id}
-          allPages={pages}
-          defaultModelRef={defaultModelRef}
-          isOnline={isOnline}
-          onBack={() => {}}
+        <ProjectWorkspaceView
+          project={activeProject}
+          pages={pages}
+          threads={threads}
+          agents={agents}
+          styles={outputStyles}
+          presets={rulePresets}
+          showSidebarToggle={showSidebarToggle}
+          onOpenSidebar={openSidebarHandler}
+          onBack={() => setMainView('projects')}
+          onStartChat={(pid, presetId) => handleStartNewChat({ projectId: pid, presetId: presetId ?? null })}
+          onSelectThread={handleSelectThread}
           onOpenPage={handleOpenPage}
-          onOpenPageAi={openPageAi}
-          onCreateSubpage={handleHomeCreatePage}
-          onPageMutated={handlePageMutated}
-          onTrashPage={handleHomeTrashPage}
+          onCreateKnowledgePage={handleCreateKnowledgePage}
+          onSaveProject={handleSaveProject}
+          onDeleteProject={handleDeleteProject}
           onNotify={notify}
-          trackRecent={false}
-          hideBack
+        />
+      );
+    }
+
+    if (mainView === 'notes') {
+      return (
+        <ClaudeNotesListView
+          pages={pages}
+          activePageId={activePageIdForSidebar}
+          showSidebarToggle={showSidebarToggle}
+          onOpenSidebar={openSidebarHandler}
+          onOpenPage={handleOpenPage}
+          onCreatePage={(pid) => void handleCreatePage(pid ?? null)}
+          onOpenSearch={handleOpenSearch}
         />
       );
     }
 
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-[#777773] dark:text-[#8E8C87]">
-        <NotionAiAvatar size={44} className="mb-3 opacity-85" />
-        <p className="text-[15px]">从左侧选择一篇文档或对话，或点击“万事问 AI”开始创作。</p>
-      </div>
+      <Suspense fallback={screenFallback}>
+        <ActiveAiChatPanel
+          key="claude-primary-chat"
+          threadId={chatSession.threadId}
+          initialScope={chatSession.scope}
+          initialAgentId={chatSession.agentId}
+          defaultModelRef={defaultModelRef}
+          pages={pages}
+          agents={agents}
+          providers={providers}
+          projects={projects}
+          activeProjectId={chatSession.projectId}
+          onChangeProject={(pid) => {
+            setActiveProjectId(pid);
+            setChatSession((prev) => ({ ...prev, projectId: pid }));
+          }}
+          onOpenProject={handleSelectProject}
+          rulePresets={rulePresets}
+          initialPresetId={chatSession.presetId}
+          outputStyles={outputStyles}
+          initialStyleId={chatSession.styleId}
+          onOpenSidebar={openSidebarHandler}
+          showSidebarToggle={showSidebarToggle}
+          onToggleSplitNote={isDesktop ? handleToggleSplitNote : undefined}
+          hasSplitNoteOpen={Boolean(splitPageId)}
+          pendingQuickAction={pendingQuickAction}
+          pendingInitialPrompt={pendingInitialPrompt}
+          focusRequestKey={chatSession.focusKey}
+          onClose={() => handleStartNewChat({ projectId: chatSession.projectId })}
+          onOpenHistory={() => setMainView('chats')}
+          onOpenPage={handleOpenPage}
+          onNewChat={() => handleStartNewChat({ projectId: chatSession.projectId })}
+          onThreadChanged={(newTid) => {
+            setChatSession((prev) => (prev.threadId === newTid ? prev : { ...prev, threadId: newTid }));
+            window.history.replaceState({ mynotionDepth: 0 }, '', `/chat/${encodeURIComponent(newTid)}`);
+          }}
+          onWorkspaceMutated={handleWorkspaceMutated}
+          onOpenSettings={handleOpenSettings}
+          aiAvatar={normalizeAiAvatarId(data?.aiAvatar)}
+          onChangeAiAvatar={(avatar) => void handleChangeAiAvatar(avatar)}
+          onNotify={notify}
+        />
+      </Suspense>
     );
   };
 
@@ -1403,7 +1546,7 @@ export default function App() {
           role="status"
           aria-live="polite"
           style={{ bottom: 'calc(var(--dock-bottom) + 64px)' }}
-          className="absolute left-1/2 -translate-x-1/2 z-[1100] max-w-[calc(100%_-_28px)] px-4 py-2 rounded-2xl bg-[#272725] dark:bg-[#373735] text-white dark:text-[#EBEBEB] text-[14px] shadow-lg border border-white/10 break-words flex items-center gap-3"
+          className="absolute left-1/2 -translate-x-1/2 z-[1100] max-w-[calc(100%_-_28px)] px-4 py-2 rounded-2xl bg-[#262624] dark:bg-[#3A3A37] text-[#FAF9F5] text-[14px] shadow-lg border border-white/10 break-words flex items-center gap-3"
         >
           <span>{toast.msg}</span>
           {toast.action && (
@@ -1414,7 +1557,7 @@ export default function App() {
                 setToast(null);
                 action?.run();
               }}
-              className="-my-1 -mr-1.5 px-2 py-1 rounded-full font-medium text-[#7CB8F2] active:bg-white/10"
+              className="-my-1 -mr-1.5 px-2 py-1 rounded-full font-medium text-[#E58A68] active:bg-white/10"
             >
               {toast.action.label}
             </button>
@@ -1429,7 +1572,11 @@ export default function App() {
       <div className="relative w-full h-full overflow-hidden">
         <LoginScreen
           onSuccess={() => {
-            try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
+            try {
+              localStorage.setItem('mynotion-cache-session', 'active');
+            } catch {
+              /* storage unavailable */
+            }
             needsLoginRef.current = false;
             setNeedsLogin(false);
             setSessionOpen(true);
@@ -1444,77 +1591,227 @@ export default function App() {
   if (!sessionOpen) return screenFallback;
 
   const baseCovered = !isDesktop && stack.length > 0;
-  const desktopBoundaryKey = topEntry ? `${topEntry.route.kind}-${topEntry.key}` : 'desktop-default';
+
+  const handleDrawerTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (isDesktop || stack.length > 0 || creatingProject || e.touches.length !== 1) {
+      drawerSwipeRef.current = null;
+      return;
+    }
+    const t = e.touches[0];
+    if (!mobileDrawerOpen) {
+      if (t.clientX <= 32) {
+        drawerSwipeRef.current = {
+          startX: t.clientX,
+          startY: t.clientY,
+          startTime: Date.now(),
+          mode: 'open',
+          locked: null,
+        };
+      } else {
+        drawerSwipeRef.current = null;
+      }
+    } else {
+      drawerSwipeRef.current = {
+        startX: t.clientX,
+        startY: t.clientY,
+        startTime: Date.now(),
+        mode: 'close',
+        locked: null,
+      };
+    }
+  };
+
+  const handleDrawerTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const s = drawerSwipeRef.current;
+    if (!s || s.locked !== null || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - s.startX;
+    const dy = t.clientY - s.startY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      s.locked = Math.abs(dy) > Math.abs(dx) * 1.15 ? 'v' : 'h';
+    }
+  };
+
+  const handleDrawerTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const s = drawerSwipeRef.current;
+    drawerSwipeRef.current = null;
+    if (!s || s.locked !== 'h' || e.changedTouches.length !== 1) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - s.startX;
+    const dt = Math.max(1, Date.now() - s.startTime);
+    const vx = dx / dt;
+    if (s.mode === 'open' && (dx > 52 || (dx > 24 && vx > 0.35))) {
+      setMobileDrawerOpen(true);
+    } else if (s.mode === 'close' && (dx < -48 || (dx < -22 && vx < -0.35))) {
+      setMobileDrawerOpen(false);
+    }
+  };
 
   return (
     <MotionConfig reducedMotion="user">
       <ErrorBoundary fallbackTitle="工作区暂时遇到异常" onReset={() => void refreshBootstrap()}>
         <div
-          className="relative w-full flex overflow-hidden bg-[var(--surface-home)] text-[#191919] dark:text-[#EBEBEB]"
+          className="relative w-full flex overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]"
           style={{ height: '100%' }}
+          onTouchStart={handleDrawerTouchStart}
+          onTouchMove={handleDrawerTouchMove}
+          onTouchEnd={handleDrawerTouchEnd}
+          onTouchCancel={() => {
+            drawerSwipeRef.current = null;
+          }}
         >
-          {/* Home shell: full screen on iPhone (parallaxes under push / recedes under modal), 390px rail on desktop */}
+          {/* Desktop Collapsible Left Claude Sidebar */}
+          {isDesktop && sidebarOpen && (
+            <div className="w-[264px] shrink-0 h-full overflow-hidden border-r border-[var(--border-hairline)]">
+              {sidebarElement(false)}
+            </div>
+          )}
+
+          {/* Mobile Drawer Underlay (Exact Screenshot 2: drawer sits at left while main stage slides right) */}
+          {!isDesktop && (
+            <div
+              aria-hidden={!mobileDrawerOpen}
+              className={`fixed inset-y-0 left-0 z-10 w-[86vw] max-w-[340px] bg-[var(--surface-sidebar)] transition-[opacity,transform] duration-200 ease-out ${
+                mobileDrawerOpen
+                  ? 'opacity-100 translate-x-0 pointer-events-auto'
+                  : 'opacity-0 -translate-x-3 pointer-events-none'
+              }`}
+            >
+              {sidebarElement(true)}
+            </div>
+          )}
+
+          {/* Main Claude Stage (Mobile slides right smoothly with rounded corners when drawer opens — Screenshot 2!) */}
           <motion.div
             inert={baseCovered}
-            style={!isDesktop ? { x: baseX, scale: baseScale } : undefined}
-            className={`notion-home-surface relative w-full md:w-[390px] lg:w-[410px] shrink-0 h-full flex flex-col overflow-hidden origin-top md:border-r md:border-black/[0.07] dark:md:border-white/[0.07] ${
-              !isDesktop && (stack.length > 0 || exiting.length > 0) ? 'will-change-transform' : ''
-            }`}
+            animate={
+              !isDesktop && mobileDrawerOpen
+                ? { x: 'min(86vw, 340px)', borderRadius: 28 }
+                : { x: 0, borderRadius: 0 }
+            }
+            transition={{ type: 'spring', stiffness: 420, damping: 38, mass: 0.9 }}
+            style={!isDesktop && !mobileDrawerOpen ? { x: baseX, scale: baseScale } : undefined}
+            className={`relative z-20 flex-1 min-w-0 h-full flex overflow-hidden origin-top bg-[var(--surface-canvas)] ${
+              !isDesktop && mobileDrawerOpen
+                ? 'shadow-[-12px_0_32px_rgba(0,0,0,0.12)] border-l border-[var(--border-hairline)]'
+                : ''
+            } ${!isDesktop && (stack.length > 0 || exiting.length > 0 || mobileDrawerOpen) ? 'will-change-transform' : ''}`}
           >
-            <TopCapsuleNav
-              activeTab={activeTab}
-              progress={tabProgress}
-              userInitial={data?.user.initial || 'L'}
-              onSelectTab={handleSelectTab}
-              onOpenSettings={handleOpenSettings}
-              onScrubStart={handleTabScrubStart}
-              onScrubProgress={handleTabScrubProgress}
-              onScrubEnd={handleTabScrubEnd}
-            />
+            {/* Tap peeking right edge to dismiss drawer cleanly */}
+            {!isDesktop && mobileDrawerOpen && (
+              <button
+                type="button"
+                aria-label="关闭侧边栏"
+                onClick={() => setMobileDrawerOpen(false)}
+                className="absolute inset-0 z-50 bg-transparent cursor-pointer"
+              />
+            )}
 
-            {/* Swipe left/right between Home & Chats (Video 00:03-00:05, 01:53-01:54) */}
-            <div ref={pagerRef} className="notion-tab-pager relative flex-1 min-h-0">
-              <div className="notion-tab-pane" aria-hidden={activeTab !== 'home'}>
-                <HomeView
-                  runningThreadIds={runningThreadIds}
-                  pages={pages}
-                  recent={recent}
-                  activePageId={activePageId}
-                  isBootstrapping={!data}
-                  onOpenPage={handleOpenPage}
-                  onOpenThread={handleOpenThread}
-                  onCreatePage={handleHomeCreatePage}
-                  onToggleFavorite={handleHomeToggleFavorite}
-                  onMovePage={handleHomeMovePage}
-                  onTrashPage={handleHomeTrashPage}
-                  onOpenTrash={handleOpenTrash}
-                  onNotify={notify}
-                />
+            {/* Primary Center Pane: Active View + Mobile Bottom Tab Bar */}
+            {!(isDesktop && splitPageId && splitExpanded) && (
+              <div className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+                <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+                  <ErrorBoundary
+                    key={`stage-${mainView}-${activeProjectId || ''}`}
+                    fallbackTitle="主视图出现异常"
+                    onReset={() => setMainView('chat')}
+                  >
+                    <motion.div
+                      key={mainView === 'project' ? `project:${activeProjectId || ''}` : mainView}
+                      initial={mainView === 'project' ? { opacity: 0, x: 16 } : { opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, x: 0, y: 0 }}
+                      transition={NOTION_SPRINGS.tabSwitch}
+                      className="flex-1 min-h-0 flex flex-col overflow-hidden"
+                    >
+                      {renderMainStage()}
+                    </motion.div>
+                  </ErrorBoundary>
+                </div>
+
+                {/* Authentic iOS 26 Claude Bottom Tab Bar (Mobile only, auto-hides when keyboard opens) */}
+                {!isDesktop && !isKeyboardOpen && (
+                  <ClaudeBottomTabs
+                    activeTab={activePrimaryTab}
+                    onSelectTab={handleSelectPrimaryTab}
+                  />
+                )}
               </div>
+            )}
 
-              <div className="notion-tab-pane" aria-hidden={activeTab !== 'chats'}>
-                <ChatsView
-                  threads={threads}
-                  agents={agents}
-                  activeThreadId={activeThreadId}
-                  onOpenThread={handleOpenThread}
-                  onStartNewChat={handleStartNewChat}
-                  onOpenLinkedPage={handleOpenPage}
-                  onRenameThread={handleChatsRename}
-                  onTogglePinThread={handleChatsTogglePin}
-                  onDeleteThread={handleChatsDelete}
-                  onSaveAgent={handleSaveAgent}
-                  onDeleteAgent={handleDeleteAgent}
-                />
-              </div>
-            </div>
+            {/* Desktop Right-Hand Split-Screen Note / Artifact Canvas */}
+            <AnimatePresence initial={false}>
+              {isDesktop && splitPageId && (
+                <motion.div
+                  key="desktop-split-pane"
+                  initial={{ opacity: 0, x: 24 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 24 }}
+                  transition={NOTION_SPRINGS.iosSheet}
+                  className={
+                    splitExpanded
+                      ? 'flex-1 min-w-0 h-full flex flex-col overflow-hidden'
+                      : 'w-[46%] min-w-[380px] max-w-[660px] shrink-0 h-full flex flex-col overflow-hidden border-l border-[var(--border-hairline)]'
+                  }
+                >
+                  <ErrorBoundary
+                    key={`split-${splitPageId}`}
+                    fallbackTitle="笔记分屏出现异常"
+                    onReset={() => {
+                      setSplitPageId(null);
+                      setSplitExpanded(false);
+                    }}
+                  >
+                    <PageEditorView
+                      key={`split-editor-${splitPageId}`}
+                      pageId={splitPageId}
+                      allPages={pages}
+                      defaultModelRef={defaultModelRef}
+                      isOnline={isOnline}
+                      onBack={() => {
+                        setSplitPageId(null);
+                        setSplitExpanded(false);
+                      }}
+                      onOpenPage={handleOpenPage}
+                      onOpenPageAi={openPageAi}
+                      onCreateSubpage={(pid) => void handleCreatePage(pid)}
+                      onPageMutated={handlePageMutated}
+                      onTrashPage={(pid) => void handleTrashPage(pid)}
+                      onNotify={notify}
+                      hideBack
+                      splitMode
+                      splitExpanded={splitExpanded}
+                      onToggleSplitExpand={() => setSplitExpanded((v) => !v)}
+                      onCloseSplit={() => {
+                        setSplitPageId(null);
+                        setSplitExpanded(false);
+                      }}
+                      quickActionPresets={quickActionPresets}
+                      onRunQuickAction={handleRunQuickAction}
+                    />
+                  </ErrorBoundary>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
-            <FloatingDock
-              composeLabel={activeTab === 'home' ? '新建页面' : '新建对话'}
-              onSearch={handleOpenSearch}
-              onAskAi={handleDockAskAi}
-              onCompose={handleDockCompose}
-            />
+            {/* Desktop Search / Settings Modal Overlay */}
+            <AnimatePresence>
+              {isDesktop && desktopModal && (
+                <motion.div
+                  key={`desktop-modal-${desktopModal}`}
+                  initial={{ opacity: 0, scale: 0.985, y: 6 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.985, y: 6 }}
+                  transition={NOTION_SPRINGS.actionSheet}
+                  className="absolute inset-0 z-40 bg-[var(--surface-canvas)] flex flex-col overflow-hidden"
+                >
+                  <ErrorBoundary fallbackTitle="页面出现异常" onReset={() => setDesktopModal(null)}>
+                    <Suspense fallback={screenFallback}>
+                      {renderOverlayContent({ kind: desktopModal })}
+                    </Suspense>
+                  </ErrorBoundary>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {!isDesktop && (
               <motion.div
@@ -1525,18 +1822,7 @@ export default function App() {
             )}
           </motion.div>
 
-          {isDesktop && (
-            <div className="flex flex-1 min-w-0 h-full bg-[#FFFFFF] dark:bg-[#191919]">
-              <div className="flex flex-1 min-w-0 h-full flex-col">
-                <ErrorBoundary key={desktopBoundaryKey} fallbackTitle="详情视图出现异常" onReset={handleCloseOverlay}>
-                  <Suspense fallback={screenFallback}>{renderRoute(topEntry)}</Suspense>
-                </ErrorBoundary>
-              </div>
-              {isWide && topEntry?.route.kind !== 'chat' && renderSideAi()}
-            </div>
-          )}
-
-          {/* iPhone navigation stack: push screens with edge swipe-back, AI as a zoom card */}
+          {/* iPhone PWA Navigation Stack: Notes / Search / Settings with native edge-swipe-back */}
           {!isDesktop &&
             renderEntries.map((entry, index) => {
               const isTop = topEntry?.key === entry.key;
@@ -1551,15 +1837,37 @@ export default function App() {
                   zIndex={40 + index}
                   onGestureDismissed={() => handleGestureDismissed(entry.key)}
                 >
-                  {(modalPullHandlers) => (
+                  {(_modalPullHandlers: ModalPullHandlers) => (
                     <ErrorBoundary fallbackTitle="页面视图出现异常" onReset={handleCloseOverlay}>
-                      <Suspense fallback={screenFallback}>{renderRoute(entry, modalPullHandlers)}</Suspense>
+                      <Suspense fallback={screenFallback}>{renderOverlayContent(entry.route)}</Suspense>
                     </ErrorBoundary>
                   )}
                 </MobileOverlayShell>
               );
             })}
 
+          {/* Create New Project Modal */}
+          <AnimatePresence>
+            {creatingProject && (
+              <ProjectEditorModal
+                starter={creatingProjectStarter}
+                pages={pages}
+                agents={agents}
+                styles={outputStyles}
+                onClose={() => {
+                  setCreatingProject(false);
+                  setCreatingProjectStarter(null);
+                }}
+                onSave={async (payload) => {
+                  await handleSaveProject(payload);
+                  setCreatingProject(false);
+                  setCreatingProjectStarter(null);
+                }}
+              />
+            )}
+          </AnimatePresence>
+
+          {/* Offline Status Banner */}
           <AnimatePresence>
             {!isOnline && (
               <motion.div

@@ -34,8 +34,9 @@ const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_
 const attachments = new AttachmentService(store, blobs, parseAttachment);
 const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments);
 const scheduleWork = async () => {
+  orchestrator.pumpQueued();
   setImmediate(() => {
-    void Promise.all([attachments.process(), orchestrator.processQueue()]).catch((error) => console.error('Background task failed', error.name));
+    void Promise.all([attachments.process(), orchestrator.processQueue()]).catch((error) => console.error('Background task failed', error instanceof Error ? error.name : 'Error'));
   });
 };
 const api = createApiApp({ store, orchestrator, blobs, providers, attachments, accessCode, scheduleWork });
@@ -79,14 +80,19 @@ async function bootstrapServer() {
     });
   }
 
-  httpServer.listen(PORT, accessCode() ? '0.0.0.0' : '127.0.0.1', () => {
-    console.log(`myNotion listening on http://localhost:${PORT}`);
+  const host = process.env.HOST?.trim() || '0.0.0.0';
+  httpServer.listen(PORT, host, () => {
+    console.log(`myNotion listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${PORT}`);
   });
 }
 
 bootstrapServer().catch((err) => {
-  console.error('Server failed to start:', err);
+  console.error('Server failed to start:', err instanceof Error ? err.message : err);
   process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason instanceof Error ? reason.name : typeof reason);
 });
 
 // Persist any debounced writes before the process goes away.
