@@ -2,6 +2,7 @@ import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, 
 import {
   ArrowDown,
   ArrowUp,
+  Search,
   AtSign,
   BookOpen,
   Check,
@@ -70,8 +71,11 @@ import {
   DEFAULT_STYLE_ID,
   STYLE_WRITE_MODE_LABELS,
   WRITE_POLICY_LABELS,
+  permissionOfStyle,
   resolveOutputStyle,
+  strictestPermission,
 } from '../lib/workspaceRules';
+import { AgentManagerSheet, type AgentDraft } from './ChatManagementSheets';
 import { getAiAvatarMeta, setGlobalAiAvatar, type AiAvatarId } from '../lib/aiAvatar';
 import { AiAvatarPickerSheet } from './AiAvatarPicker';
 import { AiThinkingActivity } from './AiThinkingActivity';
@@ -82,7 +86,7 @@ import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
-import { useKeyboardOpen } from '../lib/viewport';
+import { readVisualViewport, useKeyboardOpen } from '../lib/viewport';
 import { useComposerPlacement } from '../hooks/useComposerPlacement';
 import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
@@ -343,12 +347,18 @@ const AssistantMessage = memo(function AssistantMessage({
   );
 });
 
-export interface PendingQuickAction {
-  presetId: string;
-  pageId: string;
-  pageTitle?: string;
-  nonce: number;
-}
+/**
+ * One-shot instruction from the shell. Each command is handled exactly once (by ID) and acknowledged with
+ * onCommandHandled; sends use 'cmd-<id>' as the request ID, so even a re-delivered command is deduplicated
+ * by the server. `threadId` is the conversation the command targets: it waits until the panel shows it.
+ */
+export type ChatCommand = (
+  | { id: string; threadId: string | null; kind: 'send'; text: string }
+  | { id: string; threadId: string | null; kind: 'quick_action'; presetId: string; pageId: string; pageTitle?: string }
+  | { id: string; threadId: string | null; kind: 'attach_page'; pageId: string; selection?: { blockId: string; text: string } }
+) & { issuedAt?: number };
+/** A command before the shell assigns its ID (distributes over the union, unlike Omit). */
+export type ChatCommandInput = ChatCommand extends infer C ? (C extends ChatCommand ? Omit<C, 'id'> : never) : never;
 
 interface AiChatPanelProps {
   threadId: string | null; // null = fresh blank composer (not persisted until first send)
@@ -366,25 +376,22 @@ interface AiChatPanelProps {
   initialPresetId?: string | null;
   outputStyles?: OutputStyle[];
   initialStyleId?: string | null;
-  onOpenRulesHub?: () => void;
   onOpenSidebar?: () => void;
   showSidebarToggle?: boolean;
   onToggleSplitNote?: () => void;
   hasSplitNoteOpen?: boolean;
-  pendingQuickAction?: PendingQuickAction | null;
-  onClose: () => void;
+  command?: ChatCommand | null;
+  onCommandHandled?: (id: string) => void;
   onOpenHistory: () => void;
+  onOpenSearch?: () => void;
   onOpenPage: (pageId: string) => void;
   onNewChat: () => void;
   onThreadChanged: (threadId: string) => void;
+  onThreadActions?: (threadId: string) => void;
+  onSaveAgent?: (agent: AgentDraft) => Promise<void>;
+  onDeleteAgent?: (agent: PersonalAgent) => Promise<void>;
   onWorkspaceMutated: () => void;
   onNotify: (msg: string) => void;
-  /** Rendered as a docked side panel next to a page (desktop). */
-  compact?: boolean;
-  /** Presented as a pull-down modal from bottom dock (shows History icon instead of Back chevron). */
-  isModal?: boolean;
-  /** Pull-down shrink gesture handlers from MobileOverlayShell. */
-  modalPullHandlers?: ModalPullHandlers;
   /** Opens Settings (AI 服务). Optional: when absent the "去设置" buttons are hidden. */
   onOpenSettings?: () => void;
   /** Optional controlled global AI avatar + updater. Falls back to the shared global store when omitted. */
@@ -392,12 +399,20 @@ interface AiChatPanelProps {
   onChangeAiAvatar?: (avatar: AiAvatarId) => void;
   /** Bumped when the user opens a fresh chat from the dock/sidebar so focus returns immediately. */
   focusRequestKey?: number;
-  /** Optional initial prompt submitted from the Chats list bottom pill bar. */
-  pendingInitialPrompt?: { text: string; nonce: number } | null;
+  /** Bumped for every explicit "new chat": resets a blank composer even though threadId stays null. */
+  sessionKey?: number;
+  /** False while the panel is kept alive behind another tab: no focus, scroll position is preserved. */
+  active?: boolean;
+  /** Height of the floating composer dock, for chrome stacked above it (toast). */
+  onDockHeightChange?: (px: number) => void;
 }
 
 /** Pending confirmation cards older than this can't be confirmed anymore (server enforces the same). */
 const CONFIRMATION_TTL_MS = 30 * 60_000;
+
+/** On phones Return inserts a newline; the send button sends. */
+const isTouchPhone = () =>
+  typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches) && window.innerWidth < 768;
 
 function readShowUsage(): boolean {
   try {
@@ -414,7 +429,9 @@ function friendlyRunError(message: string): string {
   return message;
 }
 
-export const AiChatPanel: React.FC<AiChatPanelProps> = ({
+const compact = false;
+
+export const AiChatPanel = memo(function AiChatPanel({
   threadId,
   initialScope,
   initialAgentId,
@@ -430,28 +447,30 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   initialPresetId = null,
   outputStyles = [],
   initialStyleId = null,
-  onOpenRulesHub,
   onOpenSidebar,
   showSidebarToggle = false,
   onToggleSplitNote,
   hasSplitNoteOpen = false,
-  pendingQuickAction = null,
-  onClose,
+  command = null,
+  onCommandHandled,
   onOpenHistory,
+  onOpenSearch,
   onOpenPage,
   onNewChat,
   onThreadChanged,
+  onThreadActions,
+  onSaveAgent,
+  onDeleteAgent,
   onWorkspaceMutated,
   onNotify,
-  compact = false,
-  isModal = false,
-  modalPullHandlers,
   onOpenSettings,
   aiAvatar: propAiAvatar,
   onChangeAiAvatar,
   focusRequestKey,
-  pendingInitialPrompt = null,
-}) => {
+  sessionKey = 0,
+  active = true,
+  onDockHeightChange,
+}: AiChatPanelProps) {
   const globalAiAvatar = useGlobalAiAvatar();
   const effectiveAiAvatar = propAiAvatar ?? globalAiAvatar;
   const initialCachedThread = threadId ? threadCache.getSync(threadId) : undefined;
@@ -466,7 +485,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [modelRef, setModelRef] = useState(() => initialCachedThread?.modelRef || defaultModelRef);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => initialCachedThread?.reasoningEffort ?? 'auto');
   const [projectId, setProjectId] = useState<string | null>(() => initialCachedThread?.projectId ?? activeProjectId ?? null);
-  const [styleId, setStyleId] = useState<string>(() => initialCachedThread?.styleId || initialStyleId || DEFAULT_STYLE_ID);
+  // The thread's own style; null inherits the project's default (resolved again on the server for every run).
+  const [styleId, setStyleId] = useState<string | null>(() => initialCachedThread?.styleId ?? initialStyleId ?? null);
   const [activePresetId, setActivePresetId] = useState<string | null>(() => initialCachedThread?.activePresetId ?? initialPresetId ?? null);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const [scope, setScope] = useState<ContextScope>(() => initialCachedThread?.scope || initialScope);
@@ -498,9 +518,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [extractingYoutubeUrl, setExtractingYoutubeUrl] = useState(false);
   const [showChatMenu, setShowChatMenu] = useState(false);
   const [showPlusSheet, setShowPlusSheet] = useState(false);
-  const [composerFocused, setComposerFocused] = useState(false);
-  const lastHandledQuickActionNonce = useRef<number>(0);
-  const lastHandledInitialPromptNonce = useRef<number>(0);
+  const handledCommands = useRef(new Set<string>());
+  /** Stop pressed before the run ID came back: cancel as soon as the server accepts the request. */
+  const pendingStopRef = useRef(false);
+  /** Optimistic messages of a send the server hasn't accepted yet; never persisted into another thread's cache. */
+  const optimisticIdsRef = useRef(new Set<string>());
 
   const handleSelectAiAvatar = useCallback(
     (nextAvatar: AiAvatarId) => {
@@ -523,6 +545,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   /** Thread + reloadNonce the sync effect last loaded (or handleSend minted); null so the first run always loads. */
   const syncedThreadIdRef = useRef<string | null>(null);
   const syncedReloadNonceRef = useRef<number>(0);
+  const syncedSessionKeyRef = useRef<number | undefined>(undefined);
+  const [renderedSessionKey, setRenderedSessionKey] = useState<number | undefined>(undefined);
   const threadEpochRef = useRef<number>(0);
   const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef, activeProjectId, initialStyleId, initialPresetId });
   initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef, activeProjectId, initialStyleId, initialPresetId };
@@ -533,8 +557,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
   const executedClientActions = useRef(new Set<string>());
   const [draftHydrated, setDraftHydrated] = useState<string | null>(null);
-  const draftKey = 'chat-draft:' + (activeThreadId ?? 'blank:' + initialScope.pageIds.join(','));
+  // A new-chat draft belongs to where the chat will be created: a project's composer never shows the
+  // global composer's text or attachments, and vice versa.
+  const draftKey = 'chat-draft:' + (activeThreadId ? 'thread:' + activeThreadId : 'new:' + (activeProjectId || 'global'));
+  const legacyDraftKey = 'chat-draft:' + (activeThreadId ?? 'blank:');
   const draftTouched = useRef(false);
+  const draftStateRef = useRef<{ key: string; text: string; attachments: MessageAttachment[]; scope: ContextScope; touched: boolean }>({ key: draftKey, text: '', attachments: [], scope: initialScope, touched: false });
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const composerSurfaceRef = useRef<HTMLDivElement | null>(null);
@@ -548,7 +576,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const messageScrollRef = useRef<HTMLElement | null>(null);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number; anchor?: { id: string; offset: number } } | null>(null);
-  const modalPullActiveRef = useRef(false);
 
   const syncScrollState = useCallback((el: HTMLElement | null) => {
     if (!el) return;
@@ -579,7 +606,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   }, []);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const headerTouchStartY = useRef<number | null>(null);
   const isKeyboardOpen = useKeyboardOpen();
   const [composerTall, setComposerTall] = useState(false);
   const [canExpandComposer, setCanExpandComposer] = useState(false);
@@ -636,7 +662,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (!activeThreadId) setAgentId(initialAgentId);
   }, [initialAgentId, activeThreadId]);
   useEffect(() => {
-    if (!activeThreadId) setProjectId(activeProjectId ?? null);
+    setProjectId(activeProjectId ?? null);
   }, [activeProjectId, activeThreadId]);
   useEffect(() => {
     if (!activeThreadId && initialPresetId !== undefined) setActivePresetId(initialPresetId ?? null);
@@ -656,6 +682,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     () => resolveOutputStyle(outputStyles, styleId || activeProject?.defaultStyleId || DEFAULT_STYLE_ID),
     [outputStyles, styleId, activeProject?.defaultStyleId],
   );
+  // What the server will enforce: the project's permission is a ceiling the thread style can't widen.
+  const projectPermission = permissionOfStyle(outputStyles, activeProject?.defaultStyleId);
+  const effectivePermission = strictestPermission(projectPermission, permissionOfStyle(outputStyles, styleId));
   const selectedModel = allModels.find((m) => m.id === modelRef) || null;
   const effectiveEffort = selectedModel && supportsReasoningEffort(selectedModel.modelName, selectedModel.protocol, reasoningEffort) ? reasoningEffort : 'auto';
   const activeAgent = agents.find((a) => a.id === agentId) || agents[0];
@@ -680,6 +709,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   }, [input, attachedYoutubeIds]);
   const pageMap = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
   messagesRef.current = messages;
+  // The composer text belongs to the key it was loaded under. Right after a switch the new key is known but
+  // the old text is still on screen; saving it under the new key would leak it into the other conversation.
+  draftStateRef.current = { key: draftHydrated ?? draftKey, text: input, attachments, scope, touched: draftTouched.current && draftHydrated !== null };
+
+  /** Saves the composer immediately (thread switch, app hidden): the debounced save may never get to run. */
+  const flushDraftNow = () => {
+    const state = draftStateRef.current;
+    if (!state.touched) return;
+    if (!state.text && state.attachments.length === 0 && !pendingRequest.current) void offlineStore.remove(state.key).catch(() => {});
+    else void offlineStore.write(state.key, { text: state.text, attachments: state.attachments, scope: state.scope, request: pendingRequest.current }).catch(() => {});
+  };
 
   const persistLiveThread = (
     targetThreadId: string | null,
@@ -710,30 +750,34 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   // straight onto an existing thread (every pushed chat screen) must still load its messages.
   useEffect(() => {
     if (
-      threadId !== null &&
       threadId === syncedThreadIdRef.current &&
-      reloadNonce === syncedReloadNonceRef.current
+      reloadNonce === syncedReloadNonceRef.current &&
+      (threadId !== null || sessionKey === syncedSessionKeyRef.current)
     ) {
       return;
     }
     threadEpochRef.current += 1;
     presentedLiveIds.current.clear();
-    // Persist any buffered deltas from the previous active thread before switching away.
+    // The outgoing composer text is saved under its own key before the composer is cleared.
+    flushDraftNow();
     const prevThreadId = activeThreadIdRef.current;
-    if (prevThreadId !== threadId) {
-      setInput('');
-      setAttachments([]);
-    }
+    setInput('');
+    setAttachments([]);
+    // Persist any buffered deltas from the previous active thread before switching away. Messages of a
+    // send the server hasn't accepted yet stay out of the cache: if that request fails they'd be phantoms.
     if (prevThreadId && prevThreadId !== threadId && messagesRef.current.length > 0) {
       const pending = deltaBufferRef.current;
-      const snapshotMsgs = pending && pending.text
+      const snapshotMsgs = (pending && pending.text
         ? messagesRef.current.map((m) => (m.id === pending.id ? { ...m, content: m.content + pending.text } : m))
-        : messagesRef.current;
+        : messagesRef.current).filter((m) => !optimisticIdsRef.current.has(m.id));
       persistLiveThread(prevThreadId, snapshotMsgs);
     }
 
     syncedThreadIdRef.current = threadId;
     syncedReloadNonceRef.current = reloadNonce;
+    syncedSessionKeyRef.current = sessionKey;
+    setRenderedSessionKey(sessionKey);
+    pendingStopRef.current = false;
 
     unsubscribeRef.current?.();
     unsubscribeRef.current = null;
@@ -751,7 +795,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     initialFetchSettledRef.current = !threadId;
     userInteractedScrollRef.current = false;
     scrollToBottomOnSendRef.current = false;
-    modalPullActiveRef.current = false;
     draftTouched.current = false;
     setLatestRun(null);
     activeThreadIdRef.current = threadId;
@@ -767,21 +810,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setErrorBanner(null);
     setLoadThreadError(null);
     setVisibleCount(28);
-    setComposerFocused(!threadId);
 
     const defaults = initialDefaultsRef.current;
 
     if (!threadId) {
       setLoadingThread(false);
       setMessages([]);
-      setInput('');
-      setAttachments([]);
       setAgentId(defaults.initialAgentId);
       setScope(defaults.initialScope);
       setModelRef(defaults.defaultModelRef);
       setReasoningEffort('auto');
       setProjectId(defaults.activeProjectId ?? null);
-      setStyleId(defaults.initialStyleId || DEFAULT_STYLE_ID);
+      setStyleId(defaults.initialStyleId ?? null);
       setActivePresetId(defaults.initialPresetId ?? null);
       return;
     }
@@ -863,7 +903,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [threadId, reloadNonce]);
+  }, [threadId, reloadNonce, sessionKey]);
 
   const applyLoadedThread = (t: ChatThreadWithMessages, reconcile: boolean) => {
     setMessages((prev) => (reconcile && prev.length > 0 && prev[0]?.threadId === t.id ? mergeThreadMessages(prev, t.messages) : t.messages));
@@ -872,7 +912,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setReasoningEffort(t.reasoningEffort ?? 'auto');
     setScope(t.scope || { mode: 'workspace', pageIds: [] });
     setProjectId(t.projectId ?? null);
-    setStyleId(t.styleId || DEFAULT_STYLE_ID);
+    setStyleId(t.styleId ?? null);
     setActivePresetId(t.activePresetId ?? null);
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
@@ -931,16 +971,33 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return () => observer.disconnect();
   }, [hasMessageList, isBlankLayout, syncScrollState]);
 
+  const dockHeightListener = useRef(onDockHeightChange);
+  dockHeightListener.current = onDockHeightChange;
+  useLayoutEffect(() => {
+    const dock = composerDockRef.current;
+    if (!dock || typeof ResizeObserver === 'undefined') return;
+    let last = -1;
+    const report = () => {
+      const height = dock.offsetHeight;
+      if (height !== last && height > 0) { last = height; dockHeightListener.current?.(height); }
+    };
+    report();
+    const observer = new ResizeObserver(report);
+    observer.observe(dock, { box: 'border-box' });
+    return () => observer.disconnect();
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      flushDraftNow();
       const tid = activeThreadIdRef.current;
       if (tid && messagesRef.current.length > 0) {
         const pending = deltaBufferRef.current;
-        const snapshotMsgs = pending && pending.text
+        const snapshotMsgs = (pending && pending.text
           ? messagesRef.current.map((m) => (m.id === pending.id ? { ...m, content: m.content + pending.text } : m))
-          : messagesRef.current;
+          : messagesRef.current).filter((m) => !optimisticIdsRef.current.has(m.id));
         persistLiveThread(tid, snapshotMsgs);
       }
       unsubscribeRef.current?.();
@@ -952,7 +1009,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(() => {
     let cancelled = false;
     type Draft = { text: string; attachments: MessageAttachment[]; scope?: ContextScope; request?: { fingerprint: string; id: string } };
-    void offlineStore.read<Draft>(draftKey).then((draft) => {
+    const readDraft = async (): Promise<Draft | undefined> => {
+      const current = await offlineStore.read<Draft>(draftKey);
+      // Drafts saved before keys were namespaced: a thread's own key, or the single global blank composer.
+      if (current || legacyDraftKey === draftKey || (!activeThreadId && activeProjectId)) return current;
+      const legacy = await offlineStore.read<Draft>(legacyDraftKey);
+      if (legacy && !cancelled) {
+        await offlineStore.write(draftKey, legacy).catch(() => {});
+        void offlineStore.remove(legacyDraftKey).catch(() => {});
+      }
+      return legacy;
+    };
+    void readDraft().then((draft) => {
       if (cancelled || !draft || draftTouched.current) return;
       const hasDraftContent =
         Boolean(draft.text) ||
@@ -984,6 +1052,19 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return () => window.clearTimeout(timer);
   }, [draftHydrated, draftKey, input, attachments, scope]);
 
+  // iOS may suspend or kill a hidden PWA before the debounced save runs.
+  const flushDraftOnHide = useStableCallback(() => { if (document.visibilityState === 'hidden') flushDraftNow(); });
+  useEffect(() => {
+    document.addEventListener('visibilitychange', flushDraftOnHide);
+    window.addEventListener('pagehide', flushDraftNow);
+    return () => {
+      document.removeEventListener('visibilitychange', flushDraftOnHide);
+      window.removeEventListener('pagehide', flushDraftNow);
+    };
+  // flushDraftNow reads refs only.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flushDraftOnHide]);
+
   const persistDraftForUpdate = useStableCallback(async () => {
     if (uploadingCount > 0) throw new Error('附件还在上传，完成后再更新');
     if (!draftTouched.current) return;
@@ -1001,7 +1082,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         setReasoningEffort(thread.reasoningEffort ?? 'auto');
         setScope(thread.scope);
         if (thread.projectId !== undefined) setProjectId(thread.projectId ?? null);
-        if (thread.styleId !== undefined) setStyleId(thread.styleId || DEFAULT_STYLE_ID);
+        if (thread.styleId !== undefined) setStyleId(thread.styleId ?? null);
         if (thread.activePresetId !== undefined) setActivePresetId(thread.activePresetId ?? null);
       }
     };
@@ -1047,7 +1128,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (!el) return;
       const prevScrollTop = el.scrollTop;
       const wasAtBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 8;
-      const viewportHeight = Math.round(window.visualViewport?.height ?? window.innerHeight);
+      const viewportHeight = Math.round(readVisualViewport().height);
 
       // Measure natural scrollHeight cleanly, then restore scrollTop so editing mid-draft never jumps.
       el.style.height = '0px';
@@ -1110,7 +1191,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const focusComposer = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    setComposerFocused(true);
     if (document.activeElement !== el) {
       try {
         el.focus({ preventScroll: true });
@@ -1124,7 +1204,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   // focuses the composer synchronously inside layout so Desktop cursors appear immediately
   // and iOS Safari / mobile browsers preserve the tap gesture to open the keyboard without a second tap.
   useLayoutEffect(() => {
-    if (threadId !== null) return;
+    if (threadId !== null || !active) return;
     focusComposer();
     const raf = window.requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -1133,7 +1213,26 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       }
     });
     return () => window.cancelAnimationFrame(raf);
+  // `active` is read but not a trigger: returning to the chat tab must not summon the keyboard.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadId, focusRequestKey, focusComposer]);
+
+  // Kept alive behind another tab, the list keeps its reading position; restore it when shown again.
+  const savedScrollRef = useRef<{ top: number; fromBottom: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = messageScrollRef.current;
+    if (!el) return;
+    if (!active) {
+      savedScrollRef.current = { top: el.scrollTop, fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight };
+      return;
+    }
+    const saved = savedScrollRef.current;
+    savedScrollRef.current = null;
+    if (!saved) return;
+    // A reader at the bottom stays at the bottom even if a background reply grew the list meanwhile.
+    el.scrollTop = saved.fromBottom <= 24 ? el.scrollHeight : saved.top;
+    syncScrollState(el);
+  }, [active, syncScrollState]);
 
   const handleAttachFile = async (file: File) => {
     const originEpoch = threadEpochRef.current;
@@ -1235,16 +1334,30 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     window.dispatchEvent(new CustomEvent('mynotion:client-action', { detail: receipt.clientAction }));
   };
 
+  const latestRunRef = useRef<AiRunSnapshot | null>(null);
   const applyRun = (run: AiRunSnapshot, allowNavigation: boolean) => {
-    setLatestRun(run);
-    setRunProgress(run.progress);
+    // Snapshots arrive late (a slow thread GET, an old subscription). They only apply to the conversation on
+    // screen, and an older or finished run never takes over from the run that is streaming now.
+    if (run.threadId !== activeThreadIdRef.current) return;
     const inProgress = run.state === 'queued' || run.state === 'running';
-    if (inProgress) presentedLiveIds.current.add(run.assistantMessageId);
-    activeRunIdRef.current = inProgress ? run.runId : null;
-    if (!inProgress) unsubscribeRef.current = null;
-    setActiveRunId(inProgress ? run.runId : null);
-    setIsStreaming(inProgress);
-    setErrorBanner(null);
+    const liveRunId = activeRunIdRef.current;
+    const live = latestRunRef.current;
+    const stale = Boolean(liveRunId && liveRunId !== run.runId && (!inProgress || (live && live.startedAt > run.startedAt)));
+    if (!stale) {
+      latestRunRef.current = run;
+      setLatestRun(run);
+      setRunProgress(run.progress);
+      if (inProgress) presentedLiveIds.current.add(run.assistantMessageId);
+      if (!inProgress && liveRunId === run.runId) {
+        // The finished run's subscription releases its window listeners and watchdog.
+        unsubscribeRef.current?.();
+        unsubscribeRef.current = null;
+      }
+      activeRunIdRef.current = inProgress ? run.runId : null;
+      setActiveRunId(inProgress ? run.runId : null);
+      setIsStreaming(inProgress);
+      setErrorBanner(null);
+    }
     const status = inProgress ? 'streaming' : run.state === 'completed' ? 'complete' : run.state === 'error' ? 'error' : 'interrupted';
     const next: ChatMessage = {
       id: run.assistantMessageId, threadId: run.threadId, role: 'assistant', content: run.text, status,
@@ -1253,17 +1366,20 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     };
     setMessages((items) => {
       const updated = items.some((message) => message.id === next.id)
-        ? items.map((message) => message.id === next.id ? { ...message, ...next } : message)
+        // A streaming snapshot never shortens text already shown (e.g. a cached snapshot older than the deltas).
+        ? items.map((message) => message.id === next.id
+          ? { ...message, ...next, content: inProgress && message.content.length > next.content.length ? message.content : next.content }
+          : message)
         : [...items, next];
       persistLiveThread(
         run.threadId,
         updated,
-        inProgress ? 'streaming' : run.state === 'completed' ? 'idle' : run.state === 'error' ? 'error' : 'interrupted',
-        run,
+        stale ? 'streaming' : inProgress ? 'streaming' : run.state === 'completed' ? 'idle' : run.state === 'error' ? 'error' : 'interrupted',
+        stale ? latestRunRef.current : run,
       );
       return updated;
     });
-    if (!inProgress) {
+    if (!inProgress && !stale) {
       setActiveToolName(null);
       const elapsed = Date.parse(run.updatedAt) - Date.parse(run.startedAt);
       if (Number.isFinite(elapsed)) setMsgDurations((previous) => ({ ...previous, [next.id]: elapsed }));
@@ -1293,6 +1409,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setActiveToolName(null);
     setThinking(undefined);
     unsubscribeRef.current = subscribeRunEvents(runId, 0, (event) => {
+      // An orphaned subscription (thread switched) must never write into the conversation now on screen.
+      if (event.threadId && event.threadId !== activeThreadIdRef.current) return;
       setErrorBanner(null);
       if (event.type === 'delta' && event.delta && event.messageId) {
         setThinking(undefined);
@@ -1328,7 +1446,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         });
         presentReceipt(receipt, true);
       }
-    }, (error) => setErrorBanner(friendlyRunError(error.message)), setRunConnection);
+    }, (error) => {
+      setErrorBanner(friendlyRunError(error.message));
+      // The run is gone (404) or the session ended (401): this subscription is over, so is the spinner.
+      if (error instanceof ApiError && (error.status === 404 || error.status === 401) && activeRunIdRef.current === runId) {
+        unsubscribeRef.current = null;
+        activeRunIdRef.current = null;
+        setActiveRunId(null);
+        setIsStreaming(false);
+        setRunProgress(undefined);
+      }
+    }, setRunConnection);
   });
 
   // When returning from another app, re-check the thread's latest run if no SSE subscription is active
@@ -1375,9 +1503,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       origin?: AiRunOrigin;
       scopeOverride?: ContextScope;
       presetIdOverride?: string | null;
+      /** Deterministic ID for one-shot commands: a re-delivered command can't start a second run. */
+      requestId?: string;
     } = {},
   ): Promise<boolean> => {
     const isComposerSend = retryPrompt === undefined;
+    const sendDraftKey = draftKey;
     const effectiveScope = options.scopeOverride ?? scope;
     const effectivePresetId = options.presetIdOverride !== undefined ? options.presetIdOverride : activePresetId;
     const effectivePreset = effectivePresetId ? rulePresets.find((p) => p.id === effectivePresetId) || null : null;
@@ -1416,7 +1547,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         agentId,
         scope: effectiveScope,
         projectId: projectId ?? null,
-        styleId: activeStyle.id,
+        // Only the thread's own choice. null = inherit the project default, resolved per run on the server.
+        styleId: styleId ?? null,
         presetId: effectivePresetId ?? null,
         attachments: sendAttachments,
         continuationOf,
@@ -1425,13 +1557,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         origin: options.origin ?? (isComposerSend ? 'composer' as const : undefined),
       };
       const fingerprint = JSON.stringify(payload);
-      const requestId = pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : generateUuid();
-      pendingRequest.current = { fingerprint, id: requestId };
+      const requestId = options.requestId
+        ?? (pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : generateUuid());
+      if (!options.requestId) pendingRequest.current = { fingerprint, id: requestId };
       if (isComposerSend) {
-        void offlineStore.write(draftKey, { text: input, attachments, scope: effectiveScope, request: pendingRequest.current }).catch(() => {});
+        void offlineStore.write(sendDraftKey, { text: input, attachments, scope: effectiveScope, request: pendingRequest.current }).catch(() => {});
       }
       userId = regenerateOf ? '' : 'msg-user-' + requestId;
       assistantId = 'msg-assistant-' + requestId;
+      optimisticIdsRef.current = new Set([userId, assistantId].filter(Boolean));
+      pendingStopRef.current = false;
       presentedLiveIds.current.add(assistantId);
       const now = new Date().toISOString();
       captureComposerPlacement();
@@ -1475,6 +1610,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       }
       // A background run still needs to appear in history if navigation unmounted this panel.
       onWorkspaceMutated();
+      optimisticIdsRef.current = new Set();
+      // The request is accepted: its draft is done, wherever the user has navigated meanwhile. (The draft
+      // used to survive a quick switch and come back in the next new chat, ready to be sent a second time.)
+      if (isComposerSend) {
+        void offlineStore.remove(sendDraftKey).catch(() => {});
+        if (pendingRequest.current?.id === requestId) pendingRequest.current = null;
+      }
+      if (pendingStopRef.current) {
+        pendingStopRef.current = false;
+        void api.cancelAiRun(started.runId).catch(() => {});
+      }
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       activeThreadIdRef.current = started.threadId;
       syncedThreadIdRef.current = started.threadId;
@@ -1491,14 +1637,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         setInput('');
         setAttachments([]);
         setComposerTall(false);
-        // Keep the active textarea and keyboard alive through the first-send placement transition.
-        setComposerFocused(document.activeElement === textareaRef.current);
-        void offlineStore.remove(draftKey).catch(() => {});
       }
       onThreadChanged(started.threadId);
       connectRun(started.runId);
       return true;
     } catch (error) {
+      optimisticIdsRef.current = new Set();
+      pendingStopRef.current = false;
       if (!mounted.current || threadEpochRef.current !== sendEpoch) return false;
       setIsStreaming(false);
       activeRunIdRef.current = null;
@@ -1514,7 +1659,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   };
 
   const handleStop = async () => {
-    if (!activeRunId) return;
+    // Stop is shown as soon as a send starts; before the server answers there is no run ID yet.
+    if (!activeRunId) {
+      if (sendingRef.current) pendingStopRef.current = true;
+      return;
+    }
     try {
       await api.cancelAiRun(activeRunId);
     } catch (error) {
@@ -1570,6 +1719,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         args: receipt.pendingArgs || {},
       });
       setMessages((prev) => {
+        const target = prev.find((m) => m.id === messageId);
+        // The user may have switched conversations while the confirmation ran; only update its own thread.
+        if (!target) return prev;
         const updated = prev.map((m) =>
           m.id === messageId
             ? {
@@ -1581,7 +1733,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               }
             : m
         );
-        persistLiveThread(activeThreadIdRef.current, updated);
+        persistLiveThread(target.threadId, updated);
         return updated;
       });
       if (!approve) {
@@ -1637,7 +1789,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
   };
 
-  const handleSelectStyle = (nextStyleId: string) => {
+  const handleSelectStyle = (nextStyleId: string | null) => {
     setStyleId(nextStyleId);
     if (activeThreadId) {
       void api.updateThread(activeThreadId, { styleId: nextStyleId }).catch(() => {});
@@ -1647,38 +1799,59 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const handleSendRef = useRef(handleSend);
   handleSendRef.current = handleSend;
 
+  // One-shot commands from the shell (send from the Chats list, quick rule, "引用此页"). The old version kept
+  // them as App state and remembered "handled" per panel instance, so every remount sent the prompt again.
   useEffect(() => {
-    if (!pendingQuickAction || pendingQuickAction.nonce === lastHandledQuickActionNonce.current) return;
-    lastHandledQuickActionNonce.current = pendingQuickAction.nonce;
-    const preset = rulePresets.find((p) => p.id === pendingQuickAction.presetId);
-    if (!preset) return;
+    if (!command || handledCommands.current.has(command.id)) return;
+    if (command.issuedAt && Date.now() - command.issuedAt > 15_000) {
+      handledCommands.current.add(command.id);
+      onCommandHandled?.(command.id);
+      return;
+    }
+    // Wait until the panel shows the conversation the command targets (a new chat resets first).
+    if (command.threadId !== activeThreadId) return;
+    // ...and has rendered that reset, so the send below reads the new conversation's project/scope/model.
+    if (command.threadId === null && renderedSessionKey !== sessionKey) return;
+    handledCommands.current.add(command.id);
+    onCommandHandled?.(command.id);
+    if (command.kind === 'attach_page') {
+      draftTouched.current = true;
+      const nextScope: ContextScope = {
+        mode: 'page',
+        pageIds: scope.pageIds.includes(command.pageId) ? scope.pageIds : [...scope.pageIds, command.pageId],
+        selection: command.selection ? { pageId: command.pageId, ...command.selection } : scope.selection,
+      };
+      setScope(nextScope);
+      if (activeThreadId) void api.updateThread(activeThreadId, { scope: nextScope }).catch(() => {});
+      focusComposer();
+      return;
+    }
+    if (isStreaming || sendingRef.current || isCompacting) {
+      onNotify('当前对话还在处理上一条消息，稍后再试');
+      return;
+    }
+    if (command.kind === 'send') {
+      void handleSendRef.current(command.text, undefined, { origin: 'composer', requestId: 'cmd-' + command.id });
+      return;
+    }
+    const preset = rulePresets.find((p) => p.id === command.presetId);
+    if (!preset) {
+      onNotify('这条规则已不存在');
+      return;
+    }
     const nextScope: ContextScope = {
       mode: 'page',
-      pageIds: scope.pageIds.includes(pendingQuickAction.pageId)
-        ? scope.pageIds
-        : [pendingQuickAction.pageId, ...scope.pageIds],
+      pageIds: scope.pageIds.includes(command.pageId) ? scope.pageIds : [command.pageId, ...scope.pageIds],
     };
     setScope(nextScope);
     setActivePresetId(preset.id);
-    if (activeThreadId) {
-      void api.updateThread(activeThreadId, { activePresetId: preset.id, scope: nextScope }).catch(() => {});
-    }
-    const pageTitle = pendingQuickAction.pageTitle || pageMap.get(pendingQuickAction.pageId)?.title || '当前笔记';
-    const promptText = `请严格按照「${preset.name}」规则处理笔记《${pageTitle}》。`;
-    void handleSendRef.current(promptText, undefined, {
-      origin: 'composer',
-      scopeOverride: nextScope,
-      presetIdOverride: preset.id,
+    const pageTitle = command.pageTitle || pageMap.get(command.pageId)?.title || '当前笔记';
+    void handleSendRef.current(`请严格按照「${preset.name}」规则处理笔记《${pageTitle}》。`, undefined, {
+      origin: 'composer', scopeOverride: nextScope, presetIdOverride: preset.id, requestId: 'cmd-' + command.id,
     });
-  }, [pendingQuickAction, rulePresets, scope.pageIds, activeThreadId, pageMap]);
-
-  useEffect(() => {
-    if (!pendingInitialPrompt || pendingInitialPrompt.nonce === lastHandledInitialPromptNonce.current) return;
-    lastHandledInitialPromptNonce.current = pendingInitialPrompt.nonce;
-    const text = pendingInitialPrompt.text.trim();
-    if (!text) return;
-    void handleSendRef.current(text, undefined, { origin: 'composer' });
-  }, [pendingInitialPrompt]);
+  // Re-checked whenever the panel switches conversation; other values are read at handling time.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [command, activeThreadId, sessionKey, renderedSessionKey]);
 
   const visibleThreadMessages = useMemo(() => messages.filter((m) => !m.supersededBy), [messages]);
   const isBlank = visibleThreadMessages.length === 0 && !loadingThread && !loadThreadError;
@@ -1733,7 +1906,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const hasComposerChips =
     Boolean(activePreset) ||
-    activeStyle.id !== DEFAULT_STYLE_ID ||
+    Boolean(styleId && styleId !== DEFAULT_STYLE_ID) ||
     scope.pageIds.length > 0 ||
     Boolean(scope.selection) ||
     attachments.length > 0 ||
@@ -1745,20 +1918,27 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     isDraftTall ||
     input.includes('\n') ||
     input.length > 36;
+  // Same acceptance rule as handleSend: text, a YouTube transcript, or a rule applied to referenced content.
+  const canSend = Boolean(input.trim()) || hasYoutubeAttachment || Boolean(activePreset && (scope.pageIds.length > 0 || attachments.length > 0));
 
-  const isReadOnlyGhost = activeStyle.writeMode === 'read_only';
+  // Reflects what the server enforces: a 仅对话 project keeps every thread in it read-only.
+  const isReadOnlyGhost = effectivePermission === 'read_only';
   const toggleGhostReadOnly = () => {
+    if (projectPermission === 'read_only') {
+      onNotify('这个项目设置为仅对话，可在项目的「指令」里修改');
+      return;
+    }
     if (isReadOnlyGhost) {
-      handleSelectStyle(DEFAULT_STYLE_ID);
+      handleSelectStyle(null);
       onNotify('已恢复默认模式');
+      return;
+    }
+    const readOnlyStyle = outputStyles.find((s) => s.id === 'style-read-only') || outputStyles.find((s) => s.writeMode === 'read_only');
+    if (readOnlyStyle) {
+      handleSelectStyle(readOnlyStyle.id);
+      onNotify('已开启只读对话（不修改笔记）');
     } else {
-      const readOnlyStyle = outputStyles.find((s) => s.writeMode === 'read_only');
-      if (readOnlyStyle) {
-        handleSelectStyle(readOnlyStyle.id);
-        onNotify('已开启只读对话（不修改笔记）');
-      } else {
-        setShowStyleSheet(true);
-      }
+      setShowStyleSheet(true);
     }
   };
 
@@ -1824,66 +2004,18 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         data-ui-header
         data-glass-skip=""
         className="pointer-events-none absolute inset-x-0 top-0 z-20 px-4 sm:px-6 pb-2 flex items-center justify-between gap-2 touch-pan-y"
-        style={{ paddingTop: compact ? '10px' : 'calc(var(--safe-top) + var(--top-clearance, 10px))' }}
-        onTouchStart={(e) => {
-          if (modalPullHandlers) {
-            modalPullHandlers.onTouchStart(e);
-            return;
-          }
-          headerTouchStartY.current = e.touches[0]?.clientY ?? null;
-        }}
-        onTouchMove={(e) => {
-          modalPullHandlers?.onTouchMove(e);
-        }}
-        onTouchCancel={(e) => {
-          modalPullHandlers?.onTouchCancel(e);
-          headerTouchStartY.current = null;
-        }}
-        onTouchEnd={(e) => {
-          if (modalPullHandlers) {
-            modalPullHandlers.onTouchEnd(e);
-            return;
-          }
-          const startY = headerTouchStartY.current;
-          headerTouchStartY.current = null;
-          const endY = e.changedTouches[0]?.clientY;
-          if (startY !== null && endY !== undefined && endY - startY > 68) {
-            onClose();
-          }
-        }}
+        style={{ paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 10px))' }}
       >
         <div className="pointer-events-auto flex items-center gap-2 min-w-0">
-          {onOpenSidebar ? (
-            showSidebarToggle && (
-              <button
-                type="button"
-                onClick={onOpenSidebar}
-                aria-label="打开菜单"
-                title="打开菜单"
-                className="claude-circle-btn shrink-0"
-              >
-                <ClaudeMenuIcon />
-              </button>
-            )
-          ) : isModal ? (
+          {showSidebarToggle && onOpenSidebar && (
             <button
               type="button"
-              onClick={onOpenHistory}
-              aria-label="打开对话历史"
-              title="对话历史"
+              onClick={onOpenSidebar}
+              aria-label="打开菜单"
+              title="打开菜单"
               className="claude-circle-btn shrink-0"
             >
-              <Clock className="w-[18px] h-[18px]" strokeWidth={1.85} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="返回"
-              title="返回"
-              className="claude-circle-btn shrink-0"
-            >
-              <ChevronLeft className="w-[19px] h-[19px]" strokeWidth={1.9} />
+              <ClaudeMenuIcon />
             </button>
           )}
 
@@ -1914,39 +2046,27 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </button>
           )}
 
-          {onOpenSidebar ? (
-            isBlank ? (
-              <button
-                type="button"
-                onClick={toggleGhostReadOnly}
-                aria-label={isReadOnlyGhost ? '关闭只读模式' : '开启只读对话（不改笔记）'}
-                title={isReadOnlyGhost ? '已开启只读模式（点击关闭）' : '只读对话（不改笔记）'}
-                className={`claude-circle-btn ${
-                  isReadOnlyGhost ? '!bg-[var(--ink-cta)] !text-[var(--ink-cta-text)] !border-transparent' : ''
-                }`}
-              >
-                <ClaudeGhostIcon />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setShowChatMenu(true)}
-                aria-label="更多选项"
-                title="更多选项"
-                className="claude-circle-btn"
-              >
-                <MoreHorizontal className="w-[19px] h-[19px]" />
-              </button>
-            )
+          {isBlank ? (
+            <button
+              type="button"
+              onClick={toggleGhostReadOnly}
+              aria-label={isReadOnlyGhost ? '关闭只读模式' : '开启只读对话（不改笔记）'}
+              title={isReadOnlyGhost ? '已开启只读模式（点击关闭）' : '只读对话（不改笔记）'}
+              className={`claude-circle-btn ${
+                isReadOnlyGhost ? '!bg-[var(--ink-cta)] !text-[var(--ink-cta-text)] !border-transparent' : ''
+              }`}
+            >
+              <ClaudeGhostIcon />
+            </button>
           ) : (
             <button
               type="button"
-              onClick={isModal ? onClose : onNewChat}
-              aria-label={isModal ? '收起 AI 面板' : '新建对话'}
-              title={isModal ? '关闭' : '新建对话'}
+              onClick={() => setShowChatMenu(true)}
+              aria-label="更多选项"
+              title="更多选项"
               className="claude-circle-btn"
             >
-              <X className="w-[18px] h-[18px]" strokeWidth={1.9} />
+              <MoreHorizontal className="w-[19px] h-[19px]" />
             </button>
           )}
         </div>
@@ -1962,33 +2082,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             loadOlderMessages();
           }
         }}
-        onTouchStart={(e) => {
+        onTouchStart={() => {
           jumpingToLatest.current = false;
-          if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
-            modalPullActiveRef.current = true;
-            modalPullHandlers.onTouchStart(e);
-          } else {
-            modalPullActiveRef.current = false;
-          }
         }}
-        onTouchMove={(e) => {
+        onTouchMove={() => {
           userInteractedScrollRef.current = true;
           needsInitialBottomScrollRef.current = false;
-          if (modalPullHandlers && modalPullActiveRef.current) {
-            modalPullHandlers.onTouchMove(e);
-          }
-        }}
-        onTouchEnd={(e) => {
-          if (modalPullActiveRef.current) {
-            modalPullActiveRef.current = false;
-            modalPullHandlers?.onTouchEnd(e);
-          }
-        }}
-        onTouchCancel={(e) => {
-          if (modalPullActiveRef.current) {
-            modalPullActiveRef.current = false;
-            modalPullHandlers?.onTouchCancel(e);
-          }
         }}
         onPointerDown={(e) => {
           if (e.target === e.currentTarget) {
@@ -2005,7 +2104,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }}
         style={{
           overflowAnchor: 'none',
-          paddingTop: compact ? '62px' : 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
+          paddingTop: 'calc(var(--safe-top) + var(--top-clearance, 10px) + 56px)',
           paddingBottom: isBlank ? '0px' : 'calc(var(--chat-dock-height, var(--dock-bottom) + 72px) + 8px)',
         }}
       >
@@ -2173,7 +2272,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       <div
         ref={composerDockRef}
         data-glass-skip=""
-        className="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4 sm:px-6 pt-3 pb-2.5 lg:pb-4 bg-gradient-to-t from-[var(--surface-home)] via-[var(--surface-home)]/90 to-transparent"
+        className="claude-dock-pad pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4 sm:px-6 pt-3 bg-gradient-to-t from-[var(--surface-home)] via-[var(--surface-home)]/90 to-transparent"
       >
         <div className="w-full max-w-[680px] mx-auto">
           {errorBanner && isBlank && (
@@ -2240,13 +2339,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     </button>
                   </span>
                 )}
-                {activeStyle.id !== DEFAULT_STYLE_ID && (
+                {Boolean(styleId && styleId !== DEFAULT_STYLE_ID) && (
                   <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--surface-tile)] text-[12.5px] text-[var(--text-secondary)]">
                     <span>{activeStyle.name}</span>
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => handleSelectStyle(DEFAULT_STYLE_ID)}
+                      onClick={() => handleSelectStyle(null)}
                       aria-label="恢复默认风格"
                       className="ml-0.5 opacity-70 hover:opacity-100"
                     >
@@ -2368,9 +2467,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </div>
             )}
 
-            {/* Single-Row Resting Pill (Matches Screenshot 1) vs Multi-Line Expanded Pill */}
-            {!composerExpanded ? (
-              <div className="flex items-center gap-2 min-h-[36px]">
+            {/* Resting pill and expanded composer share ONE textarea element. Swapping two textareas when the
+                draft passed 36 characters dropped focus mid-typing: the iPhone keyboard closed and the Chinese
+                IME composition was cut off. Only the surrounding layout changes now. */}
+            <div className={composerExpanded ? 'notion-composer-body' : 'notion-composer-body flex items-center gap-2 min-h-[36px]'}>
+              {!composerExpanded && (
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
@@ -2380,64 +2481,58 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 >
                   <Plus className="w-[18px] h-[18px]" strokeWidth={1.9} />
                 </button>
-
-                <textarea
-                  ref={textareaRef}
-                  value={input}
-                  rows={1}
-                  enterKeyHint={
-                    typeof window !== 'undefined' &&
-                    window.matchMedia?.('(pointer: coarse)').matches &&
-                    window.innerWidth < 768
-                      ? 'enter'
-                      : 'send'
+              )}
+              <textarea
+                key="composer-input"
+                ref={textareaRef}
+                value={input}
+                rows={1}
+                enterKeyHint={isTouchPhone() ? 'enter' : 'send'}
+                placeholder={
+                  composerExpanded && activePreset
+                    ? `输入内容，将按「${activePreset.name}」执行…`
+                    : activeProject
+                    ? `向 ${activeProject.name} 提问`
+                    : '向 Claude 提问'
+                }
+                aria-label="向 Claude 提问"
+                onScroll={(e) => syncTextareaMask(e.currentTarget)}
+                onChange={(e) => {
+                  draftTouched.current = true;
+                  setInput(e.target.value);
+                }}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false;
+                }}
+                onKeyDown={(e) => {
+                  const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+                  if (e.key !== 'Enter' || composing) return;
+                  if (e.metaKey || e.ctrlKey) {
+                    e.preventDefault();
+                    void handleSend();
+                    return;
                   }
-                  placeholder={activeProject ? `向 ${activeProject.name} 提问` : '向 Claude 提问'}
-                  aria-label="向 Claude 提问"
-                  onFocus={() => setComposerFocused(true)}
-                  onBlur={() => setComposerFocused(false)}
-                  onScroll={(e) => syncTextareaMask(e.currentTarget)}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    draftTouched.current = true;
-                    setInput(val);
-                  }}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={() => {
-                    isComposingRef.current = false;
-                  }}
-                  onKeyDown={(e) => {
-                    const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-                    if (e.key === 'Enter' && !composing) {
-                      if (e.metaKey || e.ctrlKey) {
-                        e.preventDefault();
-                        void handleSend();
-                        return;
-                      }
-                      const isTouchPhone =
-                        typeof window !== 'undefined' &&
-                        window.matchMedia?.('(pointer: coarse)').matches &&
-                        window.innerWidth < 768;
-                      if (!e.shiftKey && !isTouchPhone) {
-                        e.preventDefault();
-                        void handleSend();
-                      }
-                    }
-                  }}
-                  className="notion-composer-input flex-1 min-w-0 bg-transparent resize-none text-[15.5px] leading-[1.45] py-1 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none whitespace-nowrap overflow-hidden"
-                />
-
+                  if (!e.shiftKey && !isTouchPhone()) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                className={
+                  composerExpanded
+                    ? 'notion-composer-input w-full bg-transparent resize-none text-[15.5px] leading-[1.5] py-0.5 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none'
+                    : 'notion-composer-input flex-1 min-w-0 bg-transparent resize-none text-[15.5px] leading-[1.45] py-1 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none whitespace-nowrap overflow-hidden'
+                }
+              />
+              {!composerExpanded && (
                 <div className="flex items-center shrink-0">
                   <button
                     type="button"
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={isStreaming ? handleStop : () => void handleSend()}
-                    disabled={
-                      !isStreaming &&
-                      ((!input.trim() && !hasYoutubeAttachment) || attachmentsBusy || extractingYoutubeUrl)
-                    }
+                    disabled={!isStreaming && (!canSend || attachmentsBusy || extractingYoutubeUrl)}
                     aria-label={isStreaming ? '停止生成' : '发送消息'}
                     data-running={isStreaming ? '' : undefined}
                     className="notion-composer-submit w-[36px] h-[36px] rounded-full bg-[var(--ink-cta)] text-[var(--ink-cta-text)] disabled:opacity-35 flex items-center justify-center active:scale-95 transition-all"
@@ -2449,63 +2544,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     )}
                   </button>
                 </div>
-              </div>
-            ) : (
-              <>
-                <textarea
-                  ref={textareaRef}
-                  value={input}
-                  rows={1}
-                  enterKeyHint={
-                    typeof window !== 'undefined' &&
-                    window.matchMedia?.('(pointer: coarse)').matches &&
-                    window.innerWidth < 768
-                      ? 'enter'
-                      : 'send'
-                  }
-                  placeholder={
-                    activePreset
-                      ? `输入内容，将按「${activePreset.name}」执行…`
-                      : activeProject
-                      ? `向 ${activeProject.name} 提问`
-                      : '向 Claude 提问'
-                  }
-                  aria-label="向 Claude 提问"
-                  onFocus={() => setComposerFocused(true)}
-                  onBlur={() => setComposerFocused(false)}
-                  onScroll={(e) => syncTextareaMask(e.currentTarget)}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    draftTouched.current = true;
-                    setInput(val);
-                  }}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={() => {
-                    isComposingRef.current = false;
-                  }}
-                  onKeyDown={(e) => {
-                    const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-                    if (e.key === 'Enter' && !composing) {
-                      if (e.metaKey || e.ctrlKey) {
-                        e.preventDefault();
-                        void handleSend();
-                        return;
-                      }
-                      const isTouchPhone =
-                        typeof window !== 'undefined' &&
-                        window.matchMedia?.('(pointer: coarse)').matches &&
-                        window.innerWidth < 768;
-                      if (!e.shiftKey && !isTouchPhone) {
-                        e.preventDefault();
-                        void handleSend();
-                      }
-                    }
-                  }}
-                  className="notion-composer-input w-full bg-transparent resize-none text-[15.5px] leading-[1.5] py-0.5 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
-                />
-
+              )}
+              {composerExpanded && (
                 <div className="notion-composer-toolbar">
                   <div className="notion-composer-add">
                     <button
@@ -2555,12 +2595,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                       type="button"
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={isStreaming ? handleStop : () => void handleSend()}
-                      disabled={
-                        !isStreaming &&
-                        ((!input.trim() && !hasYoutubeAttachment && !(activePreset && (scope.pageIds.length > 0 || attachments.length > 0))) ||
-                          attachmentsBusy ||
-                          extractingYoutubeUrl)
-                      }
+                      disabled={!isStreaming && (!canSend || attachmentsBusy || extractingYoutubeUrl)}
                       aria-label={isStreaming ? '停止生成' : '发送消息'}
                       data-running={isStreaming ? '' : undefined}
                       className="notion-composer-submit w-[34px] h-[34px] rounded-full bg-[var(--ink-cta)] text-[var(--ink-cta-text)] disabled:opacity-35 flex items-center justify-center active:scale-95 transition-all"
@@ -2573,8 +2608,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     </button>
                   </div>
                 </div>
-              </>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -2615,6 +2650,49 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             <Youtube className="w-[18px] h-[18px]" />
             <span>导入 YouTube 视频</span>
           </button>
+          <div className="my-1 border-t border-[var(--border-hairline)]" />
+          <button
+            type="button"
+            onClick={() => {
+              setShowPlusSheet(false);
+              setShowAgentSheet(true);
+            }}
+            className="w-full min-h-[46px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+          >
+            <div className="flex items-center gap-3">
+              <AgentAvatarBadge icon={activeAgent?.icon} size={18} />
+              <span>AI 助手</span>
+            </div>
+            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">{activeAgent?.name || '默认'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowPlusSheet(false);
+              setShowPresetSheet(true);
+            }}
+            className="w-full min-h-[46px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+          >
+            <div className="flex items-center gap-3">
+              <BookOpen className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
+              <span>固定规则</span>
+            </div>
+            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">{activePreset?.name || '不使用'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowPlusSheet(false);
+              setShowStyleSheet(true);
+            }}
+            className="w-full min-h-[46px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+          >
+            <div className="flex items-center gap-3">
+              <SlidersHorizontal className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
+              <span>回复风格</span>
+            </div>
+            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">{activeStyle.name}</span>
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -2637,6 +2715,57 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       {/* Chat Overflow Menu (···) */}
       <ActionSheet open={showChatMenu} title="选项" onClose={() => setShowChatMenu(false)}>
         <div className="space-y-0.5 px-1 pb-1">
+          {activeThreadId && onThreadActions && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowChatMenu(false);
+                onThreadActions(activeThreadId);
+              }}
+              className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+            >
+              <MoreHorizontal className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
+              <span>重命名、置顶或删除</span>
+            </button>
+          )}
+          {onOpenSearch && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowChatMenu(false);
+                onOpenSearch();
+              }}
+              className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+            >
+              <Search className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
+              <span>搜索</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowChatMenu(false);
+              setShowAgentSheet(true);
+            }}
+            className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+          >
+            <div className="flex items-center gap-3">
+              <AgentAvatarBadge icon={activeAgent?.icon} size={18} />
+              <span>AI 助手</span>
+            </div>
+            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">{activeAgent?.name || '默认'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowChatMenu(false);
+              setShowAvatarSheet(true);
+            }}
+            className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+          >
+            <NotionAiAvatar avatar={effectiveAiAvatar} size={18} />
+            <span>更换 AI 头像</span>
+          </button>
           {!isBlank && (
             <button
               type="button"
@@ -2697,72 +2826,25 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </div>
       </ActionSheet>
 
-      {/* AI assistant switcher sheet */}
-      <ActionSheet
+      {/* AI assistant picker and manager (create / edit / delete) */}
+      <AgentManagerSheet
         open={showAgentSheet}
-        title="选择 AI 助手"
-        subtitle="切换后在当前对话中生效"
+        agents={agents}
+        activeAgentId={agentId}
         onClose={() => setShowAgentSheet(false)}
-      >
-        <div className="space-y-1 p-1">
-          {agents.map((ag) => {
-            const agIsDialogue = ag.capabilityProfile === 'dialogue_notes' || ag.id === 'agent-deep-chat';
-            const agHasYoutube = isYoutubeEnabledForAgent(ag);
-            return (
-              <button
-                key={ag.id}
-                type="button"
-                onClick={() => {
-                  setAgentId(ag.id);
-                  setShowAgentSheet(false);
-                  if (activeThreadId) {
-                    api.updateThread(activeThreadId, { agentId: ag.id }).catch(() => {});
-                  }
-                }}
-                className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-              >
-                <span className="w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-                  <AgentAvatarBadge icon={ag.icon} size={28} />
-                </span>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[15px] font-medium truncate">{ag.name}</span>
-                    {agHasYoutube && (
-                      <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-[#FF0033]/10 text-[#D91B1B] dark:text-[#FF6B63] text-[10.5px] font-medium leading-none">
-                        YouTube
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">
-                    {ag.description || (agIsDialogue ? '只聊天；需要时把内容存成新笔记，不会改已有页面' : '可以搜索、新建、修改和整理你的所有页面')}
-                  </div>
-                </div>
-                {ag.id === agentId && <Check className="w-4 h-4 shrink-0 text-[var(--accent-brand)]" />}
-              </button>
-            );
-          })}
-
-          <div className="my-1.5 border-t border-black/[0.06] dark:border-white/[0.07]" />
-          <button
-            type="button"
-            onClick={() => {
-              setShowAgentSheet(false);
-              setShowAvatarSheet(true);
-            }}
-            className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
-          >
-            <span className="w-9 h-9 rounded-full bg-[#F4F4F3] dark:bg-[#333331] flex items-center justify-center shrink-0">
-              <NotionAiAvatar avatar={effectiveAiAvatar} size={28} />
-            </span>
-            <div className="flex-1 min-w-0">
-              <div className="text-[15px] font-medium truncate">更换 AI 助手头像</div>
-              <div className="text-[12.5px] text-[#777773] dark:text-[#8E8C87] truncate">
-                当前：{getAiAvatarMeta(effectiveAiAvatar).name} · 9 款灵动形象可选
-              </div>
-            </div>
-          </button>
-        </div>
-      </ActionSheet>
+        onPick={(ag) => {
+          setAgentId(ag.id);
+          setShowAgentSheet(false);
+          if (activeThreadId) api.updateThread(activeThreadId, { agentId: ag.id }).catch(() => onNotify('助手设置未保存'));
+          onNotify(`已切换到「${ag.name}」`);
+        }}
+        onSave={async (draft) => { if (onSaveAgent) await onSaveAgent(draft); }}
+        onDelete={async (ag) => {
+          if (!onDeleteAgent) return;
+          await onDeleteAgent(ag);
+          if (ag.id === agentId) setAgentId(agents.find((item) => item.isDefault)?.id || 'agent-personal');
+        }}
+      />
 
       {/* Rule Preset Picker Sheet */}
       <ActionSheet
@@ -2812,22 +2894,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </button>
             );
           })}
-          {onOpenRulesHub && (
-            <>
-              <div className="my-1 border-t border-[var(--border-hairline)]" />
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPresetSheet(false);
-                  onOpenRulesHub();
-                }}
-                className="w-full min-h-[40px] px-3 rounded-lg flex items-center justify-between text-[13.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
-              >
-                <span>管理规则</span>
-                <span className="text-[var(--text-tertiary)]">→</span>
-              </button>
-            </>
-          )}
         </div>
       </ActionSheet>
 
@@ -2865,22 +2931,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </button>
             );
           })}
-          {onOpenRulesHub && (
-            <>
-              <div className="my-1 border-t border-[var(--border-hairline)]" />
-              <button
-                type="button"
-                onClick={() => {
-                  setShowStyleSheet(false);
-                  onOpenRulesHub();
-                }}
-                className="w-full min-h-[40px] px-3 rounded-lg flex items-center justify-between text-[13.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
-              >
-                <span>自定义风格</span>
-                <span className="text-[var(--text-tertiary)]">→</span>
-              </button>
-            </>
-          )}
         </div>
       </ActionSheet>
 
@@ -2944,4 +2994,4 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       )}
     </div>
   );
-};
+});

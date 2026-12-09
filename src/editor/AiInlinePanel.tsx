@@ -474,7 +474,7 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
 
       {/* Streaming / result / partial-error preview */}
       {(phase === 'streaming' || phase === 'result' || (phase === 'error' && Boolean(result.trim()))) && (
-        <div className="notion-ai-preview mb-2 rounded-2xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#262624] shadow-[0_6px_24px_rgba(15,15,15,0.08)] px-3.5 py-2.5 max-h-[34vh] overflow-y-auto">
+        <div className="notion-ai-preview mb-2 rounded-2xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#262624] shadow-[0_6px_24px_rgba(15,15,15,0.08)] px-3.5 py-2.5 max-h-[calc(var(--viewport-height)*0.34)] overflow-y-auto">
           {result ? (
             inlineOnly ? (
               <p className="text-[15.5px] leading-[1.6] whitespace-pre-wrap">{result}</p>

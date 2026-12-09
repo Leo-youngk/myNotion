@@ -10,12 +10,14 @@
     <meta property="og:description" content="个人 AI 知识工作台 — 高度复刻 Notion iOS 界面与交互体验，支持无限层级块编辑、全栈持久化与可执行页面读写工具的个人 AI Agent。" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta id="mynotion-theme-color" name="theme-color" content="#FAF9F5" />
+    <meta id="mynotion-theme-color" name="theme-color" content="#FFFFFF" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <!-- Web fonts load without blocking first paint (system fonts render meanwhile; the service worker caches them for offline use). -->
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" /></noscript>
     <!--
       No apple-mobile-web-app-status-bar-style on purpose. WebKit deprecated "black-translucent"
       (bugs.webkit.org/317153): since iOS 26.1 it draws a system blur over the status bar that can't
@@ -33,7 +35,7 @@
           var isDark = saved === 'dark' || (saved === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
           document.documentElement.classList.toggle('dark', isDark);
           var meta = document.getElementById('mynotion-theme-color');
-          if (meta) meta.setAttribute('content', isDark ? '#262624' : '#FAF9F5');
+          if (meta) meta.setAttribute('content', isDark ? '#161615' : '#FFFFFF');
           var fontMap = {
             system: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif',
             rounded: 'ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "PingFang SC", -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif',
@@ -86,7 +88,7 @@
       })();
     </script>
   </head>
-  <body class="bg-[#FAF9F5] dark:bg-[#262624] text-[#141413] dark:text-[#F2F0EA] antialiased selection:bg-[#C15F3C]/20">
+  <body class="bg-[#FFFFFF] dark:bg-[#161615] text-[#141413] dark:text-[#F2F0EA] antialiased selection:bg-[#C15F3C]/20">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

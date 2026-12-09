@@ -130,7 +130,7 @@ export const DraftsPage: React.FC<{
           <SettingsRow
             key={draft.draftId}
             label={displayTitle(draft.title)}
-            sublabel={reason === 'missing' ? '原页面已被删除' : '和服务器上的版本有冲突'}
+            sublabel={reason === 'missing' ? '原页面已被删除' : reason === 'rejected' ? '服务器拒绝了这次保存' : '和服务器上的版本有冲突'}
             trailing={
               <RowPillButton ariaLabel={`导出草稿 ${displayTitle(draft.title)}`} onClick={() => onExport(draft)}>
                 导出

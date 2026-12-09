@@ -298,23 +298,24 @@ test('stream completion preserves code DOM, expansion and user wrap choice', asy
   } finally { await fixture.close(); await unlink(target); }
 });
 
-const { ChatsView } = await import('../components/ChatsView');
+const { ClaudeChatsListView: ChatsList } = await import('../components/ClaudeListsView');
 test('background conversation activity follows each thread state across selection changes and terminal outcomes', async () => {
   const base: import('../types/workspace').ChatThread = { id: 'active-run', title: '后台对话', modelRef: 'fixture', agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] }, state: 'streaming', pinned: false, draft: '', linkedPageId: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-  const props = { threads: [base, { ...base, id: 'other-run', title: '另一对话', state: 'idle' as const }], agents: [], activeThreadId: 'active-run', onOpenThread: () => {}, onStartNewChat: () => {}, onOpenLinkedPage: () => {}, onRenameThread: () => {}, onTogglePinThread: () => {}, onDeleteThread: () => {}, onSaveAgent: async () => {}, onDeleteAgent: async () => {} };
-  const fixture = await renderSheets(React.createElement(ChatsView, props));
+  // The live Chats list. The previous chats-tab component was no longer rendered; these tests kept it alive.
+  const props = { threads: [base, { ...base, id: 'other-run', title: '另一对话', state: 'idle' as const }], onSelectThread: () => {}, onStartNewChat: () => {}, onOpenSearch: () => {} };
+  const fixture = await renderSheets(React.createElement(ChatsList, props));
   try {
     assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, 1);
     const indicator = fixture.host.querySelector('[data-ai-activity]')!;
     assert.equal(indicator.textContent, '', 'the visible indicator contains no status words');
     assert.equal(indicator.children.length, 3);
-    await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, activeThreadId: 'other-run' })));
+    await act(async () => fixture.root.render(React.createElement(ChatsList, { ...props, threads: [...props.threads] })));
     assert.equal(fixture.host.querySelector('[data-ai-activity]'), indicator, 'switching conversations preserves the running marker');
     for (const state of ['idle', 'error', 'interrupted'] as const) {
-      await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, threads: [{ ...base, state }] })));
+      await act(async () => fixture.root.render(React.createElement(ChatsList, { ...props, threads: [{ ...base, state }] })));
       assert.equal(fixture.host.querySelector('[data-ai-activity]'), null);
     }
-    await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, threads: [base, { ...base, id: 'second-run' }] })));
+    await act(async () => fixture.root.render(React.createElement(ChatsList, { ...props, threads: [base, { ...base, id: 'second-run' }] })));
     assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, 2, 'parallel runs have independent markers');
   } finally { await fixture.close(); }
 });
@@ -416,10 +417,10 @@ test('P33 activity markers follow arbitrary conversation states and selection ch
   const { fc, options } = await import('../../tests/property');
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom('streaming', 'idle', 'error', 'interrupted'), { minLength: 1, maxLength: 8 }), async states => {
     const base: import('../types/workspace').ChatThread = { id: 't', title: '对话', modelRef: '', agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] }, state: 'idle', pinned: false, draft: '', linkedPageId: null, createdAt: '2026-12-06', updatedAt: '2026-12-06' };
-    const props = { threads: states.map((state, i) => ({ ...base, id: 't' + i, state })), agents: [], activeThreadId: 't0', onOpenThread() {}, onStartNewChat() {}, onOpenLinkedPage() {}, onRenameThread() {}, onTogglePinThread() {}, onDeleteThread() {}, onSaveAgent: async () => {}, onDeleteAgent: async () => {} };
-    const fixture = await renderSheets(React.createElement(ChatsView, props));
+    const props = { threads: states.map((state, i) => ({ ...base, id: 't' + i, state })), onSelectThread() {}, onStartNewChat() {}, onOpenSearch() {} };
+    const fixture = await renderSheets(React.createElement(ChatsList, props));
     try { assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, states.filter(s => s === 'streaming').length);
-      await act(async () => fixture.root.render(React.createElement(ChatsView, { ...props, activeThreadId: 't' + (states.length - 1) })));
+      await act(async () => fixture.root.render(React.createElement(ChatsList, { ...props, threads: [...props.threads] })));
       assert.equal(fixture.host.querySelectorAll('[data-ai-activity]').length, states.filter(s => s === 'streaming').length);
       fixture.host.querySelectorAll('[data-ai-activity]').forEach(n => assert.equal(n.textContent, ''));
     } finally { await fixture.close(); }

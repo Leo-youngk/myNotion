@@ -213,6 +213,22 @@
     --sheet-bottom: 4px;
   }
 
+  /*
+   * Bottom-edge ownership (docs/VIEWPORT.md): exactly one element per screen pads for the home indicator.
+   * Below the mobile tab bar that element is the tab bar, so content above it (composer, FABs, list pills)
+   * uses --chrome-safe-bottom, which is 0 there and the real inset everywhere else (iPad, landscape).
+   */
+  :root {
+    --chrome-safe-bottom: var(--safe-bottom);
+  }
+  [data-tabbar] {
+    --chrome-safe-bottom: 0px;
+  }
+  /* Same style pass as the keyboard frame resize: no React render, no second layout. */
+  :root[data-keyboard-open] .claude-tabbar {
+    display: none;
+  }
+
   :root[data-keyboard-open] #root {
     top: var(--viewport-offset-top, 0px);
     height: var(--viewport-height, 100dvh);
@@ -233,6 +249,7 @@
     touch-action: manipulation;
     -webkit-user-select: none;
     user-select: none;
+    -webkit-touch-callout: none;
   }
 
   :where(a, button, input, select, textarea, [tabindex]):focus-visible {
@@ -2016,3 +2033,44 @@ html .bn-suggestion-menu {
 .notion-table-more-left.notion-table-more-right { mask-image: linear-gradient(to right,transparent,#000 18px,#000 calc(100% - 18px),transparent); }
 .notion-ui-field { font-size: 16px; }
 @media (min-width: 640px) { .notion-ui-field { font-size: 14px; } }
+
+
+/* ---- Shell: kept-alive primary views (App StagePane) ---- */
+.claude-stage-pane {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+/* Hidden, not unmounted: layout and scroll positions survive; nothing is painted or hit-tested. */
+.claude-stage-pane:not([data-active]) {
+  visibility: hidden;
+  pointer-events: none;
+}
+.claude-stage-pane[data-active] {
+  animation: claude-pane-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.claude-stage-pane[data-active][data-pane="project"] {
+  animation-name: claude-pane-slide-in;
+}
+@keyframes claude-pane-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes claude-pane-slide-in {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .claude-stage-pane[data-active] { animation: none; }
+}
+
+.claude-dock-pad {
+  padding-bottom: calc(var(--chrome-safe-bottom, 0px) + 10px);
+}
+@media (min-width: 1024px) {
+  .claude-dock-pad {
+    padding-bottom: calc(var(--chrome-safe-bottom, 0px) + 16px);
+  }
+}

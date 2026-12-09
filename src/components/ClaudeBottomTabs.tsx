@@ -41,7 +41,7 @@ export function ClaudeBottomTabs({ activeTab, onSelectTab }: ClaudeBottomTabsPro
     <nav
       aria-label="主导航"
       className="lg:hidden shrink-0 bg-[var(--surface-canvas)] px-6 pt-2"
-      style={{ paddingBottom: 'max(10px, env(safe-area-inset-bottom, 0px))' }}
+      style={{ paddingBottom: 'max(10px, var(--safe-bottom))' }}
     >
       <div className="max-w-[340px] mx-auto flex items-center justify-around">
         {items.map((item) => {

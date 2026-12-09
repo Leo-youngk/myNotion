@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import type { Block, Page, PageRevision, PageWithBlocks, RulePreset } from '../types/workspace';
 import { WRITE_POLICY_LABELS } from '../lib/workspaceRules';
-import { api } from '../lib/api';
+import { api, ApiConflictError } from '../lib/api';
 import { getPageSync } from '../lib/offlineSync';
 import { pageCache } from '../lib/workspaceCache';
 import { canMountEditorImmediately, capturePagePresentation, getPagePresentation, pagePresentationGeneration, restorePagePosition } from '../lib/pagePresentation';
@@ -44,7 +44,6 @@ import { displayTitle, editableTitle } from '../lib/pageTitle';
 import { clockTime, friendlyTime } from '../lib/friendlyTime';
 import { NotionAiAvatar, NotionComposeIcon } from './NotionIcons';
 import { ActionSheet } from './ActionSheet';
-import { rectOf } from './FloatingDock';
 import type { RectLike } from './MobileOverlayShell';
 import { NotionGlassButton } from './liquid-glass';
 import type { EditorBlocks, NotionEditorHandle, OutlineHeading } from '../editor/NotionEditor';
@@ -68,7 +67,7 @@ interface PageEditorViewProps {
   isOnline: boolean;
   onBack: () => void;
   onOpenPage: (pageId: string) => void;
-  onOpenPageAi: (page: PageWithBlocks, selection?: { blockId: string; text: string }, origin?: RectLike) => void;
+  onOpenPageAi: (page: PageWithBlocks, selection?: { blockId: string; text: string }) => void;
   onCreateSubpage: (parentId: string) => void;
   onPageMutated: (page: PageWithBlocks) => void;
   onTrashPage: (pageId: string) => void;
@@ -119,7 +118,17 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   quickActionPresets = [],
   onRunQuickAction,
 }) => {
-  const initialCachedPage = pageCache.getSync(pageId) ?? null;
+  // The page cache holds server truth only. An unsynced draft of this page lives in its sync session and is
+  // shown from the first frame (it used to be written into the cache labelled with the server revision,
+  // then absorbed back as if the server had it: undone edits reappeared and later diffs skipped blocks).
+  const initialCachedPage = useMemo(() => {
+    const record = getPageSync(pageId).record;
+    const base = record.snapshot ?? record.draft?.base ?? pageCache.getSync(pageId) ?? null;
+    if (!base || !record.draft) return base;
+    return { ...base, title: record.draft.title, blocks: toPageBlocks(pageId, record.draft.blocks) };
+  // Computed once per mounted page.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [page, setPage] = useState<PageWithBlocks | null>(() => initialCachedPage);
   const [initialBlocks, setInitialBlocks] = useState<Block[] | null>(() => initialCachedPage?.blocks ?? null);
   const [loading, setLoading] = useState(() => !initialCachedPage);
@@ -259,7 +268,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
   const syncView = useCallback(() => {
     const { snapshot, draft } = sync.record;
     setSaveState(sync.status);
-    setConflictPage(sync.status === 'conflict' ? snapshot ?? null : null);
+    setConflictPage(sync.status === 'conflict' || sync.status === 'rejected' ? snapshot ?? draft?.base ?? null : null);
     if (renderedRecord.current?.snapshot === snapshot && renderedRecord.current?.draft === draft) return;
     renderedRecord.current = sync.record;
     const base = snapshot || draft?.base;
@@ -283,7 +292,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     }
     if (pageRef.current !== display) {
       setPage(display);
-      pageCache.set(display);
+      if (snapshot) pageCache.set(snapshot);
     }
     pageRef.current = display;
   }, [pageId, sync]);
@@ -387,7 +396,16 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     try {
       editorRef.current?.flush();
       await sync.flush();
-      const updated = await api.updatePageMeta(pageId, { ...patch, baseRevision: sync.record.snapshot?.revision });
+      let updated: PageWithBlocks;
+      try {
+        updated = await api.updatePageMeta(pageId, { ...patch, baseRevision: sync.record.snapshot?.revision });
+      } catch (error) {
+        // Icon/cover/favorite/parent don't depend on the content revision: rebase once on the server copy
+        // (the AI or another device edited the page) instead of failing with "版本冲突" until the next poll.
+        if (!(error instanceof ApiConflictError)) throw error;
+        sync.absorb(error.currentPage);
+        updated = await api.updatePageMeta(pageId, { ...patch, baseRevision: error.currentPage.revision });
+      }
       pageCache.commit(updated);
       sync.absorb(updated);
       onPageMutated(updated);
@@ -470,10 +488,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
     void sync.flush().then(() => onCreateSubpage(pageId));
   }, [isReadOnly, sync, onCreateSubpage, pageId]);
 
-  const askPageAi = (origin?: RectLike) => {
+  const askPageAi = () => {
     if (!page) return;
     editorRef.current?.flush();
-    onOpenPageAi({ ...page, title, blocks: toPageBlocks(pageId, blocksRef.current) }, undefined, origin);
+    onOpenPageAi({ ...page, title, blocks: toPageBlocks(pageId, blocksRef.current) });
   };
 
   const openOutlineSheet = () => {
@@ -657,7 +675,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
           <button
             type="button"
             data-glass-press="subtle"
-            onClick={(e) => askPageAi(rectOf(e.currentTarget))}
+            onClick={() => askPageAi()}
             aria-label="向当前页提问 AI"
             title="引用此页问 AI"
             className="hidden sm:flex h-8 px-2.5 rounded-lg items-center gap-1.5 text-[13.5px] text-[#141413] dark:text-[#ECEBE6] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] whitespace-nowrap shrink-0"
@@ -716,10 +734,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         </div>
       )}
       {/* Conflict banner */}
-      {saveState === 'conflict' && conflictPage && (
+      {(saveState === 'conflict' || saveState === 'rejected') && conflictPage && (
         <div className="absolute z-30 inset-x-2 top-[calc(var(--safe-top)+54px)] rounded-xl px-4 py-2.5 bg-amber-100 dark:bg-amber-900 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[13.5px]">
           <span className="text-amber-700 dark:text-amber-300">
-            页面已在别处更新，你的修改暂存在本地。
+            {saveState === 'rejected' ? '服务器无法保存这次修改，内容暂存在本地。继续编辑会重新尝试。' : '页面已在别处更新，你的修改暂存在本地。'}
           </span>
           <div className="flex items-center gap-2">
             <button type="button" onClick={resolveConflictKeepBoth} className="h-8 px-3 rounded-lg bg-amber-600 text-white text-[12.5px] font-medium">
@@ -801,7 +819,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         }}
       >
         {activeCover && (
-          <div className={`group relative h-[24vh] max-h-[240px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
+          <div className={`group relative h-[calc(var(--app-height)*0.24)] max-h-[240px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
             {!isReadOnly && (
               <button
                 type="button"
@@ -960,7 +978,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
             </NotionGlassButton>
             <NotionGlassButton
               variant="dock"
-              onClick={(e) => askPageAi(rectOf(e.currentTarget))}
+              onClick={() => askPageAi()}
               aria-label="引用此页问 AI"
               className="notion-glass-clear pointer-events-auto flex-1 h-12 rounded-full pl-2 pr-4 flex items-center gap-2.5 text-left min-w-0"
             >

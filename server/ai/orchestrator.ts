@@ -6,7 +6,7 @@ import type { BlobStorage } from '../app';
 import { assertModelReady, getProvidersMetadata, resolveModelRef, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
 import { buildAgentSystemPrompt, getAllowedToolNamesForAgent, isYoutubeEnabledForAgent, resolveAgentCapabilityProfile } from './agentProfiles';
 import { applyPermissionCeiling, applyRuleToolGuardrails, compileRuleContract, mergeRuleContextScope } from './ruleCompiler';
-import { permissionOfStyle } from '../../src/lib/workspaceRules';
+import { DEFAULT_STYLE_ID, permissionOfStyle } from '../../src/lib/workspaceRules';
 import { workspaceTools, getToolSchemasForAllowed, getCompactSchemasForAllowed } from './tools';
 import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
 import {
@@ -536,7 +536,8 @@ export class AgentOrchestrator {
       const activeProjectId = pick(snapshot.projectId, thread.projectId);
       const activeProject = activeProjectId ? this.store.getProject(activeProjectId) : null;
       const projectPermission = permissionOfStyle(this.store.listOutputStyles(), activeProject?.defaultStyleId);
-      const activeStyleId = pick(snapshot.styleId, thread.styleId) ?? activeProject?.defaultStyleId ?? null;
+      // No explicit choice: the project's default, then the built-in balanced style (what clients used to send).
+      const activeStyleId = pick(snapshot.styleId, thread.styleId) ?? activeProject?.defaultStyleId ?? DEFAULT_STYLE_ID;
       const activeStyle = activeStyleId ? this.store.getOutputStyle(activeStyleId) : null;
       const presetCandidate = pick(snapshot.presetId, thread.activePresetId);
       const storedPreset = presetCandidate ? this.store.getRulePreset(presetCandidate) : null;

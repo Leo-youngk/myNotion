@@ -24,8 +24,8 @@ export default defineConfig(() => {
           name: 'myNotion',
           short_name: 'myNotion',
           description: '个人 AI 知识工作台 — 无限层级块编辑与可执行页面读写工具的个人 AI Agent',
-          theme_color: '#F9F9F8',
-          background_color: '#F9F9F8',
+          theme_color: '#FFFFFF',
+          background_color: '#FFFFFF',
           display: 'standalone',
           start_url: '/',
           scope: '/',
@@ -64,6 +64,20 @@ export default defineConfig(() => {
             {
               urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: ({ url }) => url.origin === 'https://fonts.googleapis.com',
+              handler: 'StaleWhileRevalidate',
+              options: { cacheName: 'google-fonts-css', expiration: { maxEntries: 8 } },
+            },
+            {
+              urlPattern: ({ url }) => url.origin === 'https://fonts.gstatic.com',
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'google-fonts',
+                expiration: { maxEntries: 40, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
             },
             {
               urlPattern: ({ url }) => /^\/assets\/KaTeX_.*\.(?:woff2?|ttf)$/.test(url.pathname),

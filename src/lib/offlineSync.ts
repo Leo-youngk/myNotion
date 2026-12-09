@@ -23,10 +23,15 @@ interface CacheRecord {
   snapshot?: PageWithBlocks;
   draft?: LocalDraft;
   job?: SyncJob;
-  blocked?: 'conflict' | 'missing';
+  /** 'rejected': the server refused this exact save (400/413/422); retrying it can never succeed. */
+  blocked?: 'conflict' | 'missing' | 'rejected';
 }
 
-type SaveStatus = 'synced' | 'local' | 'saving' | 'offline' | 'conflict' | 'missing' | 'error';
+type SaveStatus = 'synced' | 'local' | 'saving' | 'offline' | 'conflict' | 'missing' | 'rejected' | 'error';
+
+/** A save the server refused for its content. Retrying the identical request would fail forever. */
+const isPermanentRejection = (error: unknown) =>
+  error instanceof ApiError && [400, 413, 422].includes(error.status);
 const prefix = 'page-sync:';
 const MAX_SESSIONS = 40;
 const sessions = new Map<string, PageSync>();
@@ -181,6 +186,11 @@ export class PageSync {
   stage(content: PageContent, summary: string) {
     const base = this.record.draft?.base || this.record.snapshot;
     if (!base || this.disposed) return;
+    if (this.record.blocked === 'rejected') {
+      // New content after a refused save is a new attempt (e.g. the user removed what the server refused).
+      this.record = { ...this.record, job: undefined, blocked: undefined };
+      this.status = 'local';
+    }
     const draft: LocalDraft = { ...content, base, sequence: ++this.sequence, draftId: generateUuid(), summary };
     this.record = { ...this.record, draft };
     if (!this.record.blocked && this.status !== 'saving') this.status = 'local';
@@ -296,6 +306,17 @@ export class PageSync {
       }
       if (error instanceof ApiError && (error.status === 404 || error.status === 410)) {
         this.receiveMissing();
+      } else if (error instanceof ApiError && error.status === 401) {
+        // Signed out: keep the draft and its job; replayOfflineQueue resumes after signing in again.
+        this.status = 'offline';
+        this.publish();
+      } else if (isPermanentRejection(error)) {
+        // The queued job used to be resent every 30 s forever, and every later edit waited behind it.
+        // Keep the content recoverable (keep both / load latest) and stop retrying.
+        this.record = { ...this.record, blocked: 'rejected' };
+        this.status = 'rejected';
+        await this.saveLocal().catch(() => {});
+        this.publish();
       } else {
         this.status = 'error';
         this.publish();
@@ -311,7 +332,8 @@ export class PageSync {
     await this.ready;
     await this.active;
     if (this.disposed) return;
-    const cleanRecord: CacheRecord = { snapshot: this.record.snapshot };
+    // The draft's base (not a possibly newer cached display) is what the server last confirmed.
+    const cleanRecord: CacheRecord = { snapshot: this.record.snapshot ?? this.record.draft?.base };
     await offlineStore.write(prefix + this.pageId, cleanRecord);
     this.record = cleanRecord;
     this.status = 'synced';
@@ -343,6 +365,19 @@ export function getPageSync(pageId: string): PageSync {
   sessions.set(pageId, sync);
   evictIdleSessions();
   return sync;
+}
+
+/** Revision this device already holds for a page, without creating a session (event de-duplication). */
+export function knownPageRevision(pageId: string): number | undefined {
+  return sessions.get(pageId)?.record.snapshot?.revision;
+}
+
+/** True when some page edit exists only on this device (in memory or in IndexedDB). */
+export async function hasUnsyncedPageDrafts(): Promise<boolean> {
+  for (const session of sessions.values()) if (session.record.draft) return true;
+  const keys = await offlineStore.keys(prefix).catch(() => []);
+  const records = await Promise.all(keys.map((key) => offlineStore.read<CacheRecord>(String(key)).catch(() => undefined)));
+  return records.some((record) => Boolean(record?.draft));
 }
 
 export function clearPageSyncSessions() {

@@ -5,6 +5,8 @@ import type { ChatThread, Page } from '../types/workspace';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { ClaudeFilterIcon, ClaudeMenuIcon } from './ClaudeIcons';
 import { PageIcon } from './PageIcon';
+import { AiActivityIndicator } from './AiActivityIndicator';
+import { useLongPress } from '../lib/longPress';
 
 export function formatClaudeRelativeDate(iso: string): string {
   const ts = Date.parse(iso);
@@ -29,6 +31,8 @@ interface ClaudeChatsListViewProps {
   onSelectThread: (thread: ChatThread) => void;
   onStartNewChat: (initialPrompt?: string) => void;
   onOpenSearch: () => void;
+  /** Long press / right click: rename, pin, move or delete. */
+  onThreadActions?: (thread: ChatThread) => void;
 }
 
 /** Exact replica of Screenshot 3: `对话` list view with floating top pills and bottom `开始新对话` pill bar */
@@ -39,9 +43,11 @@ export function ClaudeChatsListView({
   onSelectThread,
   onStartNewChat,
   onOpenSearch,
+  onThreadActions,
 }: ClaudeChatsListViewProps) {
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [quickPrompt, setQuickPrompt] = useState('');
+  const pressProps = useLongPress<ChatThread>((thread) => onThreadActions?.(thread));
 
   const visibleThreads = useMemo(() => {
     const list = pinnedOnly ? threads.filter((t) => t.pinned) : threads;
@@ -130,10 +136,14 @@ export function ClaudeChatsListView({
                   key={thread.id}
                   type="button"
                   onClick={() => onSelectThread(thread)}
+                  {...pressProps(thread)}
                   className="w-full py-3.5 px-2.5 -mx-2.5 rounded-xl flex items-center justify-between gap-4 text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] active:scale-[0.988] transition-[background-color,transform] duration-150"
                 >
-                  <span className="text-[15.5px] text-[var(--text-primary)] truncate">
-                    {thread.title || '新对话'}
+                  <span className="min-w-0 flex items-center gap-2">
+                    <span className="text-[15.5px] text-[var(--text-primary)] truncate">
+                      {thread.title || '新对话'}
+                    </span>
+                    {thread.state === 'streaming' && <AiActivityIndicator compact />}
                   </span>
                   <span className="text-[13.5px] text-[var(--text-tertiary)] shrink-0 tabular-nums">
                     {formatClaudeRelativeDate(thread.updatedAt)}
@@ -146,7 +156,7 @@ export function ClaudeChatsListView({
       </div>
 
       {/* Bottom Floating Pill Composer (`+ 开始新对话`) */}
-      <div className="shrink-0 px-4 sm:px-6 pt-2 pb-2.5">
+      <div className="shrink-0 px-4 sm:px-6 pt-2" style={{ paddingBottom: 'calc(var(--chrome-safe-bottom, 0px) + 10px)' }}>
         <form
           onSubmit={handleQuickSubmit}
           className="max-w-[680px] mx-auto h-[52px] rounded-full bg-[var(--surface-composer)] border border-[var(--border-subtle)] focus-within:border-[var(--border-strong)] shadow-[0_2px_14px_rgba(0,0,0,0.045)] focus-within:shadow-[0_4px_18px_rgba(0,0,0,0.08)] px-2 flex items-center gap-2 transition-[border-color,box-shadow] duration-150"
@@ -187,6 +197,8 @@ interface ClaudeNotesListViewProps {
   onOpenPage: (pageId: string) => void;
   onCreatePage: (parentId?: string | null) => void;
   onOpenSearch: () => void;
+  /** Long press / right click: favorite, new subpage, move, trash. */
+  onPageActions?: (page: Page) => void;
 }
 
 /** 4th Tab (`笔记`): Matching Claude clean flat list + bottom-right solid black `+` FAB */
@@ -198,8 +210,10 @@ export function ClaudeNotesListView({
   onOpenPage,
   onCreatePage,
   onOpenSearch,
+  onPageActions,
 }: ClaudeNotesListViewProps) {
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const pressProps = useLongPress<Page>((page) => onPageActions?.(page));
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
 
   const activePages = useMemo(() => pages.filter((p) => !p.deletedAt), [pages]);
@@ -260,6 +274,7 @@ export function ClaudeNotesListView({
           <button
             type="button"
             onClick={() => onOpenPage(page.id)}
+            {...pressProps(page)}
             className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left"
           >
             <div className="flex items-center gap-2.5 min-w-0">
@@ -369,7 +384,8 @@ export function ClaudeNotesListView({
         type="button"
         onClick={() => onCreatePage(null)}
         aria-label="新建笔记"
-        className="claude-fab absolute right-5 bottom-5 z-20"
+        className="claude-fab absolute right-5 z-20"
+        style={{ bottom: 'calc(var(--chrome-safe-bottom, 0px) + 20px)' }}
       >
         <Plus className="w-[24px] h-[24px]" strokeWidth={2.1} />
       </button>

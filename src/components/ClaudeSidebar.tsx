@@ -13,6 +13,8 @@ import {
 import type { ChatThread, Page, WorkspaceProject } from '../types/workspace';
 import { NOTION_SPRINGS } from '../lib/motion';
 import type { ClaudePrimaryTab } from './ClaudeBottomTabs';
+import { AiActivityIndicator } from './AiActivityIndicator';
+import { useLongPress } from '../lib/longPress';
 
 export interface ClaudeSidebarProps {
   threads: ChatThread[];
@@ -31,6 +33,7 @@ export interface ClaudeSidebarProps {
   onSelectProject: (projectId: string) => void;
   onCreateProject: () => void;
   onOpenSettings: () => void;
+  onThreadActions?: (thread: ChatThread) => void;
 }
 
 export function ClaudeSidebar({
@@ -49,7 +52,9 @@ export function ClaudeSidebar({
   onSelectProject,
   onCreateProject,
   onOpenSettings,
+  onThreadActions,
 }: ClaudeSidebarProps) {
+  const pressProps = useLongPress<ChatThread>((thread) => onThreadActions?.(thread));
   const recentThreads = useMemo(() => {
     const pinned = threads.filter((t) => t.pinned);
     const regular = threads.filter((t) => !t.pinned);
@@ -145,13 +150,15 @@ export function ClaudeSidebar({
                     key={thread.id}
                     type="button"
                     onClick={() => closeAfter(() => onSelectThread(thread))}
-                    className={`w-full px-2.5 py-2.5 rounded-xl text-left text-[15.5px] leading-snug truncate transition-[background-color,transform] duration-150 active:scale-[0.985] ${
+                    {...pressProps(thread)}
+                    className={`w-full px-2.5 py-2.5 rounded-xl text-left text-[15.5px] leading-snug flex items-center gap-2 transition-[background-color,transform] duration-150 active:scale-[0.985] ${
                       active
                         ? 'bg-[var(--surface-tile)] text-[var(--text-primary)] font-medium'
                         : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)]'
                     }`}
                   >
-                    {thread.title || '新对话'}
+                    <span className="truncate">{thread.title || '新对话'}</span>
+                    {thread.state === 'streaming' && <AiActivityIndicator compact />}
                   </button>
                 );
               })}

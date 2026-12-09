@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useDragControls } from 'motion/react';
 import {
   Calendar,
@@ -38,6 +39,9 @@ import {
   ClaudeTabProjectsIcon,
 } from './ClaudeIcons';
 import { formatClaudeRelativeDate } from './ClaudeListsView';
+import { ActionSheet } from './ActionSheet';
+import { permissionOfStyle, styleIdForPermission, type NotePermission } from '../lib/workspaceRules';
+import { useLongPress } from '../lib/longPress';
 
 function ClaudeSheetOverlay({
   onClose,
@@ -49,13 +53,25 @@ function ClaudeSheetOverlay({
   children: (startDrag: (e: React.PointerEvent) => void) => React.ReactNode;
 }) {
   const dragControls = useDragControls();
-  return (
+  const host = typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  if (!host) return null;
+  // Layer rule (docs/VIEWPORT.md): overlays live in #root and are positioned absolutely, so they follow the
+  // keyboard-resized frame. A `fixed` sheet inside the transformed stage was clipped by the stage and stayed
+  // under the iPhone keyboard.
+  return createPortal(
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.16 }}
-      className="fixed inset-0 z-[1200] bg-black/40 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      className="absolute inset-0 z-[230] bg-black/40 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
       onClick={onClose}
     >
       <motion.div
@@ -72,7 +88,8 @@ function ClaudeSheetOverlay({
           if (info.offset.y > 90 || info.velocity.y > 500) onClose();
         }}
         onClick={(e) => e.stopPropagation()}
-        className={`w-full ${maxWidthClass} rounded-t-[28px] sm:rounded-[28px] bg-[var(--surface-composer)] shadow-2xl overflow-hidden will-change-transform`}
+        className={`w-full ${maxWidthClass} max-h-[92%] flex flex-col rounded-t-[28px] sm:rounded-[28px] bg-[var(--surface-composer)] shadow-2xl overflow-hidden will-change-transform`}
+        style={{ paddingBottom: 'var(--sheet-bottom)' }}
       >
         <div
           onPointerDown={(e) => dragControls.start(e)}
@@ -83,7 +100,8 @@ function ClaudeSheetOverlay({
         </div>
         {children((e) => dragControls.start(e))}
       </motion.div>
-    </motion.div>
+    </motion.div>,
+    host,
   );
 }
 
@@ -128,19 +146,10 @@ export const PROJECT_STARTERS: ProjectStarterTemplate[] = [
   },
 ];
 
-type ProjectNotePermission = 'normal' | 'create_only' | 'read_only';
+type ProjectNotePermission = NotePermission;
 
-function styleIdToPermission(styleId?: string | null): ProjectNotePermission {
-  if (styleId === 'style-read-only') return 'read_only';
-  if (styleId === 'style-create-only') return 'create_only';
-  return 'normal';
-}
-
-function permissionToStyleId(permission: ProjectNotePermission): string | null {
-  if (permission === 'read_only') return 'style-read-only';
-  if (permission === 'create_only') return 'style-create-only';
-  return null;
-}
+const styleIdToPermission = (styleId?: string | null): ProjectNotePermission => permissionOfStyle(undefined, styleId);
+const permissionToStyleId = styleIdForPermission;
 
 const PERMISSION_OPTIONS: Array<{
   id: ProjectNotePermission;
@@ -382,6 +391,7 @@ interface ProjectWorkspaceViewProps {
   }) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onNotify?: (msg: string) => void;
+  onThreadActions?: (thread: ChatThread) => void;
 }
 
 /** Exact replica of Screenshot 5 (`YouTube 解读` Project Detail view) */
@@ -397,8 +407,11 @@ export function ProjectWorkspaceView({
   onSaveProject,
   onDeleteProject,
   onNotify,
+  onThreadActions,
 }: ProjectWorkspaceViewProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const pressProps = useLongPress<ChatThread>((thread) => onThreadActions?.(thread));
   const [editingMeta, setEditingMeta] = useState(false);
   const [showInstructionsSheet, setShowInstructionsSheet] = useState(false);
   const [showFilesSheet, setShowFilesSheet] = useState(false);
@@ -412,12 +425,15 @@ export function ProjectWorkspaceView({
   const [draftingInstructions, setDraftingInstructions] = useState(false);
   const [pageFilter, setPageFilter] = useState('');
 
+  // Server values refresh the form only while it is closed: a background poll (or another device) used to
+  // overwrite instructions the user was in the middle of editing.
   useEffect(() => {
+    if (showInstructionsSheet) return;
     setInstructionsDraft(project.instructions);
     setDefaultParentDraft(project.defaultParentPageId || '');
     setPermissionDraft(styleIdToPermission(project.defaultStyleId));
-    setMenuOpen(false);
-  }, [project.id, project.instructions, project.defaultParentPageId, project.defaultStyleId]);
+  }, [project.id, project.instructions, project.defaultParentPageId, project.defaultStyleId, showInstructionsSheet]);
+  useEffect(() => { setMenuOpen(false); setConfirmingDelete(false); }, [project.id]);
 
   const activePages = useMemo(() => pages.filter((p) => !p.deletedAt), [pages]);
   const pageById = useMemo(() => new Map(activePages.map((p) => [p.id, p])), [activePages]);
@@ -539,7 +555,7 @@ export function ProjectWorkspaceView({
           <AnimatePresence>
             {menuOpen && (
               <>
-                <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
+                <div data-layout-fixed="click-away" className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
                 <motion.div
                   initial={{ opacity: 0, scale: 0.94, y: -4 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -562,7 +578,7 @@ export function ProjectWorkspaceView({
                     type="button"
                     onClick={() => {
                       setMenuOpen(false);
-                      void onDeleteProject(project.id);
+                      setConfirmingDelete(true);
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-[14px] text-red-500 hover:bg-red-500/8 flex items-center gap-2 transition-colors"
                   >
@@ -640,6 +656,7 @@ export function ProjectWorkspaceView({
                   key={thread.id}
                   type="button"
                   onClick={() => onSelectThread(thread)}
+                  {...pressProps(thread)}
                   className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-4 text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors"
                 >
                   <span className="text-[15.5px] text-[var(--text-primary)] truncate">
@@ -660,10 +677,25 @@ export function ProjectWorkspaceView({
         type="button"
         onClick={() => onStartChat(project.id)}
         aria-label="在项目中开始新对话"
-        className="claude-fab absolute right-5 bottom-5 z-20"
+        className="claude-fab absolute right-5 z-20"
+        style={{ bottom: 'calc(var(--chrome-safe-bottom, 0px) + 20px)' }}
       >
         <Plus className="w-[24px] h-[24px]" strokeWidth={2.1} />
       </button>
+
+      {/* Deleting a project is irreversible (instructions, knowledge list, project rules): confirm first. */}
+      <ActionSheet
+        open={confirmingDelete}
+        title={`删除项目「${project.name}」？`}
+        subtitle="项目指令、参考笔记设置和项目专属规则会一起删除；对话和笔记会保留"
+        onClose={() => setConfirmingDelete(false)}
+      >
+        <div className="p-2 flex justify-end gap-2">
+          <button type="button" onClick={() => setConfirmingDelete(false)} className="h-10 px-4 rounded-full text-[14.5px] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]">取消</button>
+          <button type="button" onClick={() => { setConfirmingDelete(false); void onDeleteProject(project.id).catch(() => {}); }}
+            className="h-10 px-5 rounded-full text-[14.5px] font-medium bg-red-500 text-white">删除</button>
+        </div>
+      </ActionSheet>
 
       {/* Native iOS Sheet: Project `指令` Editor (Zero jargon, 1-tap AI help, 3-way permission) */}
       <AnimatePresence>
@@ -672,7 +704,7 @@ export function ProjectWorkspaceView({
             {(startDrag) => (
               <form
                 onSubmit={handleSaveInstructionsSheet}
-                className="max-h-[86dvh] overflow-y-auto px-5 pt-2 sm:pt-4 pb-6 space-y-5"
+                className="min-h-0 overflow-y-auto px-5 pt-2 sm:pt-4 pb-6 space-y-5"
               >
                 <div
                   onPointerDown={startDrag}
@@ -794,7 +826,7 @@ export function ProjectWorkspaceView({
         {showFilesSheet && (
           <ClaudeSheetOverlay onClose={() => setShowFilesSheet(false)} maxWidthClass="sm:max-w-[480px]">
             {(startDrag) => (
-              <div className="max-h-[82dvh] flex flex-col overflow-hidden">
+              <div className="min-h-0 flex flex-col overflow-hidden">
                 <div
                   onPointerDown={startDrag}
                   className="px-5 pt-2 sm:pt-4 pb-3 flex items-center justify-between touch-none"

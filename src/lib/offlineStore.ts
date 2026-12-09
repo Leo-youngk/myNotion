@@ -4,6 +4,11 @@ const DB_NAME = 'notion_personal_pwa_v1';
 const STORE = 'kv';
 let connection: Promise<IDBDatabase> | undefined;
 let cacheGeneration = 0;
+/**
+ * Closed between logout and the next sign-in. A view unmounting after the wipe (chat panel, page editor)
+ * used to write its conversation back into the freshly cleared store.
+ */
+let closed = false;
 
 function open(): Promise<IDBDatabase> {
   if (!connection) {
@@ -37,7 +42,8 @@ function isDisconnectedError(err: unknown): boolean {
   );
 }
 
-async function runWithRetry<T>(generation: number, fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
+async function runWithRetry<T>(generation: number, fn: (db: IDBDatabase) => Promise<T>, allowClosed = false): Promise<T> {
+  if (closed && !allowClosed) throw new Error('本地会话已结束');
   for (let attempt = 0; attempt < 2; attempt++) {
     const db = await open();
     if (generation !== cacheGeneration) throw new Error('本地会话已结束');
@@ -102,6 +108,13 @@ export const offlineStore = {
   getThread: (threadId: string) => readCache<ChatThreadWithMessages>('thread:' + threadId),
   setThread: (thread: ChatThreadWithMessages) => write('thread:' + thread.id, thread).catch(() => undefined),
   removeThread: (threadId: string) => remove('thread:' + threadId).catch(() => undefined),
+  close() {
+    closed = true;
+    cacheGeneration += 1;
+  },
+  reopen() {
+    closed = false;
+  },
   async clearPrivate() {
     cacheGeneration += 1;
     const generation = cacheGeneration;
@@ -116,6 +129,6 @@ export const offlineStore = {
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error ?? new Error('本地清理失败'));
       transaction.onerror = () => reject(transaction.error ?? new Error('本地清理失败'));
-    }));
+    }), true);
   },
 };
