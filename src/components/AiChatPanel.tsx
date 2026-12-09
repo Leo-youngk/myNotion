@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -77,10 +77,9 @@ import { AiAvatarPickerSheet } from './AiAvatarPicker';
 import { AiThinkingActivity } from './AiThinkingActivity';
 import { UiMessageContext } from '../lib/generatedUiContext';
 import { uiMessageAsMarkdown } from '../lib/generatedUi';
-import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
-import { useStableCallback } from '../lib/hooks';
+import { lazyWithReload, useStableCallback } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
 import { useKeyboardOpen } from '../lib/viewport';
 import { useComposerPlacement } from '../hooks/useComposerPlacement';
@@ -188,6 +187,8 @@ interface AssistantMessageProps {
 const isSettingsError = (message?: string | null) =>
   Boolean(message && /API Key|还没填|尚未配置服务端密钥|HTTP 40[13]/.test(message));
 
+const StreamingMarkdown = lazyWithReload(() => import('./Markdown').then((module) => ({ default: module.StreamingMarkdown })));
+
 /** Memoized: while one reply streams, earlier replies (and their markdown) don't re-render. */
 const AssistantMessage = memo(function AssistantMessage({
   pages, onUiReceipt,
@@ -235,12 +236,16 @@ const AssistantMessage = memo(function AssistantMessage({
 
       {(msg.content || isMsgStreaming) && (
         <div className="notion-chat-text text-[#262624] dark:text-[#E3E3E0] break-words">
-          <UiMessageContext.Provider value={uiHost}><StreamingMarkdown
-            streaming={isMsgStreaming}
-            text={msg.content}
-            onOpenPage={onOpenPage}
-            onInsert={canInsert ? onInsert : undefined}
-          /></UiMessageContext.Provider>
+          <UiMessageContext.Provider value={uiHost}>
+            <Suspense fallback={<p className="whitespace-pre-wrap">{msg.content}</p>}>
+              <StreamingMarkdown
+                streaming={isMsgStreaming}
+                text={msg.content}
+                onOpenPage={onOpenPage}
+                onInsert={canInsert ? onInsert : undefined}
+              />
+            </Suspense>
+          </UiMessageContext.Provider>
         </div>
       )}
 
@@ -347,8 +352,15 @@ export interface PendingQuickAction {
   presetId: string;
   pageId: string;
   pageTitle?: string;
-  nonce: number;
+  requestId: string;
 }
+
+type ComposerDraft = {
+  text: string;
+  attachments: MessageAttachment[];
+  scope?: ContextScope;
+  request?: { fingerprint: string; id: string } | null;
+};
 
 interface AiChatPanelProps {
   threadId: string | null; // null = fresh blank composer (not persisted until first send)
@@ -393,7 +405,9 @@ interface AiChatPanelProps {
   /** Bumped when the user opens a fresh chat from the dock/sidebar so focus returns immediately. */
   focusRequestKey?: number;
   /** Optional initial prompt submitted from the Chats list bottom pill bar. */
-  pendingInitialPrompt?: { text: string; nonce: number } | null;
+  pendingInitialPrompt?: { text: string; requestId: string } | null;
+  consumeLaunch?: (requestId: string) => boolean;
+  canPersistDraft?: () => boolean;
 }
 
 /** Pending confirmation cards older than this can't be confirmed anymore (server enforces the same). */
@@ -451,6 +465,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   onChangeAiAvatar,
   focusRequestKey,
   pendingInitialPrompt = null,
+  consumeLaunch,
+  canPersistDraft,
 }) => {
   const globalAiAvatar = useGlobalAiAvatar();
   const effectiveAiAvatar = propAiAvatar ?? globalAiAvatar;
@@ -499,8 +515,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [showChatMenu, setShowChatMenu] = useState(false);
   const [showPlusSheet, setShowPlusSheet] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
-  const lastHandledQuickActionNonce = useRef<number>(0);
-  const lastHandledInitialPromptNonce = useRef<number>(0);
 
   const handleSelectAiAvatar = useCallback(
     (nextAvatar: AiAvatarId) => {
@@ -533,13 +547,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
   const executedClientActions = useRef(new Set<string>());
   const [draftHydrated, setDraftHydrated] = useState<string | null>(null);
-  const draftKey = 'chat-draft:' + (activeThreadId ?? 'blank:' + initialScope.pageIds.join(','));
+  const blankDraftKey = activeProjectId ? `project:${activeProjectId}:` : 'blank:';
+  const draftKey = 'chat-draft:' + (activeThreadId ?? blankDraftKey + initialScope.pageIds.join(','));
   const draftTouched = useRef(false);
+  const pendingDraft = useRef<{ key: string; data: ComposerDraft } | null>(null);
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const composerSurfaceRef = useRef<HTMLDivElement | null>(null);
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const jumpingToLatest = useRef(false);
+  const followsLatest = useRef(true);
+  const lastMessageScrollTop = useRef(0);
   const needsInitialBottomScrollRef = useRef<boolean>(Boolean(threadId));
   const initialFetchSettledRef = useRef<boolean>(!threadId);
   const userInteractedScrollRef = useRef(false);
@@ -566,6 +584,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'instant') => {
     const el = messageScrollRef.current;
     if (!el) return;
+    followsLatest.current = true;
     if (behavior === 'smooth') {
       const reducedMotion =
         typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -747,6 +766,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     pendingPrependScrollRef.current = null;
     setIsAwayFromBottom(false);
     jumpingToLatest.current = false;
+    followsLatest.current = true;
+    lastMessageScrollTop.current = 0;
     needsInitialBottomScrollRef.current = Boolean(threadId);
     initialFetchSettledRef.current = !threadId;
     userInteractedScrollRef.current = false;
@@ -917,11 +938,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (panel.style.getPropertyValue('--chat-dock-height') !== height) {
         panel.style.setProperty('--chat-dock-height', height);
       }
-      if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current && !pendingPrependScrollRef.current) {
-        feed.scrollTop = feed.scrollHeight;
-      } else {
-        syncScrollState(feed);
+      if (followsLatest.current && !jumpingToLatest.current && !pendingPrependScrollRef.current) {
+        const distance = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+        if (distance > 1) feed.scrollTop = feed.scrollHeight;
       }
+      syncScrollState(feed);
     };
     update();
     const observer = new ResizeObserver(update);
@@ -951,8 +972,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    type Draft = { text: string; attachments: MessageAttachment[]; scope?: ContextScope; request?: { fingerprint: string; id: string } };
-    void offlineStore.read<Draft>(draftKey).then((draft) => {
+    void offlineStore.read<ComposerDraft>(draftKey).then((draft) => {
       if (cancelled || !draft || draftTouched.current) return;
       const hasDraftContent =
         Boolean(draft.text) ||
@@ -970,25 +990,49 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return () => { cancelled = true; };
   }, [draftKey]);
 
-  useEffect(() => {
-    if (draftHydrated !== draftKey || !draftTouched.current) return;
-    if (!input && attachments.length === 0 && !pendingRequest.current) {
-      void offlineStore.remove(draftKey).catch(() => {});
-      return;
+  const flushDraft = useStableCallback(async (key?: string) => {
+    const pending = pendingDraft.current;
+    if (!pending || (key && pending.key !== key) || canPersistDraft?.() === false) return;
+    pendingDraft.current = null;
+    const { text, attachments, request } = pending.data;
+    try {
+      if (text || attachments.length || request) await offlineStore.write(pending.key, pending.data);
+      else await offlineStore.remove(pending.key);
+    } catch (error) {
+      pendingDraft.current ??= pending;
+      throw error;
     }
-    const timer = window.setTimeout(() => {
-      void offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current }).catch(() => {
-        if (mounted.current) setErrorBanner('对话草稿未能保存到本机');
-      });
-    }, 240);
+  });
+
+  const saveDraftInBackground = useStableCallback((key?: string) => {
+    void flushDraft(key).catch(() => {
+      if (mounted.current) setErrorBanner('对话草稿未能保存到本机');
+    });
+  });
+
+  useLayoutEffect(() => () => saveDraftInBackground(draftKey), [draftKey, saveDraftInBackground]);
+
+  useLayoutEffect(() => {
+    if (!draftTouched.current || (draftHydrated !== draftKey && !input && !attachments.length)) return;
+    pendingDraft.current = { key: draftKey, data: { text: input, attachments, scope, request: pendingRequest.current } };
+    const timer = window.setTimeout(() => saveDraftInBackground(draftKey), 240);
     return () => window.clearTimeout(timer);
-  }, [draftHydrated, draftKey, input, attachments, scope]);
+  }, [draftHydrated, draftKey, input, attachments, scope, saveDraftInBackground]);
+
+  useEffect(() => {
+    const onHide = () => { if (document.hidden) saveDraftInBackground(); };
+    const onPageHide = () => saveDraftInBackground();
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [saveDraftInBackground]);
 
   const persistDraftForUpdate = useStableCallback(async () => {
     if (uploadingCount > 0) throw new Error('附件还在上传，完成后再更新');
-    if (!draftTouched.current) return;
-    if (!input && attachments.length === 0 && !pendingRequest.current) await offlineStore.remove(draftKey);
-    else await offlineStore.write(draftKey, { text: input, attachments, scope, request: pendingRequest.current });
+    await flushDraft();
   });
   useEffect(() => registerUpdatePreparation(persistDraftForUpdate), [persistDraftForUpdate]);
 
@@ -1375,6 +1419,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       origin?: AiRunOrigin;
       scopeOverride?: ContextScope;
       presetIdOverride?: string | null;
+      requestId?: string;
     } = {},
   ): Promise<boolean> => {
     const isComposerSend = retryPrompt === undefined;
@@ -1425,7 +1470,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         origin: options.origin ?? (isComposerSend ? 'composer' as const : undefined),
       };
       const fingerprint = JSON.stringify(payload);
-      const requestId = pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : generateUuid();
+      const requestId = options.requestId
+        ?? (pendingRequest.current?.fingerprint === fingerprint ? pendingRequest.current.id : generateUuid());
       pendingRequest.current = { fingerprint, id: requestId };
       if (isComposerSend) {
         void offlineStore.write(draftKey, { text: input, attachments, scope: effectiveScope, request: pendingRequest.current }).catch(() => {});
@@ -1488,6 +1534,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       pendingRequest.current = null;
       if (isComposerSend) {
         draftTouched.current = false;
+        if (pendingDraft.current?.key === draftKey) pendingDraft.current = null;
         setInput('');
         setAttachments([]);
         setComposerTall(false);
@@ -1648,8 +1695,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   handleSendRef.current = handleSend;
 
   useEffect(() => {
-    if (!pendingQuickAction || pendingQuickAction.nonce === lastHandledQuickActionNonce.current) return;
-    lastHandledQuickActionNonce.current = pendingQuickAction.nonce;
+    if (!pendingQuickAction || !consumeLaunch?.(pendingQuickAction.requestId)) return;
     const preset = rulePresets.find((p) => p.id === pendingQuickAction.presetId);
     if (!preset) return;
     const nextScope: ContextScope = {
@@ -1669,16 +1715,21 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       origin: 'composer',
       scopeOverride: nextScope,
       presetIdOverride: preset.id,
+      requestId: pendingQuickAction.requestId,
     });
-  }, [pendingQuickAction, rulePresets, scope.pageIds, activeThreadId, pageMap]);
+  }, [pendingQuickAction, rulePresets, scope.pageIds, activeThreadId, pageMap, consumeLaunch]);
 
   useEffect(() => {
-    if (!pendingInitialPrompt || pendingInitialPrompt.nonce === lastHandledInitialPromptNonce.current) return;
-    lastHandledInitialPromptNonce.current = pendingInitialPrompt.nonce;
+    if (!pendingInitialPrompt || !consumeLaunch?.(pendingInitialPrompt.requestId)) return;
     const text = pendingInitialPrompt.text.trim();
     if (!text) return;
-    void handleSendRef.current(text, undefined, { origin: 'composer' });
-  }, [pendingInitialPrompt]);
+    const epoch = threadEpochRef.current;
+    void handleSendRef.current(text, undefined, { origin: 'composer', requestId: pendingInitialPrompt.requestId }).then((sent) => {
+      if (sent || !mounted.current || epoch !== threadEpochRef.current) return;
+      draftTouched.current = true;
+      setInput((current) => current || text);
+    });
+  }, [pendingInitialPrompt, consumeLaunch]);
 
   const visibleThreadMessages = useMemo(() => messages.filter((m) => !m.supersededBy), [messages]);
   const isBlank = visibleThreadMessages.length === 0 && !loadingThread && !loadThreadError;
@@ -1791,13 +1842,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
     syncScrollState(el);
   }, [activeThreadId, reloadNonce, visibleMessages.length, lastVisibleMessageId, scrollToBottom, syncScrollState]);
-
-  useEffect(() => {
-    const el = messageScrollRef.current;
-    if (!jumpingToLatest.current && streamingMsg?.content && el && el.scrollHeight - el.scrollTop - el.clientHeight > 64) {
-      setIsAwayFromBottom(true);
-    }
-  }, [streamingMsg?.content]);
 
   return (
     <div
@@ -1957,8 +2001,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ref={messageScrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
+          const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+          if (distance <= 24) followsLatest.current = true;
+          else if (!jumpingToLatest.current && el.scrollTop < lastMessageScrollTop.current - 1) followsLatest.current = false;
+          lastMessageScrollTop.current = el.scrollTop;
           syncScrollState(el);
-          if (!needsInitialBottomScrollRef.current && el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
+          if (!followsLatest.current && !needsInitialBottomScrollRef.current && el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
             loadOlderMessages();
           }
         }}
@@ -1998,7 +2046,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           }
         }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
-        onWheel={() => {
+        onWheel={(event) => {
+          if (event.deltaY < 0) followsLatest.current = false;
           jumpingToLatest.current = false;
           userInteractedScrollRef.current = true;
           needsInitialBottomScrollRef.current = false;
@@ -2157,7 +2206,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           onClick={() => {
             userInteractedScrollRef.current = true;
             needsInitialBottomScrollRef.current = false;
-            scrollToBottom('smooth');
+            scrollToBottom(isStreaming ? 'instant' : 'smooth');
           }}
           style={{
             bottom: errorBanner

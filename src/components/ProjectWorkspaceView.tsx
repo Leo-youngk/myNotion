@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useDragControls } from 'motion/react';
 import {
   Calendar,
@@ -368,6 +368,7 @@ interface ProjectWorkspaceViewProps {
   onSelectThread: (thread: ChatThread) => void;
   onOpenPage: (pageId: string) => void;
   onCreateKnowledgePage: (project: WorkspaceProject) => Promise<void>;
+  onSetKnowledgePage: (projectId: string, pageId: string, selected: boolean) => Promise<void>;
   onSaveProject: (project: {
     id?: string;
     name: string;
@@ -394,6 +395,7 @@ export function ProjectWorkspaceView({
   onSelectThread,
   onOpenPage,
   onCreateKnowledgePage,
+  onSetKnowledgePage,
   onSaveProject,
   onDeleteProject,
   onNotify,
@@ -411,6 +413,9 @@ export function ProjectWorkspaceView({
   const [savingInstructions, setSavingInstructions] = useState(false);
   const [draftingInstructions, setDraftingInstructions] = useState(false);
   const [pageFilter, setPageFilter] = useState('');
+  const deferredPageFilter = useDeferredValue(pageFilter);
+  const pendingKnowledge = useRef(new Map<string, boolean>());
+  const [knowledgeChanges, setKnowledgeChanges] = useState(() => new Map<string, boolean>());
 
   useEffect(() => {
     setInstructionsDraft(project.instructions);
@@ -425,26 +430,37 @@ export function ProjectWorkspaceView({
     () => threads.filter((t) => t.projectId === project.id),
     [threads, project.id],
   );
+  const selectedKnowledge = useMemo(() => {
+    const ids = new Set(project.knowledgePageIds);
+    for (const [id, selected] of knowledgeChanges) {
+      if (selected) ids.add(id);
+      else ids.delete(id);
+    }
+    return ids;
+  }, [project.knowledgePageIds, knowledgeChanges]);
   const knowledgePages = useMemo(
-    () => project.knowledgePageIds.map((id) => pageById.get(id)).filter((p): p is Page => Boolean(p)),
-    [project.knowledgePageIds, pageById],
+    () => [...selectedKnowledge].map((id) => pageById.get(id)).filter((p): p is Page => Boolean(p)),
+    [selectedKnowledge, pageById],
   );
 
   const filteredCandidates = useMemo(() => {
-    const q = pageFilter.trim().toLowerCase();
-    return activePages.filter((p) => !q || (p.title || '无标题').toLowerCase().includes(q));
-  }, [activePages, pageFilter]);
+    const q = deferredPageFilter.trim().toLowerCase();
+    return q ? activePages.filter((p) => (p.title || '无标题').toLowerCase().includes(q)) : activePages;
+  }, [activePages, deferredPageFilter]);
 
   const toggleKnowledgePage = async (pageId: string) => {
-    const exists = project.knowledgePageIds.includes(pageId);
-    const nextIds = exists
-      ? project.knowledgePageIds.filter((id) => id !== pageId)
-      : [...project.knowledgePageIds, pageId];
-    await onSaveProject({
-      id: project.id,
-      name: project.name,
-      knowledgePageIds: nextIds,
-    });
+    if (pendingKnowledge.current.has(pageId)) return;
+    const selected = !selectedKnowledge.has(pageId);
+    pendingKnowledge.current.set(pageId, selected);
+    setKnowledgeChanges(new Map(pendingKnowledge.current));
+    try {
+      await onSetKnowledgePage(project.id, pageId, selected);
+    } catch (error) {
+      onNotify?.(error instanceof Error ? error.message : '更新参考笔记失败');
+    } finally {
+      pendingKnowledge.current.delete(pageId);
+      setKnowledgeChanges(new Map(pendingKnowledge.current));
+    }
   };
 
   const handleAiDraftInstructions = async () => {
@@ -863,6 +879,7 @@ export function ProjectWorkspaceView({
                             type="button"
                             onClick={() => void toggleKnowledgePage(page.id)}
                             aria-label={`移除 ${page.title}`}
+                          disabled={knowledgeChanges.has(page.id)}
                             className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-500 transition-colors"
                           >
                             <X className="w-3.5 h-3.5" />
@@ -876,13 +893,15 @@ export function ProjectWorkspaceView({
                     全部工作区笔记
                   </div>
                   {filteredCandidates.map((page) => {
-                    const selected = project.knowledgePageIds.includes(page.id);
+                    const selected = selectedKnowledge.has(page.id);
                     return (
                       <button
                         key={page.id}
                         type="button"
                         onClick={() => void toggleKnowledgePage(page.id)}
-                        className="w-full px-2 py-2.5 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors"
+                        aria-pressed={selected}
+                        disabled={knowledgeChanges.has(page.id)}
+                        className="w-full h-11 px-2 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors [content-visibility:auto] [contain-intrinsic-block-size:44px]"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           <PageIcon icon={page.icon} className="w-4 h-4 shrink-0" />

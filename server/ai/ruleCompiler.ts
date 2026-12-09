@@ -88,12 +88,12 @@ export function mergeRuleContextScope(
   };
   for (const id of scope.pageIds || []) pushValid(id);
   if (preset?.targetPageId) pushValid(preset.targetPageId);
-  for (const id of project?.knowledgePageIds || []) pushValid(id);
-  if (mergedIds.length === (scope.pageIds || []).length) return scope;
-  return {
-    ...scope,
-    pageIds: mergedIds.slice(0, 20),
-  };
+  for (const id of project?.knowledgePageIds || []) {
+    if (mergedIds.length >= 20) break;
+    pushValid(id);
+  }
+  if (mergedIds.length === scope.pageIds.length && mergedIds.every((id, index) => id === scope.pageIds[index])) return scope;
+  return { ...scope, pageIds: mergedIds };
 }
 
 function describePageRef(store: WorkspaceStore, pageId?: string | null): string | null {
@@ -137,7 +137,7 @@ export function compileRuleContract(ctx: RuleCompileContext): string {
       .map((id) => describePageRef(ctx.store, id))
       .filter((item): item is string => Boolean(item));
     if (knowledgeRefs.length > 0) {
-      lines.push(`项目常驻参考笔记（已自动附带最新正文作为权威依据）：${knowledgeRefs.join('、')}。`);
+      lines.push(`项目常驻参考笔记（以提供的正文为依据，未预读的用 get_page 或 batch_get_pages 读取）：${knowledgeRefs.join('、')}。`);
     }
     sections.push(lines.join('\n'));
   }

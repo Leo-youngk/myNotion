@@ -187,3 +187,10 @@ test('compileRuleContract compiles 4 layers and switches between Level 1 index a
   assert.match(passiveContract, /周报归档（适用：整理周报或周复盘时）/);
   assert.doesNotMatch(passiveContract, /已激活固定规则模板/);
 });
+
+test('project context never drops explicit references when adding knowledge', () => {
+  const { store, folder, refNote } = createTestStore();
+  const ids = Array.from({ length: 21 }, (_, i) => store.createPage({ title: '测试页' + i }).id);
+  const project = store.upsertProject({ name: '项目', knowledgePageIds: [refNote.id, folder.id] });
+  assert.deepEqual(mergeRuleContextScope({ mode: 'page', pageIds: ids }, project, null, store).pageIds, ids);
+});

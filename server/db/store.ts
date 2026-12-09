@@ -1375,6 +1375,19 @@ export class WorkspaceStore {
     return project;
   }
 
+  setProjectKnowledgePage(projectId: string, pageId: string, selected: boolean): WorkspaceProject {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error('项目空间不存在');
+    if (project.knowledgePageIds.includes(pageId) === selected) return project;
+    const page = this.getPageMeta(pageId);
+    if (selected && (!page || page.deletedAt)) throw new Error('参考笔记已移除或位于回收站');
+    if (selected && project.knowledgePageIds.length >= 30) throw new Error('项目最多可添加 30 篇参考笔记');
+    const knowledgePageIds = selected
+      ? [...project.knowledgePageIds, pageId]
+      : project.knowledgePageIds.filter((id) => id !== pageId);
+    return this.upsertProject({ id: projectId, name: project.name, knowledgePageIds });
+  }
+
   deleteProject(projectId: string): void {
     if (!Array.isArray(this.db.projects)) return;
     this.db.projects = this.db.projects.filter((p) => p.id !== projectId);

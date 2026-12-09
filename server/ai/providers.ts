@@ -576,6 +576,8 @@ export interface RunAgentTurnParams {
   cancelThread?: (threadId: string) => void;
   /** Destructive tools always ask for confirmation in this run. */
   forceConfirm?: boolean;
+  askBeforeWrite?: boolean;
+  defaultParentPageId?: string;
   capabilityProfile?: AgentCapabilityProfile;
   useCompactTools?: boolean;
   enableProtocolCaching?: boolean;
@@ -766,6 +768,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
         runId: params.runId, toolCallId: round + ':' + call.id,
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, signal: params.signal, timeZone: params.timeZone,
         allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
+        askBeforeWrite: params.askBeforeWrite, defaultParentPageId: params.defaultParentPageId,
       });
       const opId = params.runId + ':' + round + ':' + call.id;
       const output = params.enableRunReadDedup !== false && (CACHEABLE_READ_TOOLS.has(call.name) || call.name === 'workspace_query')

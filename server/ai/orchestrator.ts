@@ -544,7 +544,9 @@ export class AgentOrchestrator {
         + uiReplyRulesForPrompt(latest.content);
       const previous = snapshot.continuationOf ? this.getRun(snapshot.continuationOf) : null;
       const replacedRun = snapshot.regenerateOf ? this.store.listRuns().find((item) => item.assistantMessageId === snapshot.regenerateOf) : undefined;
-      const bypassFastPath = Boolean(activePreset || activeStyle?.writeMode === 'read_only' || activeStyle?.writeMode === 'create_only' || activeProject?.instructions?.trim());
+      const defaultParentPageId = (activePreset?.writePolicy === 'create_new' ? activePreset.targetParentPageId : null)
+        || activeProject?.defaultParentPageId || undefined;
+      const bypassFastPath = Boolean(activePreset || defaultParentPageId || activeStyle?.writeMode === 'read_only' || activeStyle?.writeMode === 'create_only' || activeProject?.instructions?.trim());
       if (this.opt.fastPath !== false && !bypassFastPath) {
         const match = await tryFastPath({ store: this.store, prompt: latest.content, scope,
           runId: snapshot.runId, threadId: thread.id, timeZone, now, allowedTools, capabilityProfile,
@@ -708,6 +710,7 @@ export class AgentOrchestrator {
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
         resumeFrom: previous?.runId ?? replacedRun?.runId, attachments: this.attachments, youtube: this.youtube, timeZone, allowedTools,
         forceConfirm: Boolean(snapshot.confirmDestructive), capabilityProfile,
+        askBeforeWrite: activePreset?.writePolicy === 'ask_first', defaultParentPageId,
         useCompactTools:this.opt.compactTools !== false, enableProtocolCaching:this.opt.protocolCaching !== false,
         enableRunReadDedup:this.opt.runReadDedup !== false, guardrails:this.opt.guardrails,
         cancelThread: (id) => this.cancelThread(id),

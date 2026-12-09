@@ -682,6 +682,39 @@ export function createApiApp(deps: AppDeps): Hono {
     }
   });
 
+  app.post('/api/projects/:id/knowledge', async (c) => {
+    try {
+      const { opId } = await c.req.json<{ opId?: unknown }>();
+      if (typeof opId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(opId)) return c.json({ error: '新建参考笔记参数无效' }, 400);
+      const page = store.atomic(() => {
+        const project = store.getProject(c.req.param('id'));
+        if (!project) throw new Error('项目空间不存在');
+        const page = store.createPage({ parentId: project.defaultParentPageId, title: '', opId: `project-note:${project.id}:${opId}` });
+        store.setProjectKnowledgePage(project.id, page.id, true);
+        return page;
+      });
+      return c.json(page, 201);
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '新建参考笔记失败') }, 400);
+    }
+  });
+
+  app.put('/api/projects/:id/knowledge', async (c) => {
+    try {
+      const body = await c.req.json<{ pageId?: unknown; selected?: unknown }>();
+      if (!body || typeof body.pageId !== 'string' || !body.pageId || typeof body.selected !== 'boolean') {
+        return c.json({ error: '参考笔记参数无效' }, 400);
+      }
+      const { pageId, selected } = body;
+      const project = store.atomic(() => store.setProjectKnowledgePage(c.req.param('id'), pageId, selected));
+      return c.json({ project });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '更新参考笔记失败') }, 400);
+    }
+  });
+
   app.delete('/api/projects/:id', (c) => {
     try {
       store.deleteProject(c.req.param('id'));

@@ -1,6 +1,6 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { AnimatePresence, motion, MotionConfig, useTransform } from 'motion/react';
+import { animate, AnimatePresence, motion, MotionConfig, useMotionValue, useReducedMotion, useTransform } from 'motion/react';
 import type {
   AiAvatarId,
   BootstrapPayload,
@@ -14,6 +14,7 @@ import type {
   WorkspaceProject,
 } from './types/workspace';
 import { api } from './lib/api';
+import { generateUuid } from './lib/uuid';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
 import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
@@ -115,8 +116,9 @@ function parseInitialPath(pathname: string): {
   pageId: string | null;
   overlay: OverlayRoute | null;
 } {
-  if (pathname === '/rules') {
-    return { mainView: 'projects', threadId: null, projectId: null, pageId: null, overlay: null };
+  if (pathname === '/notes' || pathname === '/chats' || pathname === '/projects' || pathname === '/rules') {
+    const mainView = pathname === '/notes' ? 'notes' : pathname === '/chats' ? 'chats' : 'projects';
+    return { mainView, threadId: null, projectId: null, pageId: null, overlay: null };
   }
   if (pathname === '/search') {
     return { mainView: 'chat', threadId: null, projectId: null, pageId: null, overlay: { kind: 'search' } };
@@ -219,7 +221,15 @@ export default function App() {
     focusKey: 1,
   });
   const [pendingQuickAction, setPendingQuickAction] = useState<PendingQuickAction | null>(null);
-  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ text: string; nonce: number } | null>(null);
+  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ text: string; requestId: string } | null>(null);
+  const queuedLaunch = useRef<string | null>(null);
+  const consumeLaunch = useCallback((requestId: string) => {
+    if (queuedLaunch.current !== requestId) return false;
+    queuedLaunch.current = null;
+    setPendingInitialPrompt(null);
+    setPendingQuickAction(null);
+    return true;
+  }, []);
   const isKeyboardOpen = useKeyboardOpen();
 
   // Sidebar & Split-Screen Canvas State
@@ -227,6 +237,15 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [expandedNoteIds, setExpandedNoteIds] = useState<Record<string, boolean>>({});
+  const drawerProgress = useMotionValue(0);
+  const reduceMotion = useReducedMotion();
+  const settleDrawer = useCallback((open: boolean) => {
+    const target = open ? 1 : 0;
+    if (reduceMotion) drawerProgress.jump(target);
+    else void animate(drawerProgress, target, NOTION_SPRINGS.iosSheet);
+  }, [drawerProgress, reduceMotion]);
+  useEffect(() => settleDrawer(mobileDrawerOpen && !isDesktop), [mobileDrawerOpen, isDesktop, settleDrawer]);
   const drawerSwipeRef = useRef<{
     startX: number;
     startY: number;
@@ -301,8 +320,19 @@ export default function App() {
 
   const basePath = () => {
     if (mainView === 'project' && activeProjectId) return `/project/${encodeURIComponent(activeProjectId)}`;
+    if (mainView === 'notes' || mainView === 'chats' || mainView === 'projects') return '/' + mainView;
     return chatSession.threadId ? `/chat/${encodeURIComponent(chatSession.threadId)}` : '/';
   };
+  const stagePath = basePath();
+  const previousStagePath = useRef(stagePath);
+  useLayoutEffect(() => {
+    if (previousStagePath.current === stagePath) return;
+    previousStagePath.current = stagePath;
+    if (pendingReplaceRef.current) pendingReplaceRef.current = stagePath;
+    else if (stackRef.current.length === 0 && window.location.pathname !== stagePath) {
+      window.history.replaceState({ mynotionDepth: 0 }, '', stagePath);
+    }
+  }, [stagePath]);
 
   const topPathOf = (entries: NavEntry[]) =>
     entries.length > 0 ? pathForRoute(entries[entries.length - 1].route) : basePath();
@@ -409,6 +439,9 @@ export default function App() {
   const endSession = useStableCallback(async () => {
     clearPagePresentations();
     needsLoginRef.current = true;
+    queuedLaunch.current = null;
+    setPendingInitialPrompt(null);
+    setPendingQuickAction(null);
     setNeedsLogin(true);
     setSessionOpen(false);
     dataRef.current = null;
@@ -423,6 +456,7 @@ export default function App() {
     setMobileDrawerOpen(false);
     setSearchQuery('');
     setOpenTrashOnSettings(false);
+    setExpandedNoteIds({});
     clearPageSyncSessions();
     threadCache.clear();
     pageCache.clear();
@@ -450,17 +484,19 @@ export default function App() {
     () =>
       warmWhenIdle([
         loadAiChatPanel,
-        () => import('./editor/NotionEditor'),
         loadSearchView,
         loadSettingsView,
       ]),
     []
   );
 
-  // Immediately kick off AiChatPanel load since it's the primary landing stage
   useEffect(() => {
-    void loadAiChatPanel();
-  }, []);
+    if (initialParsed.mainView === 'chat') void loadAiChatPanel();
+  }, [initialParsed]);
+
+  useEffect(() => {
+    if (mainView === 'notes') return warmWhenIdle([() => import('./editor/NotionEditor')]);
+  }, [mainView]);
 
   useEffect(() => {
     let cancelled = false;
@@ -543,6 +579,14 @@ export default function App() {
         return;
       }
       const parsed = parseInitialPath(window.location.pathname);
+      if (parsed.threadId) {
+        const thread = dataRef.current?.threads.find((item) => item.id === parsed.threadId);
+        setChatSession((prev) => prev.threadId === parsed.threadId ? prev : {
+          ...prev, threadId: parsed.threadId, projectId: thread?.projectId ?? null,
+          scope: thread?.scope || WORKSPACE_SCOPE, agentId: thread?.agentId || 'agent-personal',
+          styleId: thread?.styleId || DEFAULT_STYLE_ID, presetId: thread?.activePresetId ?? null,
+        });
+      }
       if (isDesktopRef.current) {
         setMainView(parsed.mainView);
         if (parsed.projectId) setActiveProjectId(parsed.projectId);
@@ -776,6 +820,9 @@ export default function App() {
 
   const handleStartNewChat = useStableCallback(
     (opts?: { projectId?: string | null; presetId?: string | null; scope?: ContextScope; agentId?: string }) => {
+      queuedLaunch.current = null;
+      setPendingInitialPrompt(null);
+      setPendingQuickAction(null);
       const targetProjectId = opts?.projectId ?? null;
       const proj = targetProjectId ? dataRef.current?.projects?.find((p) => p.id === targetProjectId) : null;
       const nextSession: ChatSessionState = {
@@ -810,6 +857,9 @@ export default function App() {
   );
 
   const handleSelectThread = useStableCallback((thread: ChatThread) => {
+    queuedLaunch.current = null;
+    setPendingInitialPrompt(null);
+    setPendingQuickAction(null);
     setMobileDrawerOpen(false);
     setDesktopModal(null);
     setSplitExpanded(false);
@@ -839,6 +889,7 @@ export default function App() {
     setSplitExpanded(false);
     setMainView('chat');
     setChatSession((prev) => ({ ...prev, threadId, focusKey: Date.now() }));
+    setActiveProjectId(null);
     if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
   });
 
@@ -994,6 +1045,16 @@ export default function App() {
     return () => window.removeEventListener(PAGE_SYNC_EVENT, onSaved);
   }, [handlePageMutated, handleWorkspaceMutated]);
 
+  const handleRenameThread = useStableCallback(async (threadId: string, title: string) => {
+    try {
+      await api.updateThread(threadId, { title });
+      await handleWorkspaceMutated();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重命名失败');
+      throw err;
+    }
+  });
+
   const handleTogglePinThread = useStableCallback(async (thread: ChatThread) => {
     try {
       await api.updateThread(thread.id, { pinned: !thread.pinned });
@@ -1066,22 +1127,17 @@ export default function App() {
     }
   });
 
+  const handleSetProjectKnowledgePage = useStableCallback(async (projectId: string, pageId: string, selected: boolean) => {
+    await api.setProjectKnowledgePage(projectId, pageId, selected);
+    await handleWorkspaceMutated();
+  });
+
   const handleCreateKnowledgePage = useStableCallback(async (project: WorkspaceProject) => {
     try {
-      const created = await api.createPage({
-        parentId: project.defaultParentPageId ?? null,
-        title: '',
-      });
+      const created = await api.createProjectKnowledgePage(project.id, generateUuid());
       pageCache.commit(created);
       getPageSync(created.id).seedSnapshotIfEmpty(created);
-      const nextKnowledgeIds = Array.from(new Set([...project.knowledgePageIds, created.id]));
-      const res = await api.saveProject({
-        id: project.id,
-        name: project.name,
-        knowledgePageIds: nextKnowledgeIds,
-      });
-      setData((prev) => (prev ? { ...prev, projects: res.projects } : prev));
-      void refreshBootstrap();
+      void handleWorkspaceMutated();
       handleOpenPage(created.id);
       notify(`已新建并挂载到「${project.name}」`);
     } catch (err) {
@@ -1117,11 +1173,14 @@ export default function App() {
     if (!isDesktopRef.current && stackRef.current.length > 0) {
       popAllMobile();
     }
+    const requestId = generateUuid();
+    queuedLaunch.current = requestId;
+    setPendingInitialPrompt(null);
     setPendingQuickAction({
       presetId: preset.id,
       pageId: pageObj.id,
       pageTitle: pageObj.title || '无标题',
-      nonce: Date.now(),
+      requestId,
     });
   });
 
@@ -1267,6 +1326,13 @@ export default function App() {
   const baseX = useTransform(baseLayer.coveredByPush, (value) => (value ? -COVER_PARALLAX_PERCENT * value + '%' : 0));
   const baseScale = useTransform(baseLayer.coveredByModal, (value) => 1 - value * 0.05);
   const baseScrimOpacity = useTransform([baseLayer.coveredByPush, baseLayer.coveredByModal], coveredScrimOpacity);
+  const drawerX = useTransform(() => {
+    const progress = drawerProgress.get();
+    return progress > 0 ? progress * Math.min(window.innerWidth * 0.86, 340) : baseX.get();
+  });
+  const drawerRadius = useTransform(drawerProgress, (value) => value * 28);
+  const drawerOpacity = useTransform(drawerProgress, (value) => Math.min(1, value * 2));
+  const drawerUnderlayX = useTransform(drawerProgress, (value) => -12 * (1 - value));
 
   // ---------------------------------------------------------------------------------------------
   // Render Helpers
@@ -1310,7 +1376,10 @@ export default function App() {
   const handleStartNewChatWithPrompt = useStableCallback((promptText?: string) => {
     handleStartNewChat({ projectId: null });
     if (promptText && promptText.trim()) {
-      setPendingInitialPrompt({ text: promptText.trim(), nonce: Date.now() });
+      const requestId = generateUuid();
+      queuedLaunch.current = requestId;
+      setPendingQuickAction(null);
+      setPendingInitialPrompt({ text: promptText.trim(), requestId });
     }
   });
 
@@ -1431,6 +1500,9 @@ export default function App() {
           showSidebarToggle={showSidebarToggle}
           onOpenSidebar={openSidebarHandler}
           onSelectThread={handleSelectThread}
+          onRenameThread={handleRenameThread}
+          onTogglePinThread={handleTogglePinThread}
+          onDeleteThread={handleDeleteThread}
           onStartNewChat={handleStartNewChatWithPrompt}
           onOpenSearch={handleOpenSearch}
         />
@@ -1467,6 +1539,7 @@ export default function App() {
           onSelectThread={handleSelectThread}
           onOpenPage={handleOpenPage}
           onCreateKnowledgePage={handleCreateKnowledgePage}
+          onSetKnowledgePage={handleSetProjectKnowledgePage}
           onSaveProject={handleSaveProject}
           onDeleteProject={handleDeleteProject}
           onNotify={notify}
@@ -1479,6 +1552,8 @@ export default function App() {
         <ClaudeNotesListView
           pages={pages}
           activePageId={activePageIdForSidebar}
+          expandedIds={expandedNoteIds}
+          onToggleExpanded={(id) => setExpandedNoteIds((previous) => ({ ...previous, [id]: !previous[id] }))}
           showSidebarToggle={showSidebarToggle}
           onOpenSidebar={openSidebarHandler}
           onOpenPage={handleOpenPage}
@@ -1516,6 +1591,8 @@ export default function App() {
           hasSplitNoteOpen={Boolean(splitPageId)}
           pendingQuickAction={pendingQuickAction}
           pendingInitialPrompt={pendingInitialPrompt}
+          consumeLaunch={consumeLaunch}
+          canPersistDraft={() => !needsLoginRef.current}
           focusRequestKey={chatSession.focusKey}
           onClose={() => handleStartNewChat({ projectId: chatSession.projectId })}
           onOpenHistory={() => setMainView('chats')}
@@ -1623,12 +1700,18 @@ export default function App() {
 
   const handleDrawerTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     const s = drawerSwipeRef.current;
-    if (!s || s.locked !== null || e.touches.length !== 1) return;
+    if (!s || s.locked === 'v' || e.touches.length !== 1) return;
     const t = e.touches[0];
     const dx = t.clientX - s.startX;
     const dy = t.clientY - s.startY;
-    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+    if (s.locked === null && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
       s.locked = Math.abs(dy) > Math.abs(dx) * 1.15 ? 'v' : 'h';
+      if (s.locked === 'h') drawerProgress.stop();
+    }
+    if (s.locked === 'h' && !reduceMotion) {
+      const width = Math.min(window.innerWidth * 0.86, 340);
+      const offset = s.mode === 'open' ? dx / width : 1 + dx / width;
+      drawerProgress.set(Math.max(0, Math.min(1, offset)));
     }
   };
 
@@ -1640,11 +1723,12 @@ export default function App() {
     const dx = t.clientX - s.startX;
     const dt = Math.max(1, Date.now() - s.startTime);
     const vx = dx / dt;
-    if (s.mode === 'open' && (dx > 52 || (dx > 24 && vx > 0.35))) {
-      setMobileDrawerOpen(true);
-    } else if (s.mode === 'close' && (dx < -48 || (dx < -22 && vx < -0.35))) {
-      setMobileDrawerOpen(false);
-    }
+    const width = Math.min(window.innerWidth * 0.86, 340);
+    const open = s.mode === 'open'
+      ? dx >= width * 0.35 || (dx > 24 && vx > 0.35)
+      : !(dx <= -width * 0.35 || (dx < -24 && vx < -0.35));
+    if (open === mobileDrawerOpen) settleDrawer(open);
+    else setMobileDrawerOpen(open);
   };
 
   return (
@@ -1657,6 +1741,7 @@ export default function App() {
           onTouchMove={handleDrawerTouchMove}
           onTouchEnd={handleDrawerTouchEnd}
           onTouchCancel={() => {
+            if (drawerSwipeRef.current?.locked === 'h') settleDrawer(mobileDrawerOpen);
             drawerSwipeRef.current = null;
           }}
         >
@@ -1669,28 +1754,20 @@ export default function App() {
 
           {/* Mobile Drawer Underlay (Exact Screenshot 2: drawer sits at left while main stage slides right) */}
           {!isDesktop && (
-            <div
+            <motion.div
               aria-hidden={!mobileDrawerOpen}
-              className={`fixed inset-y-0 left-0 z-10 w-[86vw] max-w-[340px] bg-[var(--surface-sidebar)] transition-[opacity,transform] duration-200 ease-out ${
-                mobileDrawerOpen
-                  ? 'opacity-100 translate-x-0 pointer-events-auto'
-                  : 'opacity-0 -translate-x-3 pointer-events-none'
-              }`}
+              inert={!mobileDrawerOpen}
+              style={{ opacity: drawerOpacity, x: drawerUnderlayX }}
+              className="fixed inset-y-0 left-0 z-10 w-[86vw] max-w-[340px] bg-[var(--surface-sidebar)]"
             >
               {sidebarElement(true)}
-            </div>
+            </motion.div>
           )}
 
           {/* Main Claude Stage (Mobile slides right smoothly with rounded corners when drawer opens — Screenshot 2!) */}
           <motion.div
             inert={baseCovered}
-            animate={
-              !isDesktop && mobileDrawerOpen
-                ? { x: 'min(86vw, 340px)', borderRadius: 28 }
-                : { x: 0, borderRadius: 0 }
-            }
-            transition={{ type: 'spring', stiffness: 420, damping: 38, mass: 0.9 }}
-            style={!isDesktop && !mobileDrawerOpen ? { x: baseX, scale: baseScale } : undefined}
+            style={!isDesktop ? { x: drawerX, scale: baseScale, borderRadius: drawerRadius } : undefined}
             className={`relative z-20 flex-1 min-w-0 h-full flex overflow-hidden origin-top bg-[var(--surface-canvas)] ${
               !isDesktop && mobileDrawerOpen
                 ? 'shadow-[-12px_0_32px_rgba(0,0,0,0.12)] border-l border-[var(--border-hairline)]'

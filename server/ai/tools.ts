@@ -47,6 +47,8 @@ interface ToolContext {
   confirmed?: boolean;
   /** Destructive tools must always show a confirmation card (e.g. the run was started by a choice-card reply). */
   forceConfirm?: boolean;
+  askBeforeWrite?: boolean;
+  defaultParentPageId?: string;
   capabilityProfile?: AgentCapabilityProfile;
   cancelThread?: (threadId: string) => void;
 }
@@ -625,6 +627,18 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     }
     default:
       break;
+  }
+  if (context.askBeforeWrite && intent !== 'navigate' && intent !== 'export') {
+    validatePendingConfirmationTarget(store, name, args);
+    const page = typeof args.page_id === 'string' ? store.getPageMeta(args.page_id) : null;
+    const folder = typeof args.parent_id === 'string' ? store.getPageMeta(args.parent_id) : null;
+    const summary = name === 'create_page'
+      ? `确认在${folder ? '「' + folder.title + '」' : '根目录'}新建「${value(args, 'title') || '无标题'}」？`
+      : page ? `确认修改「${page.title || '无标题'}」？` : buildConfirmationSummary(store, name, args);
+    const pendingArgs = name === 'create_page' && context.capabilityProfile === 'dialogue_notes'
+      ? { ...args, parent_id: '', subpages: undefined }
+      : undefined;
+    return { summary, pendingArgs };
   }
   if (context.forceConfirm && intent !== 'trash' && isDestructiveIntent(intent)) {
     validatePendingConfirmationTarget(store, name, args);
@@ -1284,7 +1298,7 @@ function validatePendingConfirmationTarget(store: WorkspaceStore, name: string, 
   } else if (name === 'restore_backup') {
     const att = parsedAttachment(store, value(args, 'attachment_id'));
     if (!att.extractedText) throw new Error('请指定已上传并解析的有效工作区备份');
-  } else if (name === 'patch_blocks') {
+  } else if (name === 'patch_blocks' || name === 'update_page' || name === 'move_page' || name === 'edit_page' || name === 'insert_attachment') {
     const page = requirePage(store, value(args, 'page_id'));
     if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
   }
@@ -1370,6 +1384,13 @@ async function runYoutubeTool(
   };
 }
 
+function pendingToolResult(opId: string, name: string, args: Arguments, summary: string): ToolExecutionResult {
+  return {
+    receipt: { opId, toolName: name, status: 'pending_confirmation', summary, pendingArgs: args, proposedAt: new Date().toISOString() },
+    modelOutput: { ok: false, status: 'pending_confirmation', message: '已向用户展示确认卡片，等待用户点击“确认执行”。请用一句话提示用户确认，切勿重复调用同一工具。' },
+  };
+}
+
 export async function executeWorkspaceTool(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): Promise<ToolExecutionResult> {
   const opId = context.runId + ':' + context.toolCallId;
   if (HIGH_LEVEL_TOOL_NAMES.has(name)) {
@@ -1378,6 +1399,11 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     if (existing?.fingerprint === fingerprint) return {receipt:existing.receipt,modelOutput:existing.modelOutput};
     if (existing) return {receipt:{opId,toolName:name,status:'error',summary:'操作 ID 已用于不同参数'},modelOutput:{ok:false,error:'操作 ID 已用于不同参数'}};
     const before = name === 'edit_page' && typeof args.page_id === 'string' ? store.getPage(args.page_id) : null;
+    if (name === 'edit_page' && context.askBeforeWrite && !context.confirmed && before
+        && before.revision === args.base_revision && (!context.allowedTools || context.allowedTools.has('patch_blocks'))
+        && authorizeTool('write', context.userInstruction)) {
+      return pendingToolResult(opId, name, args, `确认修改「${before.title || '无标题'}」？`);
+    }
     const steps: ToolExecutionResult[] = [];
     const result = await executeHighLevelTool(store,name,args,context.allowedTools,opId,async(subName,subArgs,suffix) => {
       const output = await executeWorkspaceTool(store,subName,subArgs,{...context,toolCallId:suffix ? `${context.toolCallId}:${suffix}` : context.toolCallId});
@@ -1411,6 +1437,9 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     return result;
   }
   const tool = toolsByName.get(name);
+  if (name === 'create_page' && args.parent_id === undefined && context.defaultParentPageId && context.capabilityProfile !== 'dialogue_notes') {
+    args = { ...args, parent_id: context.defaultParentPageId };
+  }
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify([name, args])).digest('hex');
   const existing = store.getToolOperation(opId);
   const resumed = tool?.write && context.resumeFrom ? store.findResumedOperation(context.resumeFrom, fingerprint) : undefined;
@@ -1448,6 +1477,10 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
       return await runYoutubeTool(name, args, context, opId);
     }
     if (!tool.write) return runTool(store, name, args, context, opId);
+    if (name === 'create_page' && typeof args.parent_id === 'string' && args.parent_id && context.capabilityProfile !== 'dialogue_notes') {
+      const parent = store.getPageMeta(args.parent_id);
+      if (!parent || parent.deletedAt) throw new Error('归档目录已移除或位于回收站，请重新指定保存位置');
+    }
     if (!context.confirmed) {
       const gate = confirmationGate(store, name, args, context, tool.write);
       if (gate) throw new NeedsConfirmationError(gate.summary, gate.pendingArgs ?? freezePendingArgs(store, name, args));
@@ -1470,21 +1503,7 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     return store.atomic(() => finish(runTool(store, name, args, context, opId)), { source: context.source || 'ai', operationId: opId });
   } catch (error) {
     if (error instanceof NeedsConfirmationError) {
-      return {
-        receipt: {
-          opId,
-          toolName: name,
-          status: 'pending_confirmation',
-          summary: error.confirmSummary,
-          pendingArgs: error.pendingArgs ?? args,
-          proposedAt: new Date().toISOString(),
-        },
-        modelOutput: {
-          ok: false,
-          status: 'pending_confirmation',
-          message: '已向用户展示确认卡片，等待用户点击“确认执行”。请用一句话提示用户确认，切勿重复调用同一工具。',
-        },
-      };
+      return pendingToolResult(opId, name, error.pendingArgs ?? args, error.confirmSummary);
     }
     const message = error instanceof Error ? error.message : '工具执行失败';
     const result: ToolExecutionResult = { receipt: { opId, toolName: name, status: 'error', summary: message, error: message }, modelOutput: { ok: false, error: message } };

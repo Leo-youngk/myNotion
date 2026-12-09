@@ -623,6 +623,9 @@ export function buildLedgerContextFrame(params: {
     remainingChars -= rendered.length;
   }
 
+  const unreadPageIds = scope.pageIds.filter((id) => !pageModes[id]);
+  if (unreadPageIds.length) parts.push(`[引用页面] 其余页面尚未预读：${unreadPageIds.join('、')}（用 batch_get_pages 读取）`);
+
   // 3. Selection snippet (always include when present — tiny and directly points to user cursor)
   if (scope.selection?.text) {
     parts.push(`[选中片段] ${scope.selection.pageId}/${scope.selection.blockId}：${scope.selection.text.slice(0, 2000)}`);

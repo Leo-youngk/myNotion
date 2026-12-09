@@ -310,6 +310,19 @@ export const api = {
       body: JSON.stringify(project),
     }),
 
+  createProjectKnowledgePage: (projectId: string, opId: string) =>
+    requestJson<PageWithBlocks>(`/api/projects/${encodeURIComponent(projectId)}/knowledge`, {
+      method: 'POST',
+      body: JSON.stringify({ opId }),
+      maxAttempts: 2,
+    }),
+
+  setProjectKnowledgePage: (projectId: string, pageId: string, selected: boolean) =>
+    requestJson<{ project: WorkspaceProject }>(`/api/projects/${encodeURIComponent(projectId)}/knowledge`, {
+      method: 'PUT',
+      body: JSON.stringify({ pageId, selected }),
+    }),
+
   deleteProject: (projectId: string) =>
     requestJson<{ ok: boolean; projects: WorkspaceProject[] }>(`/api/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
