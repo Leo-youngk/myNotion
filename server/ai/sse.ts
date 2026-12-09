@@ -14,19 +14,32 @@ export function requestWithTimeout<T>(promise: Promise<T>, signal: AbortSignal, 
   });
 }
 
-export async function* iterateSse(response: Response, signal: AbortSignal, options: { firstEventTimeoutMs?: number } = {}): AsyncGenerator<string> {
+export async function* iterateSse(response: Response, signal: AbortSignal, options: { firstEventTimeoutMs?: number; maxQueueWaitMs?: number; idleTimeoutMs?: number } = {}): AsyncGenerator<string> {
   if (!response.body) throw new ProviderStreamError('模型接口未返回内容');
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   const frames = new SseDataDecoder();
   let firstEvent = true;
-  const deadline = Date.now() + (options.firstEventTimeoutMs ?? 125_000);
+  const started = Date.now();
+  const firstWait = options.firstEventTimeoutMs ?? 125_000;
+  // A genuine SSE comment keeps a queued request alive, with a separate hard ceiling. Arbitrary bytes do not.
+  const queueDeadline = started + (options.maxQueueWaitMs ?? 10 * 60_000);
+  let deadline = Math.min(queueDeadline, started + firstWait);
+  let commentTail = '';
   try {
     while (!signal.aborted) {
-      const chunk = await requestWithTimeout(reader.read(), signal, firstEvent ? Math.max(1, deadline - Date.now()) : 95_000,
+      const chunk = await requestWithTimeout(reader.read(), signal, firstEvent ? Math.max(1, deadline - Date.now()) : options.idleTimeoutMs ?? 95_000,
         firstEvent ? '等待模型首个响应超时' : '模型流式连接长时间无响应', !firstEvent);
       let payloads: string[];
-      try { payloads = frames.push(decoder.decode(chunk.value, { stream: !chunk.done }), chunk.done); }
+      try {
+        const decoded = decoder.decode(chunk.value, { stream: !chunk.done });
+        if (firstEvent) {
+          const lines = (commentTail + decoded).split(/\r\n|\n|\r/);
+          commentTail = lines.pop()!.slice(-1024);
+          if (lines.some((line) => line.startsWith(':'))) deadline = Math.min(queueDeadline, Date.now() + firstWait);
+        }
+        payloads = frames.push(decoded, chunk.done);
+      }
       catch (error) { throw new ProviderStreamError(error instanceof Error ? error.message : '模型流解码失败', !firstEvent); }
       for (const payload of payloads) { firstEvent = false; yield payload; }
       if (chunk.done) break;

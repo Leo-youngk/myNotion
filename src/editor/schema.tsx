@@ -141,6 +141,31 @@ export const PageMention = createReactInlineContentSpec(
   }
 );
 
+/**
+ * Stands in for a block this version cannot edit: a type added by a newer version. The original block
+ * is kept untouched in `raw` and written back exactly as it was, so an older client never turns it
+ * into a paragraph.
+ */
+export const createUnsupportedBlock = createReactBlockSpec(
+  {
+    type: 'unsupported',
+    propSchema: {
+      raw: { default: '' },
+    },
+    content: 'none',
+  },
+  {
+    render: () => (
+      <div
+        className="notion-unsupported my-0.5 rounded-md border border-dashed border-black/15 px-3 py-2 text-[13px] text-[#9B9A97] dark:border-white/20"
+        contentEditable={false}
+      >
+        此版本暂不支持显示这个内容块，内容已原样保留。
+      </div>
+    ),
+  }
+);
+
 // Audio / video / page-break have no counterpart in the workspace data model.
 const { audio: _audio, video: _video, ...supportedBlockSpecs } = defaultBlockSpecs;
 
@@ -149,6 +174,7 @@ export const notionSchema = BlockNoteSchema.create({
     ...supportedBlockSpecs,
     callout: createCalloutBlock(),
     subpage: createSubpageBlock(),
+    unsupported: createUnsupportedBlock(),
   },
   inlineContentSpecs: {
     ...defaultInlineContentSpecs,

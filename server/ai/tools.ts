@@ -12,9 +12,10 @@ import { getAllowedToolNames, YOUTUBE_TOOL_NAMES } from './agentProfiles';
 import { resolveModelRef } from './providers';
 import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
-import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
+import { defaultYoutubeService, YoutubeError, type YoutubeService } from '../youtube/service';
 import { buildYoutubeAttachmentFileName } from '../../src/lib/youtube';
 import { describePageChanges } from './toolOutcomes';
+import { expandBlockRefs } from './blockRefs';
 import { executeHighLevelTool, getCompactToolSchemasForProfile, HIGH_LEVEL_TOOL_NAMES, markdownToBlockInputs } from './highLevelTools';
 export { getCompactToolSchemasForProfile };
 
@@ -259,9 +260,12 @@ export function getCompactSchemasForAllowed(allowedTools?: ReadonlySet<string> |
     'list_attachments', 'read_attachment',
     'attachment_references', 'get_settings', 'list_tool_operations', 'update_page', 'move_page', 'patch_blocks',
     'reorganize_pages', 'trash_page', 'batch_trash_pages', 'permanently_delete_page', 'empty_trash', 'restore_page',
-    'restore_pages', 'restore_page_revision', 'update_thread', 'delete_threads', 'save_project', 'delete_project',
-    'save_agent', 'delete_agent',
-    'delete_attachment', 'insert_attachment', 'update_settings', 'export_workspace', 'restore_backup']);
+    'restore_pages', 'restore_page_revision', 'update_thread', 'delete_threads', 'save_project', 'delete_project', 'save_agent', 'delete_agent',
+    'delete_attachment', 'insert_attachment', 'update_settings', 'export_workspace', 'restore_backup',
+    // Same capability is already a compact action; declaring both costs ~800 tokens per request and invites two vocabularies:
+    // list_children = workspace_query list_pages(parent_id), duplicate_page/undo_operation/import_markdown/export_page = manage_pages actions,
+    // navigate_workspace = manage_workspace navigate. The legacy names still execute if a model sends them.
+    'list_children', 'duplicate_page', 'undo_operation', 'import_markdown', 'export_page', 'navigate_workspace']);
   const names = new Set(compact.openai.map(t => t.function.name));
   const extras = workspaceTools.filter(t => !represented.has(t.name) && !names.has(t.name)
     && (allowedTools ? allowedTools.has(t.name) : !YOUTUBE_TOOL_NAMES.has(t.name)));
@@ -520,8 +524,12 @@ function buildConfirmationSummary(store: WorkspaceStore, name: string, args: Arg
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
       const agentName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : prior?.name || '新助手';
-      const preview = Array.from(String(args.instructions ?? '').replace(/\s+/g, ' ').trim()).slice(0, 60).join('');
-      return `确认${prior ? '修改' : '新建'} AI 助手「${agentName}」的指令？${preview ? '新指令：' + preview : '（清空指令）'}`;
+      // The card must show exactly what will be saved: it becomes part of every future run's prompt, so nothing is cut or paraphrased.
+      const next = typeof args.instructions === 'string' ? args.instructions.trim() : '';
+      const references = externalReferencesIn(next);
+      return `确认${prior ? '修改' : '新建'} AI 助手「${agentName}」的指令？` + (next
+        ? `\n新指令（共 ${Array.from(next).length} 字，以下为完整内容）：\n${next}` + (references.length ? `\n\n⚠ 其中包含外部链接：${references.join('、')}` : '')
+        : '（清空指令）');
     }
     case 'patch_blocks': {
       const pid = typeof args.page_id === 'string' ? args.page_id.trim() : '';
@@ -537,6 +545,28 @@ function buildConfirmationSummary(store: WorkspaceStore, name: string, args: Arg
     default:
       return '确认执行此操作？';
   }
+}
+
+/** Agent instructions are saved into every future prompt, so AI-proposed text must not smuggle in URLs or images the user never typed. */
+const MAX_AI_AGENT_INSTRUCTION_CHARS = 6_000;
+/**
+ * Everything in `text` that can make a client fetch or open an address: inline images, http(s) URLs, link reference definitions
+ * (`[1]: url`, which is how `![x][1]` and `[x][1]` reach an image/link) with any scheme or a protocol-relative `//host` target, and raw
+ * HTML `src` / `href` / `srcset` attributes that point at `//host` or any scheme.
+ */
+const EXTERNAL_REFERENCE = new RegExp([
+  String.raw`!\[[^\]]*\]\([^)\s]*\)`,
+  String.raw`https?:\/\/[^\s)\]>"'」』，。]+`,
+  String.raw`^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*<?(?:[a-z][a-z0-9+.-]*:|\/\/)[^\s>]*`,
+  String.raw`\b(?:src|href|srcset)\s*=\s*["']?\s*(?:[a-z][a-z0-9+.-]*:|\/\/)[^\s"'>)]*`,
+].join('|'), 'gim');
+export function externalReferencesIn(text: string): string[] {
+  return [...new Set([...text.matchAll(EXTERNAL_REFERENCE)].map((match) => match[0].trim()))];
+}
+function assertAgentInstructionsAreSafe(instructions: string, userInstruction: string): void {
+  if (Array.from(instructions).length > MAX_AI_AGENT_INSTRUCTION_CHARS) throw new Error(`助手指令超过 ${MAX_AI_AGENT_INSTRUCTION_CHARS} 字，确认卡片无法完整展示，请缩短后再保存，或在设置里手动编辑`);
+  const foreign = externalReferencesIn(instructions).filter((reference) => !userInstruction.includes(reference));
+  if (foreign.length) throw new Error('助手指令不能包含用户没有提供过的外部链接或图片：' + foreign.slice(0, 3).join('、'));
 }
 
 interface ConfirmationGate {
@@ -611,8 +641,9 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
     }
     case 'save_agent': {
       const prior = store.listAgents().find((agent) => agent.id === args.agent_id);
-      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim() && !explicitlyChangesAgentInstructions(context.userInstruction)) {
-        return { summary: buildConfirmationSummary(store, name, args) };
+      if (typeof args.instructions === 'string' && args.instructions.trim() !== (prior?.instructions || '').trim()) {
+        assertAgentInstructionsAreSafe(args.instructions, context.userInstruction);
+        if (!explicitlyChangesAgentInstructions(context.userInstruction)) return { summary: buildConfirmationSummary(store, name, args) };
       }
       break;
     }
@@ -620,6 +651,8 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
       const page = requirePage(store, value(args, 'page_id'));
       if (page.revision !== revisionOf(args)) throw new RevisionConflictError(page);
       const ctx = createSpecContext(() => 'blk-' + crypto.randomUUID(), page.blocks.map((item) => item.id));
+      // A run started from a choice card (forceConfirm) still needs an explicit rewrite request in its text, exactly like a typed prompt.
+      // The card shows the exact text a tap sends (AiThinkingActivity), so that tap is informed consent; a rewrite stays undoable from history.
       if (isMajorContentLoss(page, parseOperations(args.operations, ctx, page.blocks)) && !explicitlyRequestsMajorRewrite(context.userInstruction)) {
         return { summary: buildConfirmationSummary(store, name, args) };
       }
@@ -640,6 +673,9 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
       : undefined;
     return { summary, pendingArgs };
   }
+  // A run started from a choice card (forceConfirm) asks again only for what cannot be undone: permanent delete, empty trash, deleting
+  // threads/agents/attachments, backup restore. Trash and rewrites are reversible (undo / history), and the card button shows the exact
+  // text it sends, so the owner's single tap is the informed consent (security finding S5 vs. the owner's "no repeated confirmations").
   if (context.forceConfirm && intent !== 'trash' && isDestructiveIntent(intent)) {
     validatePendingConfirmationTarget(store, name, args);
     return { summary: buildConfirmationSummary(store, name, args) };
@@ -685,8 +721,12 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         { pages: found, ...(unavailable.length ? { unavailable } : {}) },
       );
     }
-    case 'list_pages':
-      return success('列出页面', pagination(store.listActivePages().filter((page) => args.roots_only ? !page.parentId : typeof args.parent_id === 'string' ? page.parentId === args.parent_id : true), args));
+    case 'list_pages': {
+      // `list_children(page_id)` was folded into list_pages(parent_id). workspace_query also declares `page_id`, so a model that remembers the
+      // old call sends list_pages + page_id: that is the parent, never "no filter" (which would silently list the whole workspace).
+      const parentId = typeof args.parent_id === 'string' ? args.parent_id : typeof args.page_id === 'string' && !args.roots_only ? requirePage(store, args.page_id.trim()).id : undefined;
+      return success('列出页面', pagination(store.listActivePages().filter((page) => args.roots_only ? !page.parentId : parentId !== undefined ? page.parentId === parentId : true), args));
+    }
     case 'list_children':
       return success('列出子页面', { children: requirePage(store, value(args, 'page_id')).children });
     case 'list_trash': return success('查看回收站', pagination(store.listTrashedPages(), args));
@@ -1332,6 +1372,10 @@ async function runYoutubeTool(
         ok: true,
         query,
         count: result.videos.length,
+        source: result.source ?? 'youtube',
+        cached: result.cached,
+        stale: result.stale ?? false,
+        ...(result.warning ? { warning: result.warning } : {}),
         elapsed_ms: result.elapsedMs,
         videos: result.videos.map((v) => ({
           video_id: v.videoId,
@@ -1363,11 +1407,13 @@ async function runYoutubeTool(
       opId,
       toolName: name,
       status: 'success',
-      summary: `已提取 YouTube 原文「${result.video.title}」（${fullText.length} 字）`,
+      summary: `已读取 YouTube${result.source === 'gemini_transcription' ? ' AI 转写' : ' 原字幕'}「${result.video.title}」（${fullText.length} 字）`,
     },
     modelOutput: {
       ok: true,
       video_id: result.video.videoId,
+      source: result.source ?? 'youtube_captions',
+      warning: result.warning,
       title: result.video.title,
       channel: result.video.channel,
       duration: result.video.duration,
@@ -1391,10 +1437,34 @@ function pendingToolResult(opId: string, name: string, args: Arguments, summary:
   };
 }
 
+/** Puts a page back exactly as it was before a failed multi-step edit (content, then metadata). Returns false if it cannot. */
+function rollBackPageEdit(store: WorkspaceStore, before: PageWithBlocks, opId: string): boolean {
+  try {
+    const current = store.getPage(before.id);
+    if (!current || current.deletedAt) return false;
+    if (current.revision !== before.revision) store.restorePageRevision(before.id, before.revision, current.revision, 'ai', opId + ':rollback');
+    const restored = store.getPage(before.id)!;
+    const metadataDiffers = restored.title !== before.title || restored.icon !== before.icon || restored.parentId !== before.parentId
+      || restored.favorite !== before.favorite || restored.coverKey !== before.coverKey;
+    if (metadataDiffers) {
+      store.updatePageMetadata(before.id, { title: before.title, icon: before.icon ?? null, parentId: before.parentId, favorite: before.favorite,
+        coverKey: before.coverKey ?? null, baseRevision: restored.revision, actor: 'ai' });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function executeWorkspaceTool(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): Promise<ToolExecutionResult> {
+  // Idempotency belongs to the original request, not to a resolution against mutable page contents.
+  // A short reference stops resolving after its block is deleted; its retry must still find the first receipt.
+  const requestFingerprint = crypto.createHash('sha256').update(JSON.stringify([name, args])).digest('hex');
+  // Context frames show block ids in short form (blockRefs.ts); resolve them against the page(s) of this call before anything reads the arguments.
+  args = expandBlockRefs(args, (pageId) => store.getPage(pageId)?.blocks);
   const opId = context.runId + ':' + context.toolCallId;
   if (HIGH_LEVEL_TOOL_NAMES.has(name)) {
-    const fingerprint = crypto.createHash('sha256').update(JSON.stringify([name,args])).digest('hex');
+    const fingerprint = requestFingerprint;
     const existing = store.getToolOperation(opId);
     if (existing?.fingerprint === fingerprint) return {receipt:existing.receipt,modelOutput:existing.modelOutput};
     if (existing) return {receipt:{opId,toolName:name,status:'error',summary:'操作 ID 已用于不同参数'},modelOutput:{ok:false,error:'操作 ID 已用于不同参数'}};
@@ -1422,6 +1492,12 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
           result.modelOutput.undo_metadata = {title:before.title,icon:before.icon,parentId:before.parentId,favorite:before.favorite,coverKey:before.coverKey};
           store.recordToolOperation(opId,{taskId:context.runId,toolCallId:context.toolCallId,fingerprint,
             receipt:result.receipt,modelOutput:result.modelOutput,executedAt:new Date().toISOString(),reversible:true});
+        } else if (name === 'edit_page' && rollBackPageEdit(store, before, opId)) {
+          // A multi-step edit is all-or-nothing: the page is back to what it was, so say so instead of reporting a half-applied change.
+          result.receipt.summary += '；本次编辑已整体撤回，页面保持原样';
+          result.receipt.changes = undefined;
+          result.modelOutput.changes = undefined;
+          result.modelOutput.rolled_back = true;
         } else {
           result.receipt.summary += '；已生效的部分：' + changes.join('；');
           result.modelOutput.partial_applied = true;
@@ -1440,7 +1516,7 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
   if (name === 'create_page' && args.parent_id === undefined && context.defaultParentPageId && context.capabilityProfile !== 'dialogue_notes') {
     args = { ...args, parent_id: context.defaultParentPageId };
   }
-  const fingerprint = crypto.createHash('sha256').update(JSON.stringify([name, args])).digest('hex');
+  const fingerprint = requestFingerprint;
   const existing = store.getToolOperation(opId);
   const resumed = tool?.write && context.resumeFrom ? store.findResumedOperation(context.resumeFrom, fingerprint) : undefined;
   if (resumed) return { receipt: resumed.receipt, modelOutput: resumed.modelOutput };
@@ -1507,6 +1583,11 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     }
     const message = error instanceof Error ? error.message : '工具执行失败';
     const result: ToolExecutionResult = { receipt: { opId, toolName: name, status: 'error', summary: message, error: message }, modelOutput: { ok: false, error: message } };
+    if (error instanceof YoutubeError) {
+      Object.assign(result.modelOutput, { source: error.source, error_code: error.code, retry_after_seconds: error.retryAfterSeconds,
+        instruction: '这是视频读取服务的结果。AUTH_REQUIRED/ACCESS_RESTRICTED 表示 YouTube 匿名访问被拦截；RATE_LIMITED 是 YouTube 限流；READER_QUOTA 是Apify 字幕额度不足，与当前聊天模型额度无关。搜索元信息不等于已读取字幕；不要重复同一失败调用或声称已读到正文。' });
+      console.warn('youtube_error', JSON.stringify({ tool: name, code: error.code, retryAfterSeconds: error.retryAfterSeconds }));
+    }
     if (error instanceof RevisionConflictError) result.modelOutput.current_revision = error.currentPage.revision;
     if (!existing && tool?.write) finish(result);
     return result;

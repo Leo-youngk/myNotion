@@ -166,16 +166,34 @@ export function stabilizeStreamingMarkdown(text: string): string {
 
   // 3. Stabilize inline markers across the active non-fenced tail (supports multi-backtick spans and soft line breaks).
   const head = inlineStartLine > 0 ? lines.slice(0, inlineStartLine).join('\n') + '\n' : '';
-  let tail = inlineStartLine > 0 ? lines.slice(inlineStartLine).join('\n') : text;
+  const tail = inlineStartLine > 0 ? lines.slice(inlineStartLine).join('\n') : text;
   if (!tail) return text;
+  return head + stabilizeInlineTail(tail);
+}
 
+/** A half-received link shows only its text (no raw "](" and no tappable truncated URL); a half image is hidden. */
+function repairHalfLink(tail: string): string {
+  return tail.replace(/!\[[^\]\n]*\]\([^)\s]*$/, '').replace(/\[([^\]\n]+)\]\([^)\s]*$/, '$1');
+}
+
+/**
+ * Closes the inline markers the model has not finished yet, without ever inventing a marker that
+ * could not have opened:
+ * - `**` / `*` / `***` open only when left-flanking (followed by a non-space character), so a literal
+ *   `a ** b` or a list bullet `* item` stays text. They close in reverse order of opening.
+ * - A run of stars at the very end that cannot close anything is held back until the next token
+ *   (`中*` shows `中`), except one `*` that completes a half-received closing `**`.
+ * - `` ` `` spans (any backtick count) and `~~` are closed as before; escapes are respected.
+ * The stored reply is never modified: this only shapes what the renderer sees.
+ * Emphasis rules follow CommonMark flanking (CJK punctuation handled by remark-cjk-friendly at render time);
+ * the "repair the unfinished tail" idea is the one used by Vercel `remend` (Apache-2.0).
+ */
+function stabilizeInlineTail(input: string): string {
+  let tail = repairHalfLink(input);
   let openCodeTicks = 0;
-  let boldOpen = false;
-  let boldStart = -1;
-  let singlesInBold = 0;
-  let singleStars = 0;
-  let lastSingleStar = -1;
   let strikeOpen = false;
+  const open: (1 | 2)[] = []; // innermost last: 1 = `*`, 2 = `**`
+  let heldRun: { start: number; length: number } | null = null;
 
   for (let i = 0; i < tail.length; i++) {
     const ch = tail[i];
@@ -196,16 +214,37 @@ export function stabilizeStreamingMarkdown(text: string): string {
     }
     if (openCodeTicks > 0) continue;
 
-    if (ch === '*' && tail[i + 1] === '*') {
-      boldOpen = !boldOpen;
-      if (boldOpen) { boldStart = i; singlesInBold = 0; }
-      i += 1;
+    if (ch === '$') {
+      // Inline math ($…$ or $$…$$, as remark-math parses it) is opaque: `$x^*$` or `$f*g$` hold no emphasis.
+      let run = 1;
+      while (tail[i + run] === '$') run++;
+      const delimiter = '$'.repeat(run);
+      const close = tail.indexOf(delimiter, i + run);
+      if (close < 0) break; // Formula still arriving: nothing after it can open or close emphasis yet.
+      i = close + run - 1;
       continue;
     }
+
     if (ch === '*') {
-      singleStars += 1;
-      lastSingleStar = i;
-      if (boldOpen) singlesInBold += 1;
+      let end = i;
+      while (tail[end] === '*') end++;
+      const before = tail[i - 1];
+      const after = tail[end];
+      const canOpen = after !== undefined && !/\s/.test(after);
+      const canClose = before !== undefined && !/\s/.test(before);
+      let remaining = end - i;
+      let unresolved = 0;
+      while (remaining > 0) {
+        const kind: 1 | 2 = remaining >= 2 ? 2 : 1;
+        remaining -= kind;
+        const at = open.lastIndexOf(kind);
+        if (at >= 0 && canClose) open.splice(at, 1);
+        else if (canOpen) open.push(kind);
+        else unresolved += kind;
+      }
+      if (unresolved > 0 && end === tail.length) heldRun = { start: end - unresolved, length: unresolved };
+      i = end - 1;
+      continue;
     }
     if (ch === '~' && tail[i + 1] === '~') {
       strikeOpen = !strikeOpen;
@@ -217,20 +256,30 @@ export function stabilizeStreamingMarkdown(text: string): string {
   if (openCodeTicks > 0) {
     // Only auto-close if there is actual content after the opening backtick run
     if (!tail.endsWith('`')) tail += '`'.repeat(openCodeTicks);
-  } else {
-    if (strikeOpen && !/~~\s*$/.test(tail)) tail += '~~';
-    if (boldOpen) {
-      if (boldStart + 2 === tail.length) tail = tail.slice(0, boldStart); // An opener without text waits for its content.
-      else if (lastSingleStar === tail.length - 1 && singlesInBold === 1) tail += '*'; // Half of the closing ** has arrived.
-      else if (!/\*\*\s*$/.test(tail)) tail += '**';
-    } else if (singleStars % 2 === 1 && lastSingleStar === tail.length - 1) {
-      tail = tail.slice(0, -1); // Hold a lone opening * until the next token, without changing the stored reply.
-    }
+    return tail;
   }
 
-  return head + tail;
-}
+  let closers = '';
+  if (strikeOpen && !/~~\s*$/.test(tail)) closers += '~~';
+  if (heldRun) {
+    const completesBold = heldRun.length === 1 && open[open.length - 1] === 2;
+    if (completesBold) {
+      tail += '*'; // Half of the closing ** has arrived.
+      open.pop();
+    } else {
+      tail = tail.slice(0, heldRun.start) + tail.slice(heldRun.start + heldRun.length); // Wait for the next token.
+    }
+  }
+  if (open.length === 0) return tail + closers;
 
+  // Closing markers must touch text, so they go before trailing whitespace; an already-complete
+  // trailing `**` / `*` pair is left alone.
+  const trailing = /\s*$/.exec(tail)![0];
+  const body = tail.slice(0, tail.length - trailing.length);
+  let stars = '';
+  for (let i = open.length - 1; i >= 0; i--) stars += open[i] === 2 ? '**' : '*';
+  return body + stars + closers;
+}
 export type MarkdownPluginTier = 'plain' | 'math' | 'code' | 'full';
 
 /**

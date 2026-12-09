@@ -92,17 +92,33 @@ async function update<T>(key: string, change: (previous: T | undefined) => T): P
 const read = <T>(key: string): Promise<T | undefined> => transact('readonly', (store) => store.get(key));
 const write = (key: string, value: unknown) => transact('readwrite', (store) => store.put(value, key));
 const remove = (key: string) => transact('readwrite', (store) => store.delete(key));
+/** Writes several keys in one transaction: either all of them are stored or none. */
+async function writeMany(entries: readonly (readonly [string, unknown])[]): Promise<void> {
+  const generation = cacheGeneration;
+  return runWithRetry(generation, (db) => new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(STORE, 'readwrite');
+    const store = transaction.objectStore(STORE);
+    for (const [key, value] of entries) store.put(value, key);
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error ?? new Error('本地保存失败'));
+    transaction.onerror = () => reject(transaction.error ?? new Error('本地保存失败'));
+  }));
+}
 const readCache = <T>(key: string) => read<T>(key).catch(() => undefined);
 
 export const offlineStore = {
-  read, write, update, remove,
+  read, write, writeMany, update, remove,
   keys: (prefix: string) => transact('readonly', (store) => store.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
   getBootstrap: () => readCache<BootstrapPayload>('bootstrap'),
   setBootstrap: (payload: BootstrapPayload) => write('bootstrap', payload).catch(() => undefined),
   getThread: (threadId: string) => readCache<ChatThreadWithMessages>('thread:' + threadId),
   setThread: (thread: ChatThreadWithMessages) => write('thread:' + thread.id, thread).catch(() => undefined),
   removeThread: (threadId: string) => remove('thread:' + threadId).catch(() => undefined),
-  async clearPrivate() {
+  /**
+   * Removes everything stored for the signed-in workspace. Keys in `keep` (unsynced page drafts) survive, so an
+   * expired or revoked session never discards edits that have not reached the server yet.
+   */
+  async clearPrivate(keep: ReadonlySet<string> = new Set()) {
     cacheGeneration += 1;
     const generation = cacheGeneration;
     await runWithRetry(generation, (db) => new Promise<void>((resolve, reject) => {
@@ -112,7 +128,12 @@ export const offlineStore = {
         return;
       }
       const transaction = db.transaction(names, 'readwrite');
-      for (const name of names) transaction.objectStore(name).clear();
+      for (const name of names) {
+        const store = transaction.objectStore(name);
+        if (name !== STORE || keep.size === 0) { store.clear(); continue; }
+        const keys = store.getAllKeys();
+        keys.onsuccess = () => { for (const key of keys.result) if (!keep.has(String(key))) store.delete(key); };
+      }
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error ?? new Error('本地清理失败'));
       transaction.onerror = () => reject(transaction.error ?? new Error('本地清理失败'));

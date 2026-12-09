@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { blockNoteToBlocks, blocksToBlockNote, createDocumentSnapshot, fingerprintBlocks, inlineToMarkdown, markdownToInline } from './convert';
+import { blockNoteToBlocks, blocksToBlockNote, createDocumentSnapshot, extraProps, fingerprintBlocks, inlineToMarkdown, markdownToInline } from './convert';
+import { fc, options } from '../../tests/property';
 import type { Block } from '../types/workspace';
 import type { NotionBlock } from './schema';
 
@@ -283,3 +284,47 @@ test('AI-authored markdown with bold/italic/strike/link around code and malforme
   }
 });
 
+// ---- Version skew: an editor must hand back what it cannot represent, unchanged ----
+
+const stored = (id: string, type: string, content: string, props: Record<string, unknown>, parentBlockId: string | null = null): Block =>
+  ({ id, pageId: 'p', parentBlockId, orderKey: 0, type, content, props, updatedAt: 't' }) as unknown as Block;
+const roundTripBlocks = (blocks: Block[]) => {
+  const extras = new Map(blocks.flatMap((b) => { const e = extraProps(b); return e ? [[b.id, e] as const] : []; }));
+  return createDocumentSnapshot((id) => extras.get(id))(blocksToBlockNote(blocks.map((b, i) => ({ ...b, orderKey: (i + 1) * 1000 }))) as NotionBlock[]).blocks;
+};
+
+test('F6 a block type this version does not know comes back with its type, content, props and children unchanged', () => {
+  const future = stored('f1', 'kanban_board', 'Board **title**', { columns: [{ id: 'c1', cards: ['x'] }], icon: 'symbol:planet' });
+  const child = stored('f2', 'paragraph', 'child of the unknown block', {}, 'f1');
+  const out = roundTripBlocks([stored('a', 'paragraph', 'before', {}), future, child]);
+  assert.deepEqual(out.map((b) => [b.id, b.parentBlockId, b.type]), [['a', null, 'paragraph'], ['f1', null, 'kanban_board'], ['f2', 'f1', 'paragraph']]);
+  assert.equal(out[1].content, future.content);
+  assert.deepEqual(out[1].props, future.props);
+});
+
+test('F6 props the editor cannot represent survive an edit of the block (attachment size, toggle state, future fields)', () => {
+  const attachment = stored('att', 'attachment', '', { url: '/api/attachments/abc', fileName: 'a.pdf', caption: '', fileSize: 1234, mimeType: 'application/pdf' });
+  const toggle = stored('tg', 'toggle', 'details', { collapsed: true, textColor: 'red', futureFlag: { nested: [1, 2] } });
+  const [att, tg] = roundTripBlocks([attachment, toggle]);
+  assert.deepEqual(att.props, { url: '/api/attachments/abc', fileName: 'a.pdf', caption: '', attachmentId: 'abc', fileSize: 1234, mimeType: 'application/pdf' });
+  assert.deepEqual(tg.props, { collapsed: true, textColor: 'red', futureFlag: { nested: [1, 2] } });
+  assert.equal(extraProps(stored('p', 'paragraph', 'x', { textColor: 'red' })), undefined, 'handled props are not extras');
+});
+
+test('P37 arbitrary block types and extra props round-trip through the editor model', () => {
+  const type = fc.oneof(
+    fc.constantFrom('paragraph', 'heading_2', 'bullet_list', 'todo', 'toggle', 'quote', 'callout', 'code', 'image', 'attachment', 'subpage', 'divider'),
+    fc.stringMatching(/^[a-z_]{3,10}$/).map((name) => 'future_' + name),
+  );
+  const extra = fc.dictionary(fc.stringMatching(/^x[A-Za-z]{1,6}$/), fc.oneof(fc.string(), fc.integer(), fc.boolean(), fc.array(fc.string(), { maxLength: 2 })), { maxKeys: 3 });
+  fc.assert(fc.property(fc.array(fc.tuple(type, fc.string({ maxLength: 6 }), extra), { minLength: 1, maxLength: 6 }), (items) => {
+    const blocks = items.map(([t, content, props], i) => stored('id' + i, t, t === 'divider' || t === 'image' || t === 'attachment' || t === 'subpage' ? '' : content, { ...props }));
+    const out = roundTripBlocks(blocks);
+    assert.equal(out.length, blocks.length);
+    blocks.forEach((original, i) => {
+      assert.equal(out[i].type, original.type);
+      for (const [key, value] of Object.entries(original.props)) assert.deepEqual((out[i].props as Record<string, unknown>)[key], value, `${original.type}.${key}`);
+      if (original.type.startsWith('future_')) { assert.equal(out[i].content, original.content); assert.deepEqual(out[i].props, original.props); }
+    });
+  }), options);
+});

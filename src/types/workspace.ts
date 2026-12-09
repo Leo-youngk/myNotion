@@ -312,6 +312,8 @@ export interface YoutubeTranscriptLanguage {
 }
 
 export interface YoutubeTranscriptImportResult {
+  source?: 'youtube_captions' | 'apify_captions' | 'gemini_transcription';
+  warning?: string;
   video: YoutubeVideoSummary;
   attachment: MessageAttachment;
   language: YoutubeTranscriptLanguage;
@@ -387,6 +389,8 @@ export interface AttachmentRecord {
 }
 
 export interface BootstrapPayload {
+  /** Changes only when a backup replaces the cloud workspace. */
+  workspaceEpoch?: string;
   user: {
     initial: string;
     name: string;
@@ -548,7 +552,7 @@ export type WorkspaceChange =
   | { seq: number; type: 'project.updated'; entityId: string; project: WorkspaceProject }
   | { seq: number; type: 'preset.updated'; entityId: string; preset: RulePreset }
   | { seq: number; type: 'style.updated'; entityId: string; style: OutputStyle }
-  | { seq: number; type: 'settings.updated'; entityId: string; settings: Pick<BootstrapPayload, 'theme' | 'defaultModelRef' | 'fastModelRef' | 'aiAvatar' | 'globalRules'> }
+  | { seq: number; type: 'settings.updated'; entityId: string; settings: Pick<BootstrapPayload, 'theme' | 'defaultModelRef' | 'fastModelRef' | 'aiAvatar' | 'globalRules' | 'projects' | 'rulePresets' | 'outputStyles'> }
   | { seq: number; type: 'recent.updated'; entityId: string; recent: RecentItem[] }
   | { seq: number; type: 'block.created' | 'block.updated' | 'block.deleted'; entityId: string; pageId: string; revision: number };
 

@@ -15,9 +15,10 @@ import type {
 } from './types/workspace';
 import { api } from './lib/api';
 import { generateUuid } from './lib/uuid';
+import { resetAfterCloudRestore } from './lib/workspaceReset';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
-import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
+import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, persistLocalPageDrafts, replayOfflineQueue, unsyncedDraftKeys } from './lib/offlineSync';
 import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCache';
 import { blocksToMarkdown } from './lib/workspaceLogic';
 import { clearPagePresentations } from './lib/pagePresentation';
@@ -25,6 +26,8 @@ import { applyWorkspaceEvents } from './lib/workspaceEvents';
 import { BUILT_IN_OUTPUT_STYLES, BUILT_IN_RULE_PRESETS, DEFAULT_STYLE_ID } from './lib/workspaceRules';
 import { NOTION_SPRINGS } from './lib/motion';
 import { warmWhenIdle } from './lib/idleWarmup';
+import { loadAiChatPanel, loadNotionEditor, loadSearchView, loadSettingsView, resolvedAiChatPanel } from './lib/shellWarm';
+import { createThrottledWriter } from './lib/shellPersist';
 import { CoalescedTask } from './lib/coalescedTask';
 import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
@@ -55,20 +58,9 @@ import {
 } from './components/MobileOverlayShell';
 import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT, requestBlockNavigation, setRegisteredPages } from './editor/pagesRegistry';
 
-type AiChatPanelComponent = typeof import('./components/AiChatPanel').AiChatPanel;
-let resolvedAiChatPanel: AiChatPanelComponent | null = null;
-let aiChatPanelImport: Promise<{ default: AiChatPanelComponent }> | null = null;
-const loadAiChatPanel = () => {
-  if (!aiChatPanelImport) {
-    aiChatPanelImport = import('./components/AiChatPanel').then((m) => {
-      resolvedAiChatPanel = m.AiChatPanel;
-      return { default: m.AiChatPanel };
-    });
-  }
-  return aiChatPanelImport;
-};
-const loadSearchView = () => import('./components/SearchView');
-const loadSettingsView = () => import('./components/SettingsView');
+// Secondary screens load on demand (and are warmed when the user is quiet or shows intent) to keep cold start light.
+// shellWarm caches the resolved AiChatPanel component so a blank chat mounts synchronously inside
+// flushSync and tapping "万事问 AI" focuses the textarea on the very first tap (including iOS).
 const AiChatPanel = lazyWithReload(loadAiChatPanel);
 const SearchView = lazyWithReload(() => loadSearchView().then((m) => ({ default: m.SearchView })));
 const SettingsView = lazyWithReload(() => loadSettingsView().then((m) => ({ default: m.SettingsView })));
@@ -408,35 +400,56 @@ export default function App() {
   const cursorRef = useRef<number | null>(null);
   const refreshRef = useRef<Promise<boolean> | null>(null);
   const warmedThreadsRef = useRef(false);
+  // The offline copy of the workspace is ~0.8 MB at 2,000 pages: write it at most every 5 s (first write is
+  // immediate), always when the app is backgrounded, and never after logout.
+  const [bootstrapWriter] = useState(() => createThrottledWriter<BootstrapPayload>({
+    write: (value) => offlineStore.setBootstrap(value),
+    intervalMs: 5000,
+    canWrite: () => !needsLoginRef.current,
+  }));
+  useEffect(() => {
+    const flush = () => { if (document.visibilityState === 'hidden') bootstrapWriter.flush(); };
+    const flushNow = () => bootstrapWriter.flush();
+    document.addEventListener('visibilitychange', flush);
+    window.addEventListener('pagehide', flushNow);
+    return () => {
+      document.removeEventListener('visibilitychange', flush);
+      window.removeEventListener('pagehide', flushNow);
+    };
+  }, [bootstrapWriter]);
   const refreshBootstrap = useCallback((): Promise<boolean> => {
     if (refreshRef.current) return refreshRef.current;
-    refreshRef.current = api
-      .getBootstrap()
-      .then((fresh) => {
+    refreshRef.current = api.getBootstrap().then(async (fresh) => {
+      if (needsLoginRef.current) return false;
+      if (dataRef.current && (dataRef.current.workspaceEpoch ?? '0') !== (fresh.workspaceEpoch ?? '0')) {
+        commitStack([]);
+        setSplitPageId(null);
+        setSplitExpanded(false);
+        setActiveProjectId(null);
+        setMainView('chat');
+        setChatSession((previous) => ({ ...previous, threadId: null, projectId: null, scope: WORKSPACE_SCOPE }));
+        await resetAfterCloudRestore();
         if (needsLoginRef.current) return false;
-        if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
-        cursorRef.current = fresh.eventCursor ?? 0;
-        try {
-          localStorage.setItem('mynotion-cache-session', 'active');
-        } catch {
-          /* storage unavailable */
-        }
-        setSessionOpen(true);
-        dataRef.current = fresh;
-        setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
-        applyThemeToDocument(fresh.theme);
-        if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
-        void offlineStore.setBootstrap(fresh);
-        return true;
-      })
-      .catch(() => false)
-      .finally(() => {
-        refreshRef.current = null;
-      });
+        bootstrapWriter.cancel();
+        cursorRef.current = null;
+        notify('已载入恢复后的云端工作区。本地未同步编辑保留在草稿恢复中。');
+      }
+      if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
+      cursorRef.current = fresh.eventCursor ?? 0;
+      try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
+      setSessionOpen(true);
+      dataRef.current = fresh;
+      setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
+      applyThemeToDocument(fresh.theme);
+      if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
+      bootstrapWriter.schedule(fresh);
+      return true;
+    }).catch(() => false).finally(() => { refreshRef.current = null; });
     return refreshRef.current;
-  }, []);
+  }, [bootstrapWriter]);
 
   const endSession = useStableCallback(async () => {
+    bootstrapWriter.cancel();
     clearPagePresentations();
     needsLoginRef.current = true;
     queuedLaunch.current = null;
@@ -457,18 +470,16 @@ export default function App() {
     setSearchQuery('');
     setOpenTrashOnSettings(false);
     setExpandedNoteIds({});
+    // Unsynced edits outlive the session: they are written out, kept through the clean-up and uploaded after sign-in.
+    await persistLocalPageDrafts().catch(() => {});
     clearPageSyncSessions();
     threadCache.clear();
     pageCache.clear();
     try {
-      try {
-        localStorage.removeItem('mynotion-cache-session');
-      } catch {
-        /* storage unavailable */
-      }
-      await offlineStore.clearPrivate();
+      try { localStorage.removeItem('mynotion-cache-session'); } catch { /* storage unavailable */ }
+      await offlineStore.clearPrivate(await unsyncedDraftKeys());
     } catch {
-      notify('本地缓存未能清理，请在 Safari 网站设置中删除本应用数据。');
+      notify('未同步草稿已保留。本地存储暂不可用，已暂停清理，请稍后重新登录。');
     }
   });
 
@@ -495,7 +506,7 @@ export default function App() {
   }, [initialParsed]);
 
   useEffect(() => {
-    if (mainView === 'notes') return warmWhenIdle([() => import('./editor/NotionEditor')]);
+    if (mainView === 'notes') return warmWhenIdle([loadNotionEditor]);
   }, [mainView]);
 
   useEffect(() => {
@@ -663,74 +674,58 @@ export default function App() {
   };
 
   const eventFetch = useRef(new CoalescedTask());
-  const handleWorkspaceMutated = useStableCallback((): Promise<void> =>
-    eventFetch.current.run(async () => {
-      const after = cursorRef.current;
-      if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
-      await api
-        .getWorkspaceEvents(after)
-        .then(async ({ cursor, reset, events }) => {
-          if (cursorRef.current !== after || !dataRef.current) return;
-          if (reset) {
-            cursorRef.current = null;
-            await refreshBootstrap();
-            return;
-          }
-          if (!events.length) return;
-          const fresh = applyWorkspaceEvents(dataRef.current, events, cursor);
-          cursorRef.current = cursor;
-          dataRef.current = fresh;
-          setData(fresh);
-          if (events.some((event) => event.type === 'settings.updated')) {
-            applyThemeToDocument(fresh.theme);
-            if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
-          }
-          void offlineStore.setBootstrap(fresh);
-          const changedPages = new Set<string>();
-          const removedPages = new Set<string>();
-          const removedThreads = new Set<string>();
-          for (const event of events) {
-            if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
-            else if ('page' in event) {
-              changedPages.add(event.entityId);
-              removedPages.delete(event.entityId);
-            }
-            if ('pageId' in event) changedPages.add(event.pageId);
-            if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
-            if (event.type === 'thread.updated' && event.source === 'ai') {
-              window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
-              setChatSession((prev) =>
-                prev.threadId === event.thread.id
-                  ? {
-                      ...prev,
-                      projectId: event.thread.projectId ?? null,
-                      styleId: event.thread.styleId ?? prev.styleId,
-                    }
-                  : prev
-              );
-            }
-          }
-          for (const id of removedPages) {
-            pageCache.remove(id);
-            getPageSync(id).receiveMissing();
-          }
-          if (splitPageId && removedPages.has(splitPageId)) {
-            setSplitPageId(null);
-            setSplitExpanded(false);
-          }
-          for (const id of removedThreads) threadCache.remove(id);
-          removeEntriesWhere((route) => route.kind === 'page' && removedPages.has(route.pageId));
-          for (const id of changedPages) {
-            if (!removedPages.has(id)) {
-              pageCache.invalidate(id);
-              window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
-            }
-          }
-          window.dispatchEvent(new Event('mynotion:workspace-index'));
-        })
-        .catch(() => {});
-    })
-  );
+  const handleWorkspaceMutated = useStableCallback((): Promise<void> => eventFetch.current.run(async () => {
+    const after = cursorRef.current;
+    if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
+    await api.getWorkspaceEvents(after).then(async ({ cursor, reset, events, workspaceEpoch }) => {
+      if (cursorRef.current !== after || !dataRef.current) return;
+      if (reset || (workspaceEpoch ?? '0') !== (dataRef.current.workspaceEpoch ?? '0')) {
+        cursorRef.current = null;
+        await refreshBootstrap();
+        return;
+      }
+      if (!events.length) return;
+      const fresh = applyWorkspaceEvents(dataRef.current, events, cursor);
+      cursorRef.current = cursor;
+      dataRef.current = fresh;
+      setData(fresh);
+      if (events.some((event) => event.type === 'settings.updated')) {
+        applyThemeToDocument(fresh.theme);
+        if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
+      }
+      bootstrapWriter.schedule(fresh);
+      const changedPages = new Set<string>();
+      const removedPages = new Set<string>();
+      const removedThreads = new Set<string>();
+      for (const event of events) {
+        if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
+        else if ('page' in event) { changedPages.add(event.entityId); removedPages.delete(event.entityId); }
+        if ('pageId' in event) changedPages.add(event.pageId);
+        if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
+        if (event.type === 'thread.updated' && event.source === 'ai') {
+          window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
+          setChatSession((previous) => previous.threadId === event.thread.id
+            ? { ...previous, projectId: event.thread.projectId ?? null, styleId: event.thread.styleId ?? previous.styleId }
+            : previous);
+        }
+      }
+      for (const id of removedPages) {
+        pageCache.remove(id);
+        getPageSync(id).receiveMissing();
+      }
+      if (splitPageId && removedPages.has(splitPageId)) {
+        setSplitPageId(null);
+        setSplitExpanded(false);
+      }
+      for (const id of removedThreads) threadCache.remove(id);
+      removeEntriesWhere((route) => route.kind === 'page' && removedPages.has(route.pageId));
+      for (const id of changedPages) if (!removedPages.has(id)) {
+        pageCache.invalidate(id);
+        window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
+      }
+      window.dispatchEvent(new Event('mynotion:workspace-index'));
+    }).catch(() => {});
+  }));
 
   const workspaceReady = Boolean(data);
   const hasActiveThreads = Boolean(data?.threads.some((thread) => thread.state === 'streaming'));
@@ -1467,6 +1462,7 @@ export default function App() {
         openTrash={openTrashOnSettings}
         onTrashHandled={() => setOpenTrashOnSettings(false)}
         onLogout={async () => {
+          await Promise.race([replayOfflineQueue().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 4000))]);
           await api.logout();
           await endSession();
         }}

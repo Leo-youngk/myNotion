@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDown,
@@ -35,6 +35,8 @@ interface MobileEditorToolbarProps {
   onOpenAi: (initialPrompt?: string) => void;
   onCreateSubpage: () => void;
   onDismissKeyboard: () => void;
+  /** Height of the bar while it is mounted (0 when it goes away), so the editor can keep the caret above it. */
+  onHeightChange?: (height: number) => void;
 }
 
 type TrayMode = 'none' | 'insert' | 'style';
@@ -49,8 +51,25 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   onOpenAi,
   onCreateSubpage,
   onDismissKeyboard,
+  onHeightChange,
 }) => {
   const [tray, setTray] = useState<TrayMode>('none');
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const heightReporter = useRef(onHeightChange);
+  heightReporter.current = onHeightChange;
+
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    if (!bar) return;
+    const report = () => heightReporter.current?.(bar.getBoundingClientRect().height);
+    report();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(report);
+    observer?.observe(bar);
+    return () => {
+      observer?.disconnect();
+      heightReporter.current?.(0);
+    };
+  }, []);
   const [hasSelection, setHasSelection] = useState(false);
 
   useEffect(() => {
@@ -128,6 +147,8 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
   const rootTarget = portalContainer || (typeof document !== 'undefined' ? document.getElementById('root') || document.body : null);
   const bar = (
     <div
+      ref={barRef}
+      data-mobile-editor-toolbar=""
       data-glass-skip=""
       className="absolute inset-x-0 bottom-0 z-[150] bg-[#F7F7F5]/96 dark:bg-[#232321]/96 backdrop-blur-md border-t border-black/[0.08] dark:border-white/[0.09] shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
       style={{ paddingBottom: 'max(0px, calc(var(--safe-bottom) - 18px))' }}

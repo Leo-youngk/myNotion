@@ -496,7 +496,13 @@ function toBn(block: Block, children: NotionPartialBlock[]): NotionPartialBlock 
       } as NotionPartialBlock;
     case 'divider':
       return { ...base, type: 'divider' } as NotionPartialBlock;
+    case 'paragraph':
+      return { ...base, type: 'paragraph', props: colorProps(p), content: text() } as NotionPartialBlock;
     default:
+      // A type this version does not know (added by a newer one) must come back exactly as it was.
+      if (typeof block.type === 'string' && block.type) {
+        return { ...base, type: 'unsupported', props: { raw: JSON.stringify({ type: block.type, content: block.content, props: block.props }) } } as NotionPartialBlock;
+      }
       return { ...base, type: 'paragraph', props: colorProps(p), content: text() } as NotionPartialBlock;
   }
 }
@@ -623,6 +629,15 @@ function fromBn(bn: NotionBlock): { type: BlockType; content: string; props: Blo
       };
     case 'divider':
       return { type: 'divider', content: '', props: {} };
+    case 'unsupported': {
+      try {
+        const original = JSON.parse(String(b.props.raw || '')) as { type?: unknown; content?: unknown; props?: unknown };
+        if (typeof original.type === 'string' && original.type) {
+          return { type: original.type as BlockType, content: original.content as string, props: (original.props ?? {}) as BlockProps };
+        }
+      } catch { /* fall through: unreadable placeholder */ }
+      return { type: 'paragraph', content: '', props: {} };
+    }
     default:
       return { type: 'paragraph', ...textProps(b, b.content) };
   }
@@ -646,9 +661,38 @@ export function blockNoteToBlocks(doc: NotionBlock[]): WorkspaceBlockInput[] {
   return out;
 }
 
-/** BlockNote caches immutable blocks by ProseMirror node. Reuse unchanged conversions per editor. */
-export function createDocumentSnapshot() {
-  const cache = new WeakMap<NotionBlock, { parentId: string | null; block: WorkspaceBlockInput; encoded: string }>();
+const TEXT_KEYS = ['textColor', 'backgroundColor', 'align', 'rich', 'richSrc'];
+const IMAGE_KEYS = ['backgroundColor', 'align', 'url', 'caption', 'fileName', 'previewWidth', 'attachmentId'];
+/** Props the editor reads and writes for each block type. Any other prop belongs to someone else and must survive an edit. */
+const HANDLED_PROPS: Record<string, readonly string[]> = {
+  paragraph: TEXT_KEYS, bullet_list: TEXT_KEYS, numbered_list: TEXT_KEYS,
+  quote: TEXT_KEYS.filter((key) => key !== 'align'),
+  toggle: [...TEXT_KEYS, 'details'], todo: [...TEXT_KEYS, 'checked'],
+  heading_1: [...TEXT_KEYS, 'isToggleable'], heading_2: [...TEXT_KEYS, 'isToggleable'], heading_3: [...TEXT_KEYS, 'isToggleable'],
+  callout: ['icon', 'textColor', 'backgroundColor', 'rich', 'richSrc'],
+  code: ['language'], table: ['rows'], image: IMAGE_KEYS, attachment: ['url', 'fileName', 'caption', 'attachmentId'],
+  subpage: ['targetPageId'], divider: [],
+};
+
+export interface ExtraProps {
+  type: string;
+  props: Record<string, unknown>;
+}
+
+/** Props of a block that this editor does not understand (for example `fileSize` of an attachment or fields of a newer version). */
+export function extraProps(block: Pick<Block, 'type' | 'props'>): ExtraProps | undefined {
+  const handled = HANDLED_PROPS[block.type];
+  if (!handled || !block.props || typeof block.props !== 'object') return undefined;
+  const extra = Object.fromEntries(Object.entries(block.props).filter(([key, value]) => value !== undefined && !handled.includes(key)));
+  return Object.keys(extra).length ? { type: block.type, props: extra } : undefined;
+}
+
+/**
+ * BlockNote caches immutable blocks by ProseMirror node. Reuse unchanged conversions per editor.
+ * `extrasOf` supplies the props the editor cannot represent, so that they are written back untouched.
+ */
+export function createDocumentSnapshot(extrasOf?: (id: string) => ExtraProps | undefined) {
+  const cache = new WeakMap<NotionBlock, { parentId: string | null; extras: ExtraProps | undefined; block: WorkspaceBlockInput; encoded: string }>();
   let previous: { blocks: WorkspaceBlockInput[]; fingerprint: string } | undefined;
   let previousEncoded: string[] = [];
   return (doc: NotionBlock[]) => {
@@ -657,9 +701,11 @@ export function createDocumentSnapshot() {
     const walk = (list: NotionBlock[], parentId: string | null) => {
       for (const bn of list) {
         let hit = cache.get(bn);
-        if (!hit || hit.parentId !== parentId) {
-          const block = { id: bn.id, parentBlockId: parentId, ...fromBn(bn) };
-          hit = { parentId, block, encoded: JSON.stringify([block.id, parentId, block.type, block.content, block.props]) };
+        const extras = extrasOf?.(bn.id);
+        if (!hit || hit.parentId !== parentId || hit.extras !== extras) {
+          const converted = fromBn(bn);
+          const block = { id: bn.id, parentBlockId: parentId, ...converted, ...(extras && extras.type === converted.type ? { props: { ...extras.props, ...converted.props } } : {}) };
+          hit = { parentId, extras, block, encoded: JSON.stringify([block.id, parentId, block.type, block.content, block.props]) };
           cache.set(bn, hit);
         }
         blocks.push(hit.block);

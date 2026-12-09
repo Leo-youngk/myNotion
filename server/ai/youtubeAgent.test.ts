@@ -11,6 +11,7 @@ import {
 } from './agentProfiles';
 import { executeWorkspaceTool, getToolSchemasForAllowed, workspaceTools } from './tools';
 import { WorkspaceStore } from '../db/store';
+import { storeFromDatabase } from '../db/testing';
 import { createSeedDatabase } from '../db/seed';
 import { AttachmentService } from '../files/attachments';
 import { createApiApp, type BlobStorage } from '../app';
@@ -219,7 +220,7 @@ test('WorkspaceStore migration does not duplicate 深度解读 when user already
       createdAt: '2026-12-01T00:00:00Z',
     },
   ];
-  const store = new WorkspaceStore({ load: () => db, save: () => {} });
+  const store = storeFromDatabase(db);
   const agents = store.listAgents();
   assert.equal(agents.filter((a) => /深度解读/.test(a.name)).length, 1);
   assert.equal(isYoutubeEnabledForAgent(agents.find((a) => a.id === 'agent-my-deep-read')), true);

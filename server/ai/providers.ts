@@ -25,7 +25,7 @@ import { getCompactSchemasForAllowed } from './tools';
 import { COMPACT_TOOLS } from './highLevelTools';
 import { enrichUsageWithCost } from './telemetry';
 import { CACHEABLE_READ_TOOLS, PARALLEL_READ_LIMIT, ToolReadCache, ToolResultReferences, canonicalArguments, type ToolEfficiencyMetrics } from './toolEfficiency';
-import { buildToolOutcomeReply } from './toolOutcomes';
+import { buildToolOutcomeReply, requestHasFollowUpSteps } from './toolOutcomes';
 import { estimateRequestTokens, estimateTextTokens, type AiRequestBudget } from './contextBudget';
 import {
   executeWorkspaceTool,
@@ -216,6 +216,27 @@ const PROVIDERS: ProviderDef[] = [
 ];
 
 export type ProviderOverrides = Record<string, ProviderSetup>;
+
+const normalizedBase = (url: string | undefined) => (url || '').trim().replace(/\/+$/, '').toLowerCase();
+
+/** The base URL the server itself would use for a provider when the user saved no override (env or built-in default). */
+export function providerDefaultBase(providerId: string): string {
+  return getProviderDef(providerId)?.baseUrl() ?? '';
+}
+
+/**
+ * Which key may be sent to which host. A key is only ever paired with the endpoint it belongs to:
+ * - a key the user saved in Settings belongs to the endpoint saved in the same entry (ProviderSettings drops it when the endpoint changes);
+ * - the server's environment key belongs to the environment/default base URL and is never sent to a user-saved override that points elsewhere,
+ *   because anyone able to edit provider settings could otherwise read it by pointing the endpoint at a host they control.
+ */
+function resolveCredentials(def: ProviderDef, setup?: ProviderSetup): { key: string | undefined; endpoint: string } {
+  const defaultBase = def.baseUrl();
+  const endpoint = setup?.endpoint || defaultBase;
+  const envKeyAllowed = !setup?.endpoint || normalizedBase(setup.endpoint) === normalizedBase(defaultBase);
+  return { key: setup?.apiKey || (envKeyAllowed ? def.apiKey() : undefined), endpoint };
+}
+
 let metadataSignature = '';
 let cachedMetadata: ProviderMetadata[] = [];
 const discoveryCache = new Map<string, { expires: number; promise: Promise<string[]> }>();
@@ -227,11 +248,11 @@ export function getProvidersMetadata(overrides: ProviderOverrides = {}): Provide
   if (signature === metadataSignature) return cachedMetadata;
   const metadata = PROVIDERS.map((provider) => {
     const setup = overrides[provider.id];
-    const endpoint = setup?.endpoint || provider.baseUrl();
+    const { key, endpoint } = resolveCredentials(provider, setup);
     const names = setup?.models?.length ? setup.models : provider.models();
     return {
       id: provider.id, name: provider.name, protocol: provider.protocol,
-      configured: Boolean((setup?.apiKey || provider.apiKey()) && endpoint),
+      configured: Boolean(key && endpoint),
       baseUrlDisplay: endpoint || '未配置服务端网关地址',
       envVarHint: provider.envVarHint,
       models: names.map((modelName): ModelOption => {
@@ -297,11 +318,11 @@ function endpoint(modelRef: string, overrides: ProviderOverrides = {}, effort?: 
     if (!supportsReasoningEffort(resolved.modelName, def.protocol, effort)) throw new Error('当前模型不支持所选思考强度');
     setup.reasoning = effort;
   }
-  const key = setup?.apiKey || def.apiKey();
-  if (!key) throw new Error('「' + def.name + '」还没填 API Key');
-  const config = validateSafeExternalUrl(setup?.endpoint || def.baseUrl());
+  const credentials = resolveCredentials(def, setup);
+  if (!credentials.key) throw new Error('「' + def.name + '」还没填 API Key' + (def.apiKey() && setup?.endpoint ? '（已修改网关地址，服务器环境中的密钥不会发送到自定义地址，请为该地址重新填写 API Key）' : ''));
+  const config = validateSafeExternalUrl(credentials.endpoint);
   if (!config.ok || !config.normalized) throw new Error('当前模型网关地址无效');
-  return { def, model: resolved.modelName.replace(/^models\//, ''), base: config.normalized, key, setup };
+  return { def, model: resolved.modelName.replace(/^models\//, ''), base: config.normalized, key: credentials.key, setup };
 }
 
 export function assertModelReady(modelRef: string, overrides?: ProviderOverrides) { endpoint(modelRef, overrides); }
@@ -321,14 +342,72 @@ function headers(ep: Endpoint, sessionId: string | undefined, isStream: boolean)
 const anthropicPath = (base: string, path: string) => (base.endsWith('/v1') ? base : base + '/v1') + path;
 const geminiPath = (base: string, path: string) => (/\/v1(?:beta)?$/.test(base) ? base : base + '/v1beta') + path;
 
+/**
+ * Thinking policy for calls the user is waiting on (inline rewrite/continue pass `fast: true`; connectivity probes pass `minimalThinking`).
+ * - The user HAS chosen an effort (Settings or the effort selector, i.e. a saved `low`..`max`): it is honoured on every call, and the
+ *   output ceiling is lifted by `outputCeiling` so hidden reasoning cannot eat the whole cap.
+ * - The user has NOT chosen one (unset / 'auto'): a fast call must behave exactly as it did before effort levels existed, i.e. stay fast.
+ *   Gemini gets `thinkingLevel: LOW` (or the equivalent 1024-token budget on 2.5), and OpenCode Go DeepSeek / GLM / Kimi get
+ *   `thinking: disabled`. Without this the provider default (thinking on, effort high) runs under the 4096-token inline cap, and on
+ *   Gemini that cap covers thinking + answer together, so a long rewrite ends in MAX_TOKENS and the whole job fails.
+ * - A probe (`minimalThinking`) always asks for the cheapest thinking on Gemini, whatever is saved, because its output is thrown away.
+ */
+function userChoseEffort(ep: Endpoint): boolean {
+  const effort: string = ep.setup?.reasoning ?? '';
+  return effort !== '' && effort !== 'auto';
+}
+function wantsLowThinking(ep: Endpoint, opts: { fast?: boolean; minimalThinking?: boolean }): boolean {
+  return Boolean(opts.minimalThinking) || (Boolean(opts.fast) && !userChoseEffort(ep));
+}
+/** OpenCode Go's DeepSeek / GLM / Kimi models can switch thinking off (Kimi K3 cannot); only done when the user chose no effort. */
+function disablesThinking(ep: Endpoint, opts: { fast?: boolean; minimalThinking?: boolean }): boolean {
+  return (Boolean(opts.minimalThinking) || Boolean(opts.fast)) && !userChoseEffort(ep) && !/kimi.*k3/i.test(ep.model)
+    && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go';
+}
+
 // Gemini 3+ uses levels; sending these to older models is an INVALID_ARGUMENT error.
-function geminiThinking(ep: Endpoint, fast = false): { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } } {
-  const level = fast ? 'low' : ep.setup?.reasoning;
+// `low` (see wantsLowThinking) only ever replaces an unset effort or a probe's; a chosen effort is always sent as chosen.
+function geminiThinking(ep: Endpoint, low = false): { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } } {
+  const level = low ? 'low' : ep.setup?.reasoning;
   return reasoningParameters(ep.model, ep.def.protocol, level);
 }
 
+/**
+ * Output ceilings must leave room for hidden reasoning (it counts against max_tokens on DeepSeek, OpenAI and Gemini, and against
+ * max_tokens on Anthropic). Raising a ceiling costs nothing unless it is used, so a caller cap sized for non-thinking models
+ * (inline 4096, summaries 8192) is lifted to this floor whenever reasoning is active. A cap the user saved in Settings is respected.
+ */
+const THINKING_OUTPUT_FLOOR = 16_384;
+/** A latest message at least this large (attachments, transcripts) is worth a cache breakpoint even on the first request. */
+const LARGE_LATEST_MESSAGE_TOKENS = 4_000;
+function thinkingIsActive(ep: Endpoint): boolean {
+  return Object.keys(reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning)).length > 0 || requiresReasoningContent(ep);
+}
+function outputCeiling(ep: Endpoint, requested: number | undefined, thinkingOff = false): number | undefined {
+  if (requested === undefined) return ep.setup?.maxOutput;
+  return !thinkingOff && thinkingIsActive(ep) ? Math.max(requested, Math.min(THINKING_OUTPUT_FLOOR, ep.setup?.maxOutput ?? THINKING_OUTPUT_FLOOR)) : requested;
+}
+
+/**
+ * DeepSeek V4 family: thinking is on by default and `reasoning_content` must be sent back on EVERY earlier assistant message of a
+ * request that carries `tools`, otherwise the API answers HTTP 400.
+ * - DeepSeek docs, "Thinking Mode > Tool Calls": https://api-docs.deepseek.com/guides/thinking_mode
+ * - Vercel AI SDK, packages/deepseek/src/chat/convert-to-deepseek-chat-messages.ts (isDeepSeekV4Model): "V4 demands the field on every
+ *   assistant turn", so it back-fills an empty string when no reasoning was stored; legacy aliases (deepseek-chat / deepseek-reasoner,
+ *   V3.x, R1) must not receive it.
+ * OpenRouter normalises reasoning itself (reasoning_details), so it is excluded.
+ * `deepseek-flash` (V4.1 Flash, the name DeepSeek's pricing page now documents) and `deepseek-v4-pro` are real thinking-by-default models, so they keep the
+ * back-fill: dropping it would turn the second turn of a tools conversation into HTTP 400. The effort selector (src/lib/modelReasoning.ts, `/deepseek.*v4/`)
+ * must recognise the same ids; until it does, those models run at the provider's default effort (see the todo test in r3Fixes.test.ts).
+ */
+const DEEPSEEK_V4_ID = /(?:^|[\/_-])deepseek[-_]?(?:v(?:[4-9]|[1-9]\d)|flash|pro)(?![a-z])/i;
+export function isDeepSeekV4ModelId(model: string): boolean { return DEEPSEEK_V4_ID.test(model); }
+function requiresReasoningContent(ep: Pick<Endpoint, 'def' | 'model'>): boolean {
+  return ep.def.protocol === 'openai_compatible' && ep.def.id !== 'openrouter' && isDeepSeekV4ModelId(ep.model);
+}
+
 async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSignal, sessionId?: string, trace?: ProviderRequestTrace, onHeaders?: () => void, budget?: AiRequestBudget): Promise<Response> {
-  if (body !== undefined) budget?.reserve(body);
+  const reserved = body !== undefined ? budget?.reserve(body) : undefined;
   const controller = new AbortController();
   const linked = AbortSignal.any([signal, controller.signal]);
   try {
@@ -341,6 +420,9 @@ async function connect(ep: Endpoint, url: string, body: unknown, signal: AbortSi
     trace?.headers(response.status);
     if (!response.ok) {
       if (trace) trace.stage = 'http_error';
+      // A request the provider rejected as invalid (400, 401, 403, 404, 422) was never processed or billed, so it does not count against the
+      // run budget. This matters for the stream_options fallback: its rejected first attempt and the accepted second one are one request.
+      if (reserved && response.status >= 400 && response.status < 500 && response.status !== 429) budget?.release(reserved);
       const detail = await readUpstreamError(response, signal);
       const retry = response.headers.get('Retry-After');
       const retryAfter = retry ? (/^\d+(?:\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : undefined;
@@ -426,13 +508,23 @@ export async function diagnoseGemini(modelRef: string, overrides: ProviderOverri
     totalMs: Date.now() - trace.started, failureStage: ok ? null : trace.stage, code: code ?? null, category: category ?? null, upstreamStatus: upstreamStatus ?? null, finishReason: stop || null, outputChars };
 }
 
+/** Classifies transport failures for diagnostics. A missing response does not prove a generation was never accepted. */
+export function failedBeforeResponseHeaders(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  return error instanceof Error && !(error instanceof ProviderStreamError) && !('status' in error) && error.name !== 'AbortError' && error.name !== 'TimeoutError'
+    && /network connection lost|socket hang up|other side closed|connection (?:was )?(?:reset|closed)/i.test(error.message);
+}
+
 async function retryConnect(request: () => Promise<Response>, signal: AbortSignal, retries: number): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
     try { return await request(); }
     catch (error) {
       const { status, retryAfter } = error as { status?: number; retryAfter?: number };
       const delay = retryAfter === undefined || !Number.isFinite(retryAfter) ? (500 + Math.random() * 200) * 2 ** attempt : Math.max(0, retryAfter);
-      const transient = status === 429 || (status !== undefined && status >= 500) || error instanceof TypeError;
+      // A 5xx or a lost response may follow an accepted, billable generation. Never submit that POST again blindly.
+      // A 429 explicitly rejected the request and may be retried with the provider's backoff.
+      const code = (error as { cause?: { code?: string } }).cause?.code;
+      const transient = status === 429 || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code ?? '');
       if (signal.aborted || !transient || attempt >= retries || delay > 45_000) throw error;
       await requestWithTimeout(new Promise<void>((resolve) => setTimeout(resolve, delay)), signal, delay + 1000, '等待重试超时');
     }
@@ -474,7 +566,7 @@ export async function testProviderConnection(providerId: string, overrides: Prov
     await streamCompletion({
       modelRef: selected, overrides, system: 'Reply with OK.',
       messages: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(protocol === 'gemini' ? GEMINI_FIRST_RESPONSE_MS + 5000 : 35_000),
-      maxTokens: protocol === 'gemini' ? 2048 : 512, onDelta: () => {}, fast: true,
+      maxTokens: protocol === 'gemini' ? 2048 : 512, onDelta: () => {}, minimalThinking: true,
     });
     return { ok: true, protocol, latencyMs: Date.now() - start, message: '已收到所选模型的完整流式回复', detectedModels };
   } catch (error) {
@@ -507,7 +599,7 @@ export async function quickTestProvider(providerId: string, overrides: ProviderO
     }
     const send = protocol(ep, {
       system: 'Reply with OK.', history: [{ role: 'user', content: 'OK?' }], signal: AbortSignal.timeout(timeoutMs),
-      maxTokens: 32, fast: true, tools: false, onDelta: () => {},
+      maxTokens: 32, minimalThinking: true, tools: false, onDelta: () => {},
     });
     // Any complete streamed answer proves the key, endpoint and model work; the text itself doesn't matter.
     await send(0);
@@ -533,7 +625,10 @@ export interface StreamCompletionParams {
   system: string;
   messages: ModelMessage[];
   signal: AbortSignal;
+  /** User-facing fast path (inline rewrite/continue). Without a chosen effort it keeps thinking low/off; a chosen effort is honoured. See wantsLowThinking. */
   fast?: boolean;
+  /** Connectivity probes only (output discarded): ask for the cheapest reasoning. Never set for anything the user reads. */
+  minimalThinking?: boolean;
   sessionId?: string;
   onDelta: (chunk: string) => void;
   maxTokens?: number;
@@ -607,6 +702,7 @@ interface ProtocolOptions {
   maxTokens?: number;
   temperature?: number;
   fast?: boolean;
+  minimalThinking?: boolean;
   tools: boolean;
   allowedTools?: ReadonlySet<string> | null;
   onDelta: (text: string) => void;
@@ -618,6 +714,8 @@ interface ProtocolOptions {
 }
 
 const THINKING_BEAT_MS = 1_500;
+/** Upper bound on model rounds that continue a request after a confirmation card (each new card gets at most one). */
+const MAX_CARD_RESUMES = 4;
 
 /** Throttles reasoning-token callbacks into a ~1.5 s heartbeat carrying elapsed time. */
 function thinkingBeat(opts: Pick<ProtocolOptions, 'onThinking'>, startedAt: number) {
@@ -721,6 +819,11 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
   const finalUsage = () => enrichUsageWithCost(params.modelRef, { ...usage, modelCalls: efficiency.modelRequests, toolCalls: calls,
     callsAvoided: receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length) ? 1 : 0, usageSource: usage?.usageSource || (usage?.inputTokens === undefined ? 'estimated' : 'provider') });
   const interactiveSignatures = new Set<string>();
+  // After a confirmation card, a request that has further steps keeps going: the steps that do not depend on the card still have to happen.
+  // Every new card resumes the run again (one model round per card at most), up to MAX_CARD_RESUMES, so a request such as
+  // "delete A, then delete B, then create C" does not stop at B's card and silently drop C.
+  let cardResumes = 0;
+  let cardsSeen = 0;
   for (let round = 0; round < budget; round++) {
     params.signal.throwIfAborted();
     announced = 0;
@@ -746,6 +849,11 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       );
       if (!fullText.trim() && !hasInteractiveOrActionCard) {
         throw new ProviderStreamError('模型返回了空白的最终回复', Boolean(fullText));
+      }
+      // A resumed run ends with the model's own summary; the factual list of what still waits for a tap always follows it.
+      if (cardResumes > 0) {
+        const waiting = buildToolOutcomeReply(receipts.filter((receipt) => receipt.status === 'pending_confirmation'));
+        if (waiting) { const suffix = '\n\n' + waiting; fullText += suffix; params.callbacks.onDelta(suffix); }
       }
       return { fullText: fullText.trimEnd(), receipts, usage: finalUsage(), efficiency };
     }
@@ -787,7 +895,11 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       const batch = await Promise.all(result.calls.slice(index, end).map((call, offset) => execute(call, index + offset)));
       // Publish in provider order so IDs, receipts and all three wire protocols stay aligned.
       for (const item of batch) {
-        if (!item) continue;
+        if (!item) {
+          // A repeated card call gets an answer too: every tool call needs its result when the loop continues.
+          results.push({ ok: false, status: 'pending_confirmation', message: '该操作已向用户展示确认卡片，未重复发起。' });
+          continue;
+        }
         const { call, output } = item;
         receipts.push(output.receipt);
         params.callbacks.onToolResult(output.receipt);
@@ -801,12 +913,22 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       index = end;
     }
     // The card itself is the response: no second model round to ask the same question again.
-    if (receipts.some(r => r.status === 'pending_confirmation' || r.choices?.options.length)) {
+    // Exception: a confirmation (not a choice question) inside a request that has more steps. Those steps do not depend on the answer.
+    const cards = receipts.filter(r => r.status === 'pending_confirmation' || r.choices?.options.length).length;
+    const newCard = cards > cardsSeen;
+    const waitingForChoice = receipts.some(r => r.choices?.options.length);
+    const hasMoreSteps = newCard && !waitingForChoice && requestHasFollowUpSteps(params.userInstruction);
+    const resume = hasMoreSteps && cardResumes < MAX_CARD_RESUMES;
+    if (resume) { cardResumes++; cardsSeen = cards; }
+    if (newCard && !resume) {
       const outcome = buildToolOutcomeReply(receipts);
-      if (outcome) {
-        const suffix = (fullText.trim() ? '\n\n' : '') + outcome;
-        fullText += suffix;
-        params.callbacks.onDelta(suffix);
+      // Out of resumes with steps possibly left: say so instead of ending as if the request were complete.
+      const unfinished = hasMoreSteps ? '本次请求里可能还有后续步骤未执行；确认上面的操作后，回复「继续」即可接着完成。' : '';
+      const suffix = [outcome, unfinished].filter(Boolean).join('\n\n');
+      if (suffix) {
+        const text = (fullText.trim() ? '\n\n' : '') + suffix;
+        fullText += text;
+        params.callbacks.onDelta(text);
       }
       return { fullText: fullText.trimEnd(), receipts, usage: finalUsage(), efficiency };
     }
@@ -815,17 +937,25 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
   throw new ProviderStreamError('工具轮次预算用完，已记录执行进度，可继续任务', true);
 }
 
+interface OpenAiToolFragment {
+  index: number; id?: string; function?: { name?: string; arguments?: string };
+  /** Gemini via Google's OpenAI-compatible endpoint: `{ google: { thought_signature } }`, required on the next request. */
+  extra_content?: Json;
+}
 interface OpenAiEvent {
   error?: { message?: string };
   choices?: Array<{
     finish_reason?: string | null;
-    delta?: { content?: string; reasoning_content?: string; tool_calls?: Array<{
-      index: number; id?: string; function?: { name?: string; arguments?: string };
-    }> };
+    delta?: { content?: string; reasoning_content?: string; reasoning_details?: Json[]; tool_calls?: OpenAiToolFragment[] };
   }>;
-  usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number }; prompt_cache_hit_tokens?: number };
-}
-interface GeminiPart {
+  usage?: {
+    prompt_tokens?: number; completion_tokens?: number; prompt_cache_hit_tokens?: number;
+    /** Moonshot reports cache reads at the top level instead of in prompt_tokens_details. */
+    cached_tokens?: number;
+    prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
+  } | null;
+}interface GeminiPart {
   text?: string; thought?: boolean; thoughtSignature?: string;
   functionCall?: { id?: string; name: string; args?: Json };
 }
@@ -854,34 +984,66 @@ function protocol(ep: Endpoint, opts: ProtocolOptions): (round: number) => Promi
   return openAiProtocol(ep, opts);
 }
 
+/** Gateways that answered HTTP 400 to `stream_options` (older OpenAI-compatible servers); remembered per base URL for this process. */
+const streamUsageRejected = new Set<string>();
+/** `reasoning_details` arrive as indexed fragments (OpenRouter); fragments of one entry are concatenated, other fields keep the latest value. */
+function mergeReasoningDetails(into: Json[], fragments: Json[]) {
+  for (const fragment of fragments) {
+    const existing = into.find((entry) => entry.type === fragment.type && entry.index === fragment.index);
+    if (!existing) { into.push({ ...fragment }); continue; }
+    for (const [key, value] of Object.entries(fragment)) {
+      existing[key] = typeof value === 'string' && typeof existing[key] === 'string' && (key === 'text' || key === 'summary' || key === 'data') ? existing[key] + value : value;
+    }
+  }
+}
+
 function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
+  // DeepSeek V4: every earlier assistant message of a tools request must carry reasoning_content (see requiresReasoningContent).
+  const backfillReasoning = requiresReasoningContent(ep);
   const messages: Json[] = [{ role: 'system', content: opts.system }, ...opts.history.map((message) => ({
     role: message.role,
     content: message.images?.length ? [
       { type: 'text', text: message.content },
       ...message.images.map(({ mimeType, base64 }) => ({ type: 'image_url', image_url: { url: 'data:' + mimeType + ';base64,' + base64 } })),
     ] : message.content,
+    ...(backfillReasoning && opts.tools && message.role === 'assistant' ? { reasoning_content: '' } : {}),
   }))];
   const schemas = opts.tools ? (opts.useCompactTools ? getCompactSchemasForAllowed(opts.allowedTools) : getToolSchemasForAllowed(opts.allowedTools)) : null;
   return async (round: number): Promise<Round> => {
-    const max = opts.maxTokens ?? ep.setup?.maxOutput;
-    const body: Json = {
+    const thinkingOff = disablesThinking(ep, opts);
+    const max = outputCeiling(ep, opts.maxTokens ?? ep.setup?.maxOutput, thinkingOff);
+    const bodyFor = (includeUsage: boolean): Json => ({
       model: ep.model, messages, stream: true,
       ...(max ? { [ep.def.protocol === 'openai' ? 'max_completion_tokens' : 'max_tokens']: max } : {}),
       ...(opts.temperature !== undefined && !reasoningProfile(ep.model, ep.def.protocol).mode ? { temperature: opts.temperature } : {}),
       ...(schemas?.openai.length ? { tools: schemas.openai } : {}),
-      ...(ep.def.id === 'openai' || ep.def.id === 'openrouter' ? { stream_options: { include_usage: true } } : {}),
+      // Without it, gateways other than OpenAI/OpenRouter/DeepSeek return no usage: cache hits become invisible and the cost fuse runs on estimates.
+      ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
       ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
-      ...(opts.fast && !ep.setup?.reasoning && !/kimi.*k3/i.test(ep.model) && /deepseek|glm|kimi/i.test(ep.model) && ep.def.id === 'opencode_go' ? { thinking: { type: 'disabled' } } : {}),
-    };
+      ...(thinkingOff ? { thinking: { type: 'disabled' } } : {}),
+    });
     const roundStartedAt = Date.now();
-    const response = await retryConnect(() => {
+    const open = (includeUsage: boolean) => retryConnect(() => {
       opts.onProgress?.('connecting', round + 1);
-      return connect(ep, ep.base + '/chat/completions', body, opts.signal, opts.sessionId, undefined, () => opts.onProgress?.('waiting', round + 1), opts.budget);
+      return connect(ep, ep.base + '/chat/completions', bodyFor(includeUsage), opts.signal, opts.sessionId, undefined, () => opts.onProgress?.('waiting', round + 1), opts.budget);
     }, opts.signal, 2);
+    let response: Response;
+    if (streamUsageRejected.has(ep.base)) response = await open(false);
+    else {
+      try { response = await open(true); }
+      catch (error) {
+        // A 400 is never billed, so retrying once without stream_options is free. It is remembered only when the retry is accepted:
+        // an unrelated 400 (bad tool schema, oversized prompt) must not switch usage reporting off for this gateway.
+        if ((error as { status?: number }).status !== 400 || opts.signal.aborted) throw error;
+        response = await open(false);
+        streamUsageRejected.add(ep.base);
+      }
+    }
+    const body = bodyFor(!streamUsageRejected.has(ep.base));
     const beat = thinkingBeat(opts, roundStartedAt);
-    const calls = new Map<number, { id: string; name: string; raw: string; announced?: boolean }>();
+    const calls = new Map<number, { id: string; name: string; raw: string; announced?: boolean; extra?: Json }>();
     const idToIdx = new Map<string, number>();
+    const reasoningDetails: Json[] = [];
     let text = '', reasoning = '', stop = '', done = false;
     let usage: AiUsage | undefined;
     for await (const payload of iterateSse(response, opts.signal)) {
@@ -890,7 +1052,8 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       if (event.error) throw new ProviderStreamError('兼容协议模型返回流式错误', Boolean(text));
       if (event.usage) usage = {
         inputTokens: event.usage.prompt_tokens, outputTokens: event.usage.completion_tokens,
-        cachedTokens: event.usage.prompt_tokens_details?.cached_tokens ?? event.usage.prompt_cache_hit_tokens,
+        cachedTokens: event.usage.prompt_tokens_details?.cached_tokens ?? event.usage.prompt_cache_hit_tokens ?? event.usage.cached_tokens,
+        reasoningTokens: event.usage.completion_tokens_details?.reasoning_tokens,
       };
       const choice = event.choices?.[0];
       if (choice?.finish_reason) stop = choice.finish_reason;
@@ -898,6 +1061,10 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       const reasoningChunk = choice?.delta?.reasoning_content ?? (choice?.delta as { reasoning?: string } | undefined)?.reasoning;
       if (reasoningChunk) {
         reasoning += reasoningChunk;
+        beat();
+      }
+      if (ep.def.id === 'openrouter' && Array.isArray(choice?.delta?.reasoning_details)) {
+        mergeReasoningDetails(reasoningDetails, choice!.delta!.reasoning_details!);
         beat();
       }
       for (const fragment of choice?.delta?.tool_calls || []) {
@@ -918,6 +1085,7 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
         }
         if (fragment.function?.name) call.name += fragment.function.name;
         if (fragment.function?.arguments) call.raw += fragment.function.arguments;
+        if (fragment.extra_content && typeof fragment.extra_content === 'object') call.extra = { ...call.extra, ...fragment.extra_content };
         calls.set(idx, call);
         if (!call.announced && call.name.trim() && opts.onToolStart && (call.raw.length > 0 || isKnownToolName(call.name.trim()))) {
           // Announce in index order so the runner can skip re-announcing these calls before execution.
@@ -939,14 +1107,18 @@ function openAiProtocol(ep: Endpoint, opts: ProtocolOptions) {
     return {
       text, usage: accountedUsage(usage, body, text + toolCalls.map(c => c.raw).join('')), calls: toolCalls.map((call) => ({ id: call.id, name: call.name.trim(), args: parseToolArguments(call.raw) })),
       appendResults(outputs) {
-        messages.push({ role: 'assistant', content: text || null, ...(reasoning ? { reasoning_content: reasoning } : {}),
-          tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name.trim(), arguments: call.raw.trim() || '{}' } })) });
+        messages.push({ role: 'assistant', content: text || null,
+          ...(reasoning || backfillReasoning ? { reasoning_content: reasoning } : {}),
+          // OpenRouter asks for its reasoning_details to be replayed unmodified on the assistant message that carried the tool calls.
+          ...(reasoningDetails.length ? { reasoning_details: reasoningDetails } : {}),
+          tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name.trim(), arguments: call.raw.trim() || '{}' },
+            // Google's OpenAI-compatible endpoint rejects the next round (HTTP 400) when a Gemini 3 thought_signature is not echoed back.
+            ...(call.extra ? { extra_content: call.extra } : {}) })) });
         messages.push(...outputs.map((output, index) => ({ role: 'tool', tool_call_id: toolCalls[index].id, content: JSON.stringify(output) })));
       },
     };
   };
 }
-
 function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
   const contents: Json[] = opts.history.map((message) => ({
     role: message.role === 'assistant' ? 'model' : 'user',
@@ -954,7 +1126,7 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
   }));
   const schemas = opts.tools ? (opts.useCompactTools ? getCompactSchemasForAllowed(opts.allowedTools) : getToolSchemasForAllowed(opts.allowedTools)) : null;
   return async (round: number): Promise<Round> => {
-    const max = opts.maxTokens ?? ep.setup?.maxOutput;
+    const max = outputCeiling(ep, opts.maxTokens ?? ep.setup?.maxOutput);
     const roundStartedAt = Date.now();
     const url = geminiPath(ep.base, '/models/' + encodeURIComponent(ep.model) + ':streamGenerateContent?alt=sse');
     const trace = new ProviderRequestTrace(opts.trace || { id: 'gemini-' + crypto.randomUUID(), kind: 'provider-test' }, ep.def.id, ep.model, safeProviderEndpoint(url));
@@ -967,7 +1139,7 @@ function geminiProtocol(ep: Endpoint, opts: ProtocolOptions) {
       generationConfig: {
         ...(max ? { maxOutputTokens: max } : {}),
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-        ...geminiThinking(ep, opts.fast),
+        ...geminiThinking(ep, wantsLowThinking(ep, opts)),
       },
     }, opts.signal, opts.sessionId, trace, () => opts.onProgress?.('waiting', round + 1), opts.budget);
     }, opts.signal, 2);
@@ -1033,15 +1205,22 @@ function anthropicProtocol(ep: Endpoint, opts: ProtocolOptions) {
   }));
   const schemas = opts.tools ? (opts.useCompactTools ? getCompactSchemasForAllowed(opts.allowedTools) : getToolSchemasForAllowed(opts.allowedTools)) : null;
   // Native Anthropic opt-in; leave custom gateways' request contracts untouched.
-  const nativeCaching = opts.enableProtocolCaching !== false && new URL(ep.base).hostname === 'api.anthropic.com' && opts.history.length > 1;
+  const native = opts.enableProtocolCaching !== false && new URL(ep.base).hostname === 'api.anthropic.com';
+  // The system block always carries a breakpoint, from the very first request: tools + system (~7k tokens for the admin agent) are
+  // byte-identical across every thread of an agent, and tools precede system in Anthropic's prompt order, so one breakpoint covers both.
+  // The automatic (message-level) breakpoint starts as soon as there is something worth re-reading: a tool-loop round after the first,
+  // earlier history, or a large latest message (attachments / transcripts, ~4k+ tokens).
+  const latestText = opts.history.at(-1)?.content ?? '';
+  const largeLatest = latestText.length > 2_000 && estimateTextTokens(latestText) >= LARGE_LATEST_MESSAGE_TOKENS;
   return async (round: number): Promise<Round> => {
     const roundStartedAt = Date.now();
+    const automaticBreakpoint = native && (round > 0 || opts.history.length > 1 || largeLatest);
     const response = await retryConnect(() => {
     opts.onProgress?.('connecting', round + 1);
     return connect(ep, anthropicPath(ep.base, '/messages'), {
-      model: ep.model, max_tokens: opts.maxTokens ?? ep.setup?.maxOutput ?? 8192,
-      system: nativeCaching ? [{ type: 'text', text: opts.system, cache_control: { type: 'ephemeral' } }] : opts.system,
-      messages, stream: true, ...(nativeCaching ? { cache_control: { type: 'ephemeral' } } : {}),
+      model: ep.model, max_tokens: outputCeiling(ep, opts.maxTokens ?? ep.setup?.maxOutput) ?? (thinkingIsActive(ep) ? THINKING_OUTPUT_FLOOR : 8192),
+      system: native ? [{ type: 'text', text: opts.system, cache_control: { type: 'ephemeral' } }] : opts.system,
+      messages, stream: true, ...(automaticBreakpoint ? { cache_control: { type: 'ephemeral' } } : {}),
       ...(schemas?.anthropic.length ? { tools: schemas.anthropic } : {}),
       ...reasoningParameters(ep.model, ep.def.protocol, ep.setup?.reasoning),
       ...(opts.temperature !== undefined && !ep.setup?.reasoning ? { temperature: opts.temperature } : {}),

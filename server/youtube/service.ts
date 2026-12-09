@@ -9,6 +9,8 @@
  */
 import type { YoutubeTranscriptLanguage, YoutubeVideoSummary } from '../../src/types/workspace';
 import { extractYoutubeVideoId, formatYoutubeDuration } from '../../src/lib/youtube';
+import { XMLParser } from 'fast-xml-parser';
+import { fetchApifyCaptions, VideoReaderError } from './apify';
 
 export interface TranscriptSegment {
   startMs: number;
@@ -17,6 +19,8 @@ export interface TranscriptSegment {
 }
 
 export interface YoutubeTranscriptResult {
+  source?: 'youtube_captions' | 'apify_captions' | 'gemini_transcription';
+  warning?: string;
   video: YoutubeVideoSummary;
   language: YoutubeTranscriptLanguage;
   availableLanguages: YoutubeTranscriptLanguage[];
@@ -31,12 +35,30 @@ export interface YoutubeSearchResult {
   videos: YoutubeVideoSummary[];
   elapsedMs: number;
   cached: boolean;
+  source?: 'youtube' | 'web_index';
+  stale?: boolean;
+  warning?: string;
 }
 
 export interface YoutubeServiceOptions {
   fetchFn?: typeof fetch;
   proxyUrl?: string;
   now?: () => number;
+  cache?: { get<T>(key: string): T | undefined; set(key: string, value: unknown, ttlMs: number): void };
+  videoReaderKey?: () => string | undefined;
+}
+type SearchPayload = Pick<YoutubeSearchResult, 'videos' | 'source' | 'stale' | 'warning'>;
+
+/** One canceled UI consumer must not abort a shared upstream request used by another consumer. */
+function waitForShared<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('已取消'));
+  return new Promise((resolve, reject) => {
+    const abort = () => { cleanup(); reject(signal.reason ?? new Error('已取消')); };
+    const cleanup = () => signal.removeEventListener('abort', abort);
+    signal.addEventListener('abort', abort, { once: true });
+    work.then((value) => { cleanup(); resolve(value); }, (error) => { cleanup(); reject(error); });
+  });
 }
 
 interface InnerTubeSession {
@@ -111,7 +133,14 @@ export class YoutubeError extends Error {
       | 'UNAVAILABLE'
       | 'NO_CAPTIONS'
       | 'RATE_LIMITED'
+      | 'AUTH_REQUIRED'
+      | 'ACCESS_RESTRICTED'
+      | 'READER_KEY_INVALID'
+      | 'READER_QUOTA'
+      | 'READER_FAILED'
       | 'UPSTREAM_ERROR',
+    readonly retryAfterSeconds?: number,
+    readonly source: 'youtube' | 'apify' = 'youtube',
   ) {
     super(message);
     this.name = 'YoutubeError';
@@ -517,17 +546,23 @@ export class YoutubeService {
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
   private readonly proxyUrl?: string;
+  private readonly durableCache?: YoutubeServiceOptions['cache'];
+  private readonly videoReaderKey: () => string | undefined;
+  private readerBlockedUntil = 0;
+  private blockedUntil = 0;
   private sessions = new Map<'ANDROID' | 'IOS', InnerTubeSession>();
   private sessionPromises = new Map<'ANDROID' | 'IOS', Promise<InnerTubeSession>>();
-  private readonly searchCache: TtlLruCache<YoutubeVideoSummary[]>;
+  private readonly searchCache: TtlLruCache<SearchPayload>;
   private readonly transcriptCache: TtlLruCache<Omit<YoutubeTranscriptResult, 'elapsedMs' | 'cached'>>;
-  private readonly inFlightSearches = new Map<string, Promise<YoutubeVideoSummary[]>>();
+  private readonly inFlightSearches = new Map<string, Promise<SearchPayload>>();
   private readonly inFlightTranscripts = new Map<string, Promise<Omit<YoutubeTranscriptResult, 'elapsedMs' | 'cached'>>>();
 
   constructor(options: YoutubeServiceOptions = {}) {
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.now = options.now ?? (() => Date.now());
     this.proxyUrl = options.proxyUrl ?? (typeof process !== 'undefined' ? process.env?.YOUTUBE_TRANSCRIPT_PROXY_URL?.trim() || undefined : undefined);
+    this.durableCache = options.cache;
+    this.videoReaderKey = options.videoReaderKey ?? (() => undefined);
     this.searchCache = new TtlLruCache(MAX_SEARCH_CACHE, this.now);
     this.transcriptCache = new TtlLruCache(MAX_TRANSCRIPT_CACHE, this.now);
   }
@@ -552,7 +587,7 @@ export class YoutubeService {
       return existing;
     }
     const inflight = this.sessionPromises.get(clientName);
-    if (!forceRefresh && inflight) return inflight;
+    if (inflight) return inflight; // Recovery calls share one visitor refresh rather than multiplying it.
 
     const meta = this.clientMeta(clientName);
     const work = (async (): Promise<InnerTubeSession> => {
@@ -574,6 +609,7 @@ export class YoutubeService {
         }),
         signal: combineSignal(signal, 6_000),
       });
+      if (res.status === 429) throw this.rateLimited(res, '会话初始化');
       if (!res.ok) throw new YoutubeError(`无法初始化 YouTube 会话 (HTTP ${res.status})`, 'UPSTREAM_ERROR');
       const json = (await res.json()) as { responseContext?: { visitorData?: string } };
       const visitorData = json?.responseContext?.visitorData;
@@ -605,25 +641,61 @@ export class YoutubeService {
     }
     const limit = Math.max(1, Math.min(12, Math.trunc(options.limit ?? 8)));
     const cacheKey = `${query.toLowerCase()}::${limit}`;
+    const durableKey = 'youtube-search:' + cacheKey;
+    const saved = this.durableCache?.get<{ videos: YoutubeVideoSummary[]; at: number; source?: YoutubeSearchResult['source'] }>(durableKey);
+    if (saved && this.now() - saved.at < SEARCH_CACHE_TTL_MS) return { videos: saved.videos.map((v) => ({ ...v })), cached: true, elapsedMs: 0, source: saved.source };
     const cached = this.searchCache.get(cacheKey);
-    if (cached) {
-      return { videos: cached.map((v) => ({ ...v })), elapsedMs: Math.max(0, this.now() - started), cached: true };
-    }
-
+    if (cached) return { ...cached, videos: cached.videos.map((v) => ({ ...v })), cached: true, elapsedMs: this.now() - started };
     let pending = this.inFlightSearches.get(cacheKey);
     if (!pending) {
-      pending = this.runSearch(query, limit, options.signal);
+      const work = this.assertAvailable().then(async (): Promise<SearchPayload> => ({ videos: await this.runSearch(query, limit), source: 'youtube' })).catch(async (error): Promise<SearchPayload> => {
+        const fallback = await this.searchWebIndex(query, limit).catch(() => []);
+        if (fallback.length) return { videos: fallback, source: 'web_index', warning: 'YouTube 暂不可直连，以下来自备用搜索索引；仅有视频信息，尚未读取字幕' };
+        if (saved?.videos.length) return { videos: saved.videos, source: saved.source, stale: true, warning: '上游暂不可用，显示此前缓存的视频结果' };
+        throw error;
+      }).then((result) => {
+        this.searchCache.set(cacheKey, result, SEARCH_CACHE_TTL_MS);
+        if (!result.stale) this.durableCache?.set(durableKey, { videos: result.videos, at: this.now(), source: result.source }, 2 * 86_400_000);
+        return result;
+      }).finally(() => { if (this.inFlightSearches.get(cacheKey) === work) this.inFlightSearches.delete(cacheKey); });
+      pending = work;
       this.inFlightSearches.set(cacheKey, pending);
     }
-    try {
-      const videos = await pending;
-      this.searchCache.set(cacheKey, videos, SEARCH_CACHE_TTL_MS);
-      return { videos: videos.map((v) => ({ ...v })), elapsedMs: Math.max(0, this.now() - started), cached: false };
-    } finally {
-      if (this.inFlightSearches.get(cacheKey) === pending) {
-        this.inFlightSearches.delete(cacheKey);
-      }
-    }
+    const result = await waitForShared(pending, options.signal);
+    return { ...result, videos: result.videos.map((v) => ({ ...v })), elapsedMs: Math.max(0, this.now() - started), cached: Boolean(result.stale) };
+  }
+
+  private async assertAvailable() {
+    const until = Math.max(this.blockedUntil, this.durableCache?.get<number>('youtube-cooldown') ?? 0);
+    if (until > this.now()) throw new YoutubeError('YouTube 暂时限制了服务器出口的请求；搜索将使用备用索引，字幕请稍后重试', 'RATE_LIMITED', Math.ceil((until - this.now()) / 1000));
+  }
+
+  private rateLimited(response: Response, stage: string): YoutubeError {
+    const raw = response.headers.get('Retry-After');
+    const seconds = raw && /^\d+$/.test(raw) ? Number(raw) : raw ? Math.ceil((Date.parse(raw) - this.now()) / 1000) : 60;
+    const retry = Number.isFinite(seconds) ? Math.max(1, Math.min(600, seconds)) : 60;
+    this.blockedUntil = this.now() + retry * 1000;
+    this.durableCache?.set('youtube-cooldown', this.blockedUntil, retry * 1000);
+    return new YoutubeError(`YouTube ${stage}被上游暂时限流（HTTP 429），约 ${retry} 秒后可重试；这不是 AI 模型限流`, 'RATE_LIMITED', retry);
+  }
+
+  private async searchWebIndex(query: string, limit: number): Promise<YoutubeVideoSummary[]> {
+    const response = await this.fetchFn('https://www.bing.com/search?format=rss&q=' + encodeURIComponent('site:youtube.com/watch ' + query), {
+      headers: { Accept: 'application/rss+xml, application/xml', 'User-Agent': WEB_USER_AGENT }, signal: combineSignal(undefined, 8_000),
+    });
+    if (!response.ok) return [];
+    const parsed = new XMLParser({ ignoreAttributes: true }).parse(await response.text());
+    const raw = parsed?.rss?.channel?.item;
+    const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    const seen = new Set<string>();
+    return items.flatMap((item: { link?: unknown; title?: unknown }) => {
+      if (typeof item.link !== 'string' || typeof item.title !== 'string') return [];
+      const videoId = extractYoutubeVideoId(item.link);
+      if (!videoId || seen.has(videoId)) return [];
+      seen.add(videoId);
+      return [{ videoId, title: decodeHtmlEntities(item.title).replace(/\s*[-–|]\s*YouTube\s*$/i, ''), channel: '', duration: '', publishedText: '', viewCountText: '',
+        thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`, url: `https://www.youtube.com/watch?v=${videoId}` }];
+    }).slice(0, limit);
   }
 
   private async runSearch(query: string, limit: number, signal?: AbortSignal): Promise<YoutubeVideoSummary[]> {
@@ -651,13 +723,14 @@ export class YoutubeService {
         }),
         signal: combineSignal(signal),
       });
+      if (res.status === 429) throw this.rateLimited(res, '搜索');
       if (res.ok) {
         const json = await res.json();
         const videos = parseSearchResponseVideos(json, limit);
         if (videos.length > 0) return videos;
       }
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (signal?.aborted || err instanceof YoutubeError && err.code === 'RATE_LIMITED') throw err;
     }
 
     // Strategy 2: Fallback to YouTube HTML results page ytInitialData.
@@ -671,14 +744,17 @@ export class YoutubeService {
         signal: combineSignal(signal),
       },
     );
+    if (htmlRes.status === 429) throw this.rateLimited(htmlRes, '搜索');
     if (!htmlRes.ok) {
       throw new YoutubeError(`YouTube 搜索暂时不可用 (HTTP ${htmlRes.status})`, 'UPSTREAM_ERROR');
     }
     const html = await htmlRes.text();
     const initialData = extractBalancedJson(html, 'var ytInitialData =') || extractBalancedJson(html, 'ytInitialData =');
-    if (!initialData) return [];
+    if (!initialData) throw new YoutubeError('YouTube 搜索未返回可用结果，匿名访问可能被验证页面拦截', 'ACCESS_RESTRICTED');
     return parseSearchResponseVideos(initialData, limit);
   }
+
+  isVideoReaderConfigured(): boolean { return Boolean(this.videoReaderKey()); }
 
   async fetchTranscript(
     videoIdOrUrl: string,
@@ -691,33 +767,50 @@ export class YoutubeService {
     }
     const langKey = options.lang ? normalizeLangCode(options.lang) : 'auto';
     const cacheKey = `${videoId}::${langKey}`;
-    const cached = this.transcriptCache.get(cacheKey);
-    if (cached) {
-      return {
-        ...cached,
-        video: { ...cached.video },
-        language: { ...cached.language },
-        availableLanguages: cached.availableLanguages.map((item) => ({ ...item })),
-        segments: cached.segments.map((seg) => ({ ...seg })),
-        elapsedMs: Math.max(0, this.now() - started),
-        cached: true,
-      };
-    }
-
+    const cached = this.transcriptCache.get(cacheKey) ?? this.durableCache?.get<Omit<YoutubeTranscriptResult, 'elapsedMs' | 'cached'>>('youtube-transcript:' + cacheKey);
+    if (cached && cached.source !== 'gemini_transcription') return {
+      ...cached, video: { ...cached.video }, language: { ...cached.language },
+      availableLanguages: cached.availableLanguages.map((item) => ({ ...item })),
+      segments: cached.segments.map((seg) => ({ ...seg })), elapsedMs: Math.max(0, this.now() - started), cached: true,
+    };
     let pending = this.inFlightTranscripts.get(cacheKey);
     if (!pending) {
-      pending = this.runFetchTranscript(videoId, options.lang, options.signal);
+      const work = this.runFetchTranscript(videoId, options.lang).catch(async (error) => {
+        const key = this.videoReaderKey();
+        if (!key || error instanceof YoutubeError && (error.code === 'INVALID_INPUT' || error.code === 'UNAVAILABLE')) throw error;
+        const until = Math.max(this.readerBlockedUntil, this.durableCache?.get<number>('youtube-apify-cooldown') ?? 0);
+        if (until > this.now()) throw new YoutubeError('Apify 字幕额度正在冷却，请稍后重试', 'READER_QUOTA', Math.ceil((until - this.now()) / 1000), 'apify');
+        try {
+          const reading = await fetchApifyCaptions(this.fetchFn, key, videoId, langKey === 'auto' ? undefined : langKey);
+          const video: YoutubeVideoSummary = {
+            videoId, title: reading.title || 'YouTube 视频 ' + videoId, channel: reading.channel || '',
+            duration: reading.durationSeconds ? formatYoutubeDuration(reading.durationSeconds) : '',
+            publishedText: '', viewCountText: '', thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
+            url: `https://www.youtube.com/watch?v=${videoId}`,
+          };
+          const code = reading.language || 'und';
+          const language = { code, name: reading.languageName || code, isAutoGenerated: reading.isAutoGenerated === true };
+          return {
+            video, language, availableLanguages: [language], segments: reading.segments,
+            ...formatTranscriptDocument(video, language, reading.segments), source: 'apify_captions' as const,
+          };
+        } catch (err) {
+          if (err instanceof VideoReaderError) {
+            if (err.code === 'READER_QUOTA') { this.readerBlockedUntil = this.now() + (err.retryAfterSeconds ?? 60) * 1000; this.durableCache?.set('youtube-apify-cooldown', this.readerBlockedUntil, (err.retryAfterSeconds ?? 60) * 1000); }
+            throw new YoutubeError(err.message, err.code, err.retryAfterSeconds, 'apify');
+          }
+          throw err;
+        }
+      }).then((result) => {
+        this.transcriptCache.set(cacheKey, result, TRANSCRIPT_CACHE_TTL_MS);
+        this.durableCache?.set('youtube-transcript:' + cacheKey, result, 7 * 86_400_000);
+        return result;
+      }).finally(() => { if (this.inFlightTranscripts.get(cacheKey) === work) this.inFlightTranscripts.delete(cacheKey); });
+      pending = work;
       this.inFlightTranscripts.set(cacheKey, pending);
     }
-    try {
-      const result = await pending;
-      this.transcriptCache.set(cacheKey, result, TRANSCRIPT_CACHE_TTL_MS);
-      return { ...result, elapsedMs: Math.max(0, this.now() - started), cached: false };
-    } finally {
-      if (this.inFlightTranscripts.get(cacheKey) === pending) {
-        this.inFlightTranscripts.delete(cacheKey);
-      }
-    }
+    const result = await waitForShared(pending, options.signal);
+    return { ...result, elapsedMs: Math.max(0, this.now() - started), cached: false };
   }
 
   private async callPlayer(
@@ -750,7 +843,7 @@ export class YoutubeService {
       }),
       signal: combineSignal(signal, 4_500),
     });
-    if (res.status === 429) throw new YoutubeError('YouTube 请求过于频繁，请稍后再试', 'RATE_LIMITED');
+    if (res.status === 429) throw this.rateLimited(res, '视频信息请求');
     if (!res.ok) throw new YoutubeError(`获取视频信息失败 (HTTP ${res.status})`, 'UPSTREAM_ERROR');
     return (await res.json()) as RawPlayerResponse;
   }
@@ -792,10 +885,8 @@ export class YoutubeService {
       recordFailure(err);
     }
 
-    // Tier 2 & 3 (Parallel recovery waves ~140ms each):
-    // On edge runtimes (e.g. Cloudflare Workers), individual egress IPs occasionally receive LOGIN_REQUIRED.
-    // Racing fresh ANDROID + IOS visitor_id sessions in parallel recovers in one round-trip with >99.9% reliability.
-    for (let wave = 0; wave < 2; wave++) {
+    // One bounded recovery wave. Repeated anonymous client refreshes amplify an upstream block.
+    for (let wave = 0; wave < 1; wave++) {
       try {
         return await Promise.any([
           this.tryClientOnce(videoId, 'ANDROID', true, signal),
@@ -824,11 +915,11 @@ export class YoutubeService {
         },
         signal: combineSignal(signal),
       });
-      if (watchRes.status === 429) throw new YoutubeError('YouTube 请求过于频繁，请稍后再试', 'RATE_LIMITED');
+      if (watchRes.status === 429) throw this.rateLimited(watchRes, '视频页面请求');
       if (watchRes.ok) {
         const html = await watchRes.text();
         if (html.includes('class="g-recaptcha"')) {
-          throw new YoutubeError('YouTube 触发了风控验证，请稍后再试', 'RATE_LIMITED');
+          throw new YoutubeError('YouTube 匿名访问触发了验证，当前无法读取字幕；这不是模型限流', 'ACCESS_RESTRICTED');
         }
         const inlinePlayer = extractBalancedJson(html, 'var ytInitialPlayerResponse =') as RawPlayerResponse | null;
         if (inlinePlayer) {
@@ -876,7 +967,7 @@ export class YoutubeService {
       headers: { 'User-Agent': ANDROID_USER_AGENT },
       signal: combineSignal(signal),
     });
-    if (res.status === 429) throw new YoutubeError('YouTube 字幕请求过于频繁，请稍后再试', 'RATE_LIMITED');
+    if (res.status === 429) throw this.rateLimited(res, '字幕请求');
     if (res.ok) {
       const body = await res.text();
       const trimmed = body.trim();
@@ -898,6 +989,7 @@ export class YoutubeService {
       headers: { 'User-Agent': ANDROID_USER_AGENT },
       signal: combineSignal(signal),
     });
+    if (xmlRes.status === 429) throw this.rateLimited(xmlRes, '字幕请求');
     if (!xmlRes.ok) throw new YoutubeError(`下载字幕内容失败 (HTTP ${xmlRes.status})`, 'UPSTREAM_ERROR');
     const xml = await xmlRes.text();
     return parseXmlTranscript(xml);
@@ -968,6 +1060,7 @@ export class YoutubeService {
   ): Promise<Omit<YoutubeTranscriptResult, 'elapsedMs' | 'cached'>> {
     let player: RawPlayerResponse;
     try {
+      await this.assertAvailable();
       player = await this.resolvePlayerWithFallback(videoId, signal);
     } catch (err) {
       const proxied = await this.fetchViaOptionalProxy(videoId, lang, signal);
@@ -983,7 +1076,7 @@ export class YoutubeService {
       const proxied = await this.fetchViaOptionalProxy(videoId, lang, signal);
       if (proxied) return proxied;
       if (status === 'LOGIN_REQUIRED') {
-        throw new YoutubeError('YouTube 临时限制了该视频的匿名访问，请稍后再试', 'RATE_LIMITED');
+        throw new YoutubeError('该视频要求 YouTube 登录或限制了匿名访问，当前未读取到字幕；这不是 AI 模型限流', 'AUTH_REQUIRED');
       }
       if (status && status !== 'OK') {
         throw new YoutubeError(player.playabilityStatus?.reason || '该视频不可用、为私密视频或已删除', 'UNAVAILABLE');

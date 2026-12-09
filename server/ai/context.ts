@@ -5,6 +5,8 @@
  */
 import type { Block, Page, PageWithBlocks, ToolReceipt } from '../../src/types/workspace';
 import type { WorkspaceStore } from '../db/store';
+import { blockRefFormatter } from './blockRefs';
+import { findPagesHint, readMorePageHint, type ToolVocabulary } from './toolVocabulary';
 
 const clip = (text: string, max: number) => {
   const chars = Array.from(text);
@@ -13,7 +15,7 @@ const clip = (text: string, max: number) => {
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 
 /** Indented page tree with IDs and revisions, capped to the most recently updated pages. */
-export function buildWorkspaceOutline(store: WorkspaceStore, limit = 150): string {
+export function buildWorkspaceOutline(store: WorkspaceStore, limit = 150, vocabulary: ToolVocabulary = 'compact'): string {
   const pages = store.listActivePages();
   if (!pages.length) return '[工作区目录] 目前没有页面';
   const chosen = pages.length > limit
@@ -37,7 +39,7 @@ export function buildWorkspaceOutline(store: WorkspaceStore, limit = 150): strin
   };
   walk(null, 0);
   const header = pages.length > limit
-    ? `[工作区目录] 共 ${pages.length} 页，以下为最近更新的 ${limit} 页（缩进表示子页面），其余用 search_workspace / list_pages 查询`
+    ? `[工作区目录] 共 ${pages.length} 页，以下为最近更新的 ${limit} 页（缩进表示子页面），其余用 ${findPagesHint(vocabulary)} 查询`
     : `[工作区目录] 共 ${pages.length} 页（缩进表示子页面）`;
   return header + '\n' + lines.join('\n');
 }
@@ -66,7 +68,7 @@ function blockLine(store: WorkspaceStore, block: Block): string {
 }
 
 /** Compact Markdown-like rendering with block IDs so the model can patch without a get_page round. */
-export function renderPageForContext(store: WorkspaceStore, page: PageWithBlocks, maxChars = 12_000): string {
+export function renderPageForContext(store: WorkspaceStore, page: PageWithBlocks, maxChars = 12_000, vocabulary: ToolVocabulary = 'compact'): string {
   const byId = new Map(page.blocks.map((block) => [block.id, block]));
   const depthOf = (block: Block) => {
     let depth = 0;
@@ -77,11 +79,12 @@ export function renderPageForContext(store: WorkspaceStore, page: PageWithBlocks
     }
     return depth;
   };
+  const ref = blockRefFormatter(page.blocks);
   const lines: string[] = [];
   let used = 0;
   let shown = 0;
   for (const block of page.blocks) {
-    const line = `${'  '.repeat(Math.min(depthOf(block), 8))}[${block.id}] ${blockLine(store, block)}`;
+    const line = `${'  '.repeat(Math.min(depthOf(block), 8))}[${ref(block.id)}] ${blockLine(store, block)}`;
     if (used + line.length > maxChars && shown > 0) break;
     lines.push(line);
     used += line.length + 1;
@@ -89,9 +92,18 @@ export function renderPageForContext(store: WorkspaceStore, page: PageWithBlocks
   }
   const rest = page.blocks.length - shown;
   const header = `[引用页面] ${page.id}「${page.title || '无标题'}」r${page.revision} · 共 ${page.blocks.length} 块`
-    + (rest > 0 ? `，以下为前 ${shown} 块，其余用 get_page offset=${shown} 读取` : '，以下为完整内容')
-    + '（每行：[块ID] 类型 内容；段落省略类型；缩进表示子块）';
+    + (rest > 0 ? `，以下为前 ${shown} 块，其余用 ${readMorePageHint(vocabulary, shown, page.id)} 读取` : '，以下为完整内容')
+    + '（每行：[块ID] 类型 内容；段落省略类型；缩进表示子块；块ID可直接用于工具参数）';
   return header + '\n' + (lines.join('\n') || '（空白页面）');
+}
+
+/**
+ * The user's selection, in full. It is the user's own text and the thing they asked about, so it is never clipped silently:
+ * `startRun` accepts up to 40,000 characters and a longer selection is marked there; anything over the input budget is rejected
+ * visibly by AiRequestBudget instead of being cut.
+ */
+export function renderSelection(selection: { pageId: string; blockId: string; text: string }): string {
+  return `[选中片段] ${selection.pageId}/${selection.blockId}（共 ${Array.from(selection.text).length} 字，以下为完整选区）：\n${selection.text}`;
 }
 
 /** One-line memory of what an earlier assistant turn changed, e.g. "[已执行] create_page page-x「日记」r2". */

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getProvidersMetadata, streamCompletion, type ProviderOverrides } from './providers';
 import { WorkspaceStore } from '../db/store';
+import { memorySql } from '../db/sql';
 import { AgentOrchestrator } from './orchestrator';
 import { reasoningProfile } from '../../src/lib/modelReasoning';
 import type { ReasoningEffort } from '../../src/types/workspace';
@@ -55,8 +56,7 @@ test('metadata exposes true levels and unknown/image/older models never advertis
 });
 
 test('effort survives queue persistence/restart, remains thread-local and follows a model switch safely', () => {
-  let persisted: import('../db/seed').WorkspaceDatabase | null = null;
-  const persistence = { load: () => persisted ? structuredClone(persisted) : null, save: (db: import('../db/seed').WorkspaceDatabase) => { persisted = structuredClone(db); } };
+  const persistence = memorySql();
   const store = new WorkspaceStore(persistence);
   const orchestrator = new AgentOrchestrator(store, () => overrides);
   const base = { prompt: '你好', modelRef: 'openai:gpt-6.2', agentId: 'agent-personal', scope: { mode: 'workspace' as const, pageIds: [] } };

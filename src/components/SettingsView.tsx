@@ -17,6 +17,7 @@ import {
   Upload,
   UserRound,
   Sparkles,
+  Youtube,
 } from 'lucide-react';
 import type { AiAvatarId, ImportPreviewItem, Page, ProviderMetadata, ThemePreference } from '../types/workspace';
 import { getAiAvatarMeta } from '../lib/aiAvatar';
@@ -43,6 +44,7 @@ import { CostObservabilityPage } from './settings/CostObservabilityPage';
 import { AiAvatarPage, FontPage, FontSizePage, ThemePage, themeLabel } from './settings/AppearancePages';
 import { DraftsPage, TrashPage } from './settings/DataPages';
 import { AboutAdvancedPage, AboutPage, InstallPage, TipsPage } from './settings/MorePages';
+import { YoutubeReaderPage } from './settings/YoutubeReaderPage';
 
 export const APP_VERSION = '2.5.0';
 export const SHOW_AI_USAGE_STORAGE_KEY = 'notion_show_ai_usage';
@@ -76,6 +78,7 @@ interface SettingsViewProps {
 
 type Route =
   | { kind: 'personal-preferences' }
+  | { kind: 'youtube-reader' }
   | { kind: 'ai-services' }
   | { kind: 'ai-service'; id: string }
   | { kind: 'ai-service-advanced'; id: string }
@@ -138,6 +141,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [savingPreferences, setSavingPreferences] = useState(false);
   const [typography, setTypography] = useState(() => loadTypographyPreferences());
   const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof recoverableDrafts>>>([]);
+  const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
   const [envProviderIds, setEnvProviderIds] = useState<ReadonlySet<string>>(() => new Set());
   const [fetchedAuthRequired, setFetchedAuthRequired] = useState(false);
   const [showAiUsage, setShowAiUsage] = useState(readShowAiUsage);
@@ -149,6 +153,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [backup, setBackup] = useState<File | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [backupProgress, setBackupProgress] = useState(0);
   const [importPreview, setImportPreview] = useState<ImportPreviewItem[] | null>(null);
   const [importing, setImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -229,9 +234,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const restoreBackup = async () => {
     if (!backup || backupBusy) return;
     setBackupBusy(true);
+    setBackupProgress(0);
     try {
-      if (backup.size > 35_000_000) throw new Error('备份文件太大（上限 35 MB）');
-      await api.restoreBackup(await backup.text());
+      await api.restoreBackup(backup, setBackupProgress);
       onImportCommitted();
       setBackup(null);
       onNotify('已从备份恢复');
@@ -356,6 +361,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         return '写作助手模型';
       case 'ai-telemetry':
         return '用量与成本';
+      case 'youtube-reader':
+        return 'YouTube 视频读取';
       case 'theme':
         return '主题';
       case 'font':
@@ -484,6 +491,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         );
       case 'ai-telemetry':
         return <CostObservabilityPage backLabel={backLabel} onBack={pop} onNotify={onNotify} />;
+      case 'youtube-reader':
+        return <YoutubeReaderPage onBack={pop} />;
       case 'theme':
         return <ThemePage theme={theme} onBack={pop} onChange={onChangeTheme} />;
       case 'font':
@@ -577,6 +586,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           chevron
           onClick={() => push({ kind: 'ai-telemetry' })}
         />
+        <SettingsRow icon={rowIcon(Youtube)} label="YouTube 视频读取" chevron onClick={() => push({ kind: 'youtube-reader' })} />
       </SettingsGroup>
 
       <SettingsGroup header="外观" inset="icon">
@@ -635,6 +645,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {showLogout && (
         <SettingsGroup>
           <SettingsRow label="退出登录" tone="destructive" center onClick={() => void onLogout().catch(() => onNotify('退出失败'))} />
+          <SettingsRow label="退出所有设备" tone="destructive" center onClick={() => setConfirmLogoutAll(true)} />
         </SettingsGroup>
       )}
     </SettingsPage>
@@ -669,6 +680,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       <SettingsStack root={root} screens={screens} onPop={pop} />
 
+      <ActionSheet open={confirmLogoutAll} title="退出所有设备？" onClose={() => setConfirmLogoutAll(false)}>
+        <div className="px-2 pb-2 space-y-2">
+          <p className="px-2 pt-1 text-[14.5px] leading-[1.5] text-[#6D6D72] dark:text-[#8D8D93]">
+            包括这台设备在内，所有已登录的设备都需要重新输入访问码。尚未同步的编辑会保留，重新登录后自动上传。
+          </p>
+          <button
+            type="button"
+            onClick={() => { setConfirmLogoutAll(false); void api.logoutEverywhere().then(() => onLogout()).catch(() => onNotify('退出失败')); }}
+            className="w-full h-12 rounded-xl bg-[#FF3B30] text-white text-[16px] font-semibold"
+          >
+            退出所有设备
+          </button>
+          <button
+            type="button"
+            onClick={() => setConfirmLogoutAll(false)}
+            className="w-full h-12 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-[16px] text-[#191919] dark:text-[#EBEBEB]"
+          >
+            取消
+          </button>
+        </div>
+      </ActionSheet>
       {/* Restore from backup: destructive confirm */}
       <ActionSheet open={Boolean(backup)} title="从备份恢复" onClose={() => { if (!backupBusy) setBackup(null); }}>
         <div className="px-2 pb-2 space-y-2">
@@ -681,7 +713,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             disabled={backupBusy}
             className="w-full h-12 rounded-xl bg-[#FF3B30] text-white text-[16px] font-semibold disabled:opacity-50"
           >
-            {backupBusy ? '正在恢复…' : '恢复并替换'}
+            {backupBusy ? `正在恢复 ${backupProgress}%` : '恢复并替换'}
           </button>
           <button
             type="button"

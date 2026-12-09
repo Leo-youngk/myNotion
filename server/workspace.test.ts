@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { strToU8, zipSync } from 'fflate';
-import { WorkspacePersistenceError, WorkspaceStore, type StorePersistence } from './db/store';
-import type { WorkspaceDatabase } from './db/seed';
+import { WorkspacePersistenceError, WorkspaceStore } from './db/store';
+import { recordingStorage } from './db/testing';
 import { executeWorkspaceTool } from './ai/tools';
 import { AgentOrchestrator } from './ai/orchestrator';
 import { ProviderSettings } from './ai/providerSettings';
@@ -55,22 +55,17 @@ test('private routes require an authenticated same-origin request and model secr
 });
 
 test('failed persistence restores the last committed document and emits no change event', () => {
-  let saved: WorkspaceDatabase | null = null;
-  let fail = false;
-  const persistence: StorePersistence = {
-    load: () => structuredClone(saved),
-    save: (db) => {
-      if (fail) throw new Error('fault injected');
-      saved = structuredClone(db);
-    },
-  };
-  const store = new WorkspaceStore(persistence);
+  const storage = recordingStorage();
+  const store = new WorkspaceStore(storage.sql);
   const page = store.createPage({ title: 'committed' });
   const cursor = store.eventsSince(0).cursor;
-  fail = true;
+  storage.fail((query) => /^\s*INSERT/i.test(query));
   assert.throws(() => store.updatePageMetadata(page.id, { title: 'must not appear' }), WorkspacePersistenceError);
+  storage.fail(null);
   assert.equal(store.getPage(page.id)?.title, 'committed');
   assert.equal(store.eventsSince(0).cursor, cursor);
+  assert.equal(new WorkspaceStore(storage.sql).getPage(page.id)?.title, 'committed');
+  storage.close();
 });
 
 test('a delayed retry acknowledges the original revision and preserves later changes', () => {
@@ -427,17 +422,21 @@ test('destructive tool emits pending_confirmation on short follow-up and POST /a
   assert.equal(store.getPage(page.id)?.deletedAt, null, 'undoing confirmed trash must restore the page');
 });
 
-test('restoring a revision keeps document order even when storage returned blocks in id order', () => {
-  const store = new WorkspaceStore();
+test('restoring a revision keeps document order even when a stored snapshot lists blocks out of order', () => {
+  const storage = recordingStorage();
+  const store = new WorkspaceStore(storage.sql);
   const page = store.createPage({ title: 'Order', blocks: ['一', '二', '三', '四'].map(paragraph), actor: 'user' });
-  // Durable Object storage decodes order-independent rows by entity id, not by orderKey.
-  const db = (store as unknown as { db: WorkspaceDatabase }).db;
-  db.blocks.sort((a, b) => (a.id < b.id ? 1 : -1));
-  for (const revision of db.revisions) revision.blocksSnapshot.reverse();
+  // Older storage decoded order-independent rows by entity id, so snapshots may not be in document order.
+  for (const row of storage.sql.all('SELECT id, doc FROM revisions')) {
+    const revision = JSON.parse(String(row.doc));
+    revision.blocksSnapshot.reverse();
+    storage.sql.run('UPDATE revisions SET doc=? WHERE id=?', JSON.stringify(revision), row.id);
+  }
   const before = store.getPage(page.id)!;
   store.applyPageOps(page.id, { baseRevision: before.revision, operations: [{ type: 'delete', blockId: before.blocks[0].id }], actor: 'ai' });
   const restored = store.restorePageRevision(page.id, before.revision);
   assert.deepEqual(restored.blocks.map((b) => b.content), ['一', '二', '三', '四']);
   const markdown = store.exportWorkspace().markdownFiles.find((f) => f.pageId === page.id)!.markdown;
   assert.ok(markdown.indexOf('一') < markdown.indexOf('四'));
+  storage.close();
 });
