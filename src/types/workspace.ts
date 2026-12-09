@@ -585,6 +585,11 @@ export interface AiRunSnapshot {
   origin?: AiRunOrigin;
   /** Destructive tools always need a confirmation card in this run (e.g. it was started by a choice-card reply). */
   confirmDestructive?: boolean;
+  /**
+   * For a tapped choice: the label/description the user actually saw. The reply text sent on their behalf
+   * was written by the model, so only the visible text authorizes writes.
+   */
+  authorizationText?: string;
   progress?: AiRunProgress;
 }
 
@@ -592,6 +597,8 @@ export interface ToolOperationRecord {
   taskId: string;
   toolCallId: string;
   fingerprint: string;
+  /** Arguments without revision fields: identifies the same intended change made against a newer revision. */
+  effect?: string;
   receipt: ToolReceipt;
   modelOutput: Record<string, unknown>;
   executedAt: string;

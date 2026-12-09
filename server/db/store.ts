@@ -58,6 +58,77 @@ export class WorkspacePersistenceError extends Error {
   constructor(cause: unknown) { super('保存工作区失败，请重试。', { cause }); }
 }
 
+/**
+ * Trust boundary for restored backups: the rest of the store assumes unique IDs and well-typed fields
+ * (a project without `updatedAt` used to make every bootstrap fail; duplicate page IDs made reads and
+ * writes hit different records and the Worker storage silently merge them). Entries without a usable ID
+ * are left for the caller's explicit ID check. Returns the same object, normalized in place.
+ */
+export function normalizeBackup(db: WorkspaceDatabase): WorkspaceDatabase {
+  const now = new Date().toISOString();
+  const str = (value: unknown, fallback = '') => (typeof value === 'string' ? value : fallback);
+  const iso = (value: unknown, fallback = now) => (typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : fallback);
+  const num = (value: unknown, fallback: number) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+  const ref = (value: unknown) => (typeof value === 'string' && value ? value : null);
+  const unique = <T extends { id?: unknown }>(items: unknown): T[] => {
+    if (!Array.isArray(items)) return [];
+    const seen = new Set<string>();
+    return (items as T[]).filter((item) => {
+      if (!item || typeof item !== 'object') return false;
+      if (typeof item.id !== 'string' || !item.id.trim()) return true;
+      if (seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    });
+  };
+  const record = db as unknown as Record<string, unknown>;
+  db.pages = unique<Page>(record.pages).map((page) => ({
+    ...page, title: str(page.title), parentId: ref(page.parentId), icon: ref(page.icon), coverKey: ref(page.coverKey),
+    orderKey: num(page.orderKey, 0), favorite: page.favorite === true, revision: Math.max(1, Math.trunc(num(page.revision, 1))),
+    deletedAt: typeof page.deletedAt === 'string' ? page.deletedAt : null, createdAt: iso(page.createdAt), updatedAt: iso(page.updatedAt, iso(page.createdAt)),
+  }));
+  db.blocks = unique<Block>(record.blocks).map((block) => ({
+    ...block, pageId: str(block.pageId), parentBlockId: ref(block.parentBlockId), orderKey: num(block.orderKey, 0),
+    type: isValidBlockType(block.type) ? block.type : 'paragraph', content: str(block.content),
+    props: block.props && typeof block.props === 'object' && !Array.isArray(block.props) ? block.props : {}, updatedAt: iso(block.updatedAt),
+  }));
+  db.threads = unique<ChatThread>(record.threads).map((thread) => ({
+    ...thread, title: str(thread.title, '新对话'), modelRef: str(thread.modelRef), agentId: str(thread.agentId, 'agent-personal'),
+    scope: thread.scope && Array.isArray(thread.scope.pageIds) ? thread.scope : { mode: 'workspace', pageIds: [] },
+    pinned: thread.pinned === true, draft: str(thread.draft), state: ['idle', 'streaming', 'error', 'interrupted'].includes(thread.state) && thread.state !== 'streaming' ? thread.state : 'idle',
+    linkedPageId: ref(thread.linkedPageId), createdAt: iso(thread.createdAt), updatedAt: iso(thread.updatedAt, iso(thread.createdAt)),
+  }));
+  db.messages = unique<ChatMessage>(record.messages).map((message) => ({
+    ...message, threadId: str(message.threadId), role: message.role === 'user' || message.role === 'assistant' || message.role === 'system' ? message.role : 'assistant',
+    content: str(message.content), status: message.status === 'streaming' ? 'interrupted' : message.status || 'complete', createdAt: iso(message.createdAt),
+  }));
+  db.agents = unique<PersonalAgent>(record.agents).map((agent) => ({
+    ...agent, name: str(agent.name, 'AI 助手'), icon: str(agent.icon, '✦'), description: str(agent.description), instructions: str(agent.instructions),
+    defaultScope: agent.defaultScope === 'page' ? 'page' : 'workspace', createdAt: iso(agent.createdAt),
+  }));
+  db.attachments = unique<AttachmentRecord>(record.attachments);
+  db.revisions = unique<PageRevision>(record.revisions).filter((revision) => Array.isArray(revision.blocksSnapshot));
+  if (Array.isArray(record.projects)) db.projects = unique<WorkspaceProject>(record.projects).map((project) => ({
+    ...project, name: str(project.name, '项目'), icon: str(project.icon, 'folder'), description: str(project.description), instructions: str(project.instructions),
+    knowledgePageIds: Array.isArray(project.knowledgePageIds) ? project.knowledgePageIds.filter((id): id is string => typeof id === 'string') : [],
+    defaultParentPageId: ref(project.defaultParentPageId), defaultStyleId: ref(project.defaultStyleId), defaultAgentId: ref(project.defaultAgentId),
+    defaultModelRef: ref(project.defaultModelRef), pinned: project.pinned === true, createdAt: iso(project.createdAt), updatedAt: iso(project.updatedAt, iso(project.createdAt)),
+  }));
+  if (Array.isArray(record.rulePresets)) db.rulePresets = unique<RulePreset>(record.rulePresets).map((preset) => ({
+    ...preset, name: str(preset.name, '规则'), icon: str(preset.icon, 'file-text'), description: str(preset.description), triggerHint: str(preset.triggerHint),
+    promptInstruction: str(preset.promptInstruction), titleTemplate: str(preset.titleTemplate),
+    writePolicy: ['chat_only', 'create_new', 'append_target', 'ask_first'].includes(preset.writePolicy) ? preset.writePolicy : 'chat_only',
+    projectId: ref(preset.projectId), targetPageId: ref(preset.targetPageId), targetParentPageId: ref(preset.targetParentPageId), updatedAt: iso(preset.updatedAt),
+  }));
+  if (Array.isArray(record.outputStyles)) db.outputStyles = unique<OutputStyle>(record.outputStyles).map((style) => ({
+    ...style, name: str(style.name, '风格'), description: str(style.description), instructions: str(style.instructions),
+    writeMode: ['inherit', 'read_only', 'create_only', 'auto_write'].includes(style.writeMode) ? style.writeMode : 'read_only',
+  }));
+  db.recent = (Array.isArray(record.recent) ? record.recent as RecentItem[] : []).filter((item) =>
+    item && (item.kind === 'page' || item.kind === 'thread') && typeof item.targetId === 'string').map((item) => ({ ...item, lastOpenedAt: iso(item.lastOpenedAt) }));
+  return db;
+}
+
 export class PageUnavailableError extends Error {
   constructor() { super('页面不存在或已删除'); }
 }
@@ -399,7 +470,7 @@ export class WorkspaceStore {
   replaceDatabase(db: WorkspaceDatabase, preserveThreadId?: string): void {
     if (!db || !Array.isArray(db.pages) || !Array.isArray(db.blocks)) throw new Error('备份数据格式无效');
     const seed = createSeedDatabase();
-    const cloned = structuredClone(db);
+    const cloned = normalizeBackup(structuredClone(db));
     const arrayField = <T>(val: T[] | undefined): T[] => (Array.isArray(val) ? val : []);
     const pages = arrayField(cloned.pages);
     const blocks = arrayField(cloned.blocks);
@@ -1143,6 +1214,7 @@ export class WorkspaceStore {
     threadId: string,
     patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'projectId' | 'styleId' | 'activePresetId' | 'contextCheckpoint'>>
   ): ChatThread {
+    if (!this.depth) return this.atomic(() => this.updateThread(threadId, patch));
     const thread = this.db.threads.find((t) => t.id === threadId);
     if (!thread) throw new Error('对话不存在');
     if (patch.title !== undefined) thread.title = patch.title;
@@ -1155,9 +1227,17 @@ export class WorkspaceStore {
     if (patch.contextCheckpoint !== undefined) thread.contextCheckpoint = structuredClone(patch.contextCheckpoint);
     if (patch.state !== undefined) thread.state = patch.state;
     if (patch.linkedPageId !== undefined) thread.linkedPageId = patch.linkedPageId;
-    if (patch.projectId !== undefined) thread.projectId = patch.projectId;
-    if (patch.styleId !== undefined) thread.styleId = patch.styleId;
-    if (patch.activePresetId !== undefined) thread.activePresetId = patch.activePresetId;
+    if (patch.projectId !== undefined) {
+      const next = patch.projectId && this.getProject(patch.projectId) ? patch.projectId : null;
+      if (patch.projectId && !next) throw new Error('项目空间不存在');
+      const preset = thread.activePresetId ? this.getRulePreset(thread.activePresetId) : null;
+      // A preset bound to the old project must not follow the thread into another project.
+      if (next !== (thread.projectId ?? null) && preset?.projectId && preset.projectId !== next) thread.activePresetId = null;
+      thread.projectId = next;
+    }
+    // Dangling references would silently drop a permission (style) or a rule (preset): store none instead.
+    if (patch.styleId !== undefined) thread.styleId = patch.styleId && this.getOutputStyle(patch.styleId) ? patch.styleId : null;
+    if (patch.activePresetId !== undefined) thread.activePresetId = patch.activePresetId && this.getRulePreset(patch.activePresetId) ? patch.activePresetId : null;
     thread.updatedAt = new Date().toISOString();
     this.persistEntities('threads', [threadId]);
     return thread;
@@ -1259,14 +1339,16 @@ export class WorkspaceStore {
         : undefined;
     const enableYoutube = typeof input.enableYoutube === 'boolean' ? input.enableYoutube : undefined;
 
+    const text = (value: unknown, max: number) => (typeof value === 'string' ? value.slice(0, max) : undefined);
     if (input.id) {
       const existing = this.db.agents.find((a) => a.id === input.id);
       if (existing) {
-        existing.name = input.name.trim() || existing.name;
-        existing.icon = input.icon || existing.icon;
-        existing.description = input.description;
-        existing.instructions = input.instructions;
-        existing.defaultScope = input.defaultScope;
+        // Patch semantics: a field missing from the request keeps its stored value.
+        existing.name = text(input.name, 60)?.trim() || existing.name;
+        existing.icon = text(input.icon, 64) || existing.icon;
+        existing.description = text(input.description, 400) ?? existing.description;
+        existing.instructions = text(input.instructions, 16_000) ?? existing.instructions;
+        if (input.defaultScope === 'workspace' || input.defaultScope === 'page') existing.defaultScope = input.defaultScope;
         if (normalizedProfile) {
           existing.capabilityProfile = existing.isDefault ? 'workspace_admin' : normalizedProfile;
         }
@@ -1279,12 +1361,13 @@ export class WorkspaceStore {
     }
     const agent: PersonalAgent = {
       id: this.nextId('agent'),
-      name: input.name.trim() || '自定义代理',
-      icon: input.icon || '✦',
-      description: input.description,
-      instructions: input.instructions,
-      defaultScope: input.defaultScope,
-      capabilityProfile: normalizedProfile ?? 'workspace_admin',
+      name: text(input.name, 60)?.trim() || '自定义代理',
+      icon: text(input.icon, 64) || '✦',
+      description: text(input.description, 400) ?? '',
+      instructions: text(input.instructions, 16_000) ?? '',
+      defaultScope: input.defaultScope === 'page' ? 'page' : 'workspace',
+      // A new assistant only gets workspace-wide write tools when that is asked for explicitly.
+      capabilityProfile: normalizedProfile ?? 'dialogue_notes',
       ...(enableYoutube !== undefined ? { enableYoutube } : {}),
       createdAt: new Date().toISOString(),
     };
@@ -1298,8 +1381,14 @@ export class WorkspaceStore {
     if (!target || target.isDefault) {
       throw new Error('默认个人 AI 不能删除');
     }
+    // Built-in assistants are re-added on every start, so deleting one would only appear to work.
+    if (BUILT_IN_AGENTS.some((agent) => agent.id === agentId)) throw new Error('内置 AI 助手不能删除');
     this.db.agents = this.db.agents.filter((a) => a.id !== agentId);
-    this.persist('agents');
+    // Keep thread references valid: their conversations continue with the default assistant.
+    const fallback = this.db.agents.find((a) => a.isDefault)?.id ?? this.db.agents[0]?.id;
+    const affected = this.db.threads.filter((thread) => thread.agentId === agentId);
+    for (const thread of affected) if (fallback) thread.agentId = fallback;
+    this.persist('agents', ...(affected.length ? ['threads' as const] : []));
   }
 
   // ---- Projects (Claude-style Knowledge & Rule Spaces) ----
@@ -1316,7 +1405,7 @@ export class WorkspaceStore {
 
   upsertProject(input: {
     id?: string;
-    name: string;
+    name?: string;
     icon?: string;
     description?: string;
     instructions?: string;
@@ -1327,45 +1416,64 @@ export class WorkspaceStore {
     defaultModelRef?: string | null;
     pinned?: boolean;
   }): WorkspaceProject {
+    if (!this.depth) return this.atomic(() => this.upsertProject(input));
     if (!Array.isArray(this.db.projects)) this.db.projects = [];
+    // Validate everything before mutating, so a rejected request never leaves a half-applied record.
+    const optionalText = (value: unknown, label: string) => {
+      if (value !== undefined && typeof value !== 'string') throw new Error(label + ' 必须为字符串');
+      return value as string | undefined;
+    };
+    const optionalRef = (value: unknown, label: string) => {
+      if (value !== undefined && value !== null && typeof value !== 'string') throw new Error(label + ' 参数无效');
+      return value as string | null | undefined;
+    };
+    const name = optionalText(input.name, 'name');
+    const icon = optionalText(input.icon, 'icon');
+    const description = optionalText(input.description, 'description');
+    const instructions = optionalText(input.instructions, 'instructions');
+    const defaultParentPageId = optionalRef(input.defaultParentPageId, 'defaultParentPageId');
+    const defaultStyleId = optionalRef(input.defaultStyleId, 'defaultStyleId');
+    const defaultAgentId = optionalRef(input.defaultAgentId, 'defaultAgentId');
+    const defaultModelRef = optionalRef(input.defaultModelRef, 'defaultModelRef');
+    if (input.knowledgePageIds !== undefined && !Array.isArray(input.knowledgePageIds)) throw new Error('knowledgePageIds 必须为数组');
+    if (input.pinned !== undefined && typeof input.pinned !== 'boolean') throw new Error('pinned 必须为布尔值');
     const now = new Date().toISOString();
-    const validPageIds = (ids?: string[]) =>
-      Array.isArray(ids)
-        ? [...new Set(ids)].filter((id) => typeof id === 'string' && Boolean(this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt)).slice(0, 30)
-        : [];
-    const validParent = (id?: string | null) =>
-      id && this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt ? id : null;
+    const livePage = (id: unknown): id is string => typeof id === 'string' && Boolean(this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt);
+    const validPageIds = (ids?: unknown[]) => (Array.isArray(ids) ? [...new Set(ids)].filter(livePage).slice(0, 30) : []);
+    const validParent = (id?: string | null) => (id && livePage(id) ? id : null);
+    // Dangling style/agent references would silently drop the project's permission or default assistant.
+    const validStyle = (id?: string | null) => (id && this.getOutputStyle(id) ? id : null);
+    const validAgent = (id?: string | null) => (id && this.db.agents.some((agent) => agent.id === id) ? id : null);
 
     if (input.id) {
       const existing = this.db.projects.find((p) => p.id === input.id);
-      if (existing) {
-        existing.name = (input.name ?? existing.name).trim().slice(0, 80) || existing.name;
-        if (input.icon !== undefined) existing.icon = input.icon.trim().slice(0, 32) || 'folder';
-        if (input.description !== undefined) existing.description = input.description.slice(0, 400);
-        if (input.instructions !== undefined) existing.instructions = input.instructions.slice(0, 16_000);
-        if (input.knowledgePageIds !== undefined) existing.knowledgePageIds = validPageIds(input.knowledgePageIds);
-        if (input.defaultParentPageId !== undefined) existing.defaultParentPageId = validParent(input.defaultParentPageId);
-        if (input.defaultStyleId !== undefined) existing.defaultStyleId = input.defaultStyleId || null;
-        if (input.defaultAgentId !== undefined) existing.defaultAgentId = input.defaultAgentId || null;
-        if (input.defaultModelRef !== undefined) existing.defaultModelRef = input.defaultModelRef || null;
-        if (input.pinned !== undefined) existing.pinned = Boolean(input.pinned);
-        existing.updatedAt = now;
-        this.persistEntities('projects', [existing.id]);
-        return existing;
-      }
+      if (!existing) throw new Error('项目空间不存在');
+      if (name !== undefined) existing.name = name.trim().slice(0, 80) || existing.name;
+      if (icon !== undefined) existing.icon = icon.trim().slice(0, 32) || 'folder';
+      if (description !== undefined) existing.description = description.slice(0, 400);
+      if (instructions !== undefined) existing.instructions = instructions.slice(0, 16_000);
+      if (input.knowledgePageIds !== undefined) existing.knowledgePageIds = validPageIds(input.knowledgePageIds);
+      if (defaultParentPageId !== undefined) existing.defaultParentPageId = validParent(defaultParentPageId);
+      if (defaultStyleId !== undefined) existing.defaultStyleId = validStyle(defaultStyleId);
+      if (defaultAgentId !== undefined) existing.defaultAgentId = validAgent(defaultAgentId);
+      if (defaultModelRef !== undefined) existing.defaultModelRef = defaultModelRef || null;
+      if (input.pinned !== undefined) existing.pinned = input.pinned;
+      existing.updatedAt = now;
+      this.persistEntities('projects', [existing.id]);
+      return existing;
     }
 
     const project: WorkspaceProject = {
       id: this.nextId('proj'),
-      name: (input.name || '').trim().slice(0, 80) || '新项目空间',
-      icon: (input.icon || '').trim().slice(0, 32) || 'folder',
-      description: (input.description || '').slice(0, 400),
-      instructions: (input.instructions || '').slice(0, 16_000),
+      name: (name || '').trim().slice(0, 80) || '新项目空间',
+      icon: (icon || '').trim().slice(0, 32) || 'folder',
+      description: (description || '').slice(0, 400),
+      instructions: (instructions || '').slice(0, 16_000),
       knowledgePageIds: validPageIds(input.knowledgePageIds),
-      defaultParentPageId: validParent(input.defaultParentPageId),
-      defaultStyleId: input.defaultStyleId || null,
-      defaultAgentId: input.defaultAgentId || null,
-      defaultModelRef: input.defaultModelRef || null,
+      defaultParentPageId: validParent(defaultParentPageId),
+      defaultStyleId: validStyle(defaultStyleId),
+      defaultAgentId: validAgent(defaultAgentId),
+      defaultModelRef: defaultModelRef || null,
       pinned: Boolean(input.pinned),
       createdAt: now,
       updatedAt: now,
@@ -1376,15 +1484,16 @@ export class WorkspaceStore {
   }
 
   deleteProject(projectId: string): void {
+    if (!this.depth) return this.atomic(() => this.deleteProject(projectId));
     if (!Array.isArray(this.db.projects)) return;
+    // Presets bound to this project only make sense inside it. Keeping them as global presets would
+    // leak the deleted project's rules into every other conversation.
+    const removedPresets = new Set((this.db.rulePresets || []).filter((preset) => preset.projectId === projectId).map((preset) => preset.id));
     this.db.projects = this.db.projects.filter((p) => p.id !== projectId);
+    this.db.rulePresets = (this.db.rulePresets || []).filter((preset) => !removedPresets.has(preset.id));
     for (const thread of this.db.threads) {
       if (thread.projectId === projectId) thread.projectId = null;
-    }
-    if (Array.isArray(this.db.rulePresets)) {
-      for (const preset of this.db.rulePresets) {
-        if (preset.projectId === projectId) preset.projectId = null;
-      }
+      if (thread.activePresetId && removedPresets.has(thread.activePresetId)) thread.activePresetId = null;
     }
     this.persist('projects', 'threads', 'rulePresets');
   }
@@ -1401,49 +1510,53 @@ export class WorkspaceStore {
 
   upsertRulePreset(input: {
     id?: string;
-    name: string;
+    name?: string;
     icon?: string;
     description?: string;
     triggerHint?: string;
-    promptInstruction: string;
+    promptInstruction?: string;
     structureOutline?: string[];
     titleTemplate?: string;
     targetParentPageId?: string | null;
     targetPageId?: string | null;
-    writePolicy: RuleWritePolicy;
+    writePolicy?: RuleWritePolicy;
     showInQuickActions?: boolean;
     projectId?: string | null;
   }): RulePreset {
+    if (!this.depth) return this.atomic(() => this.upsertRulePreset(input));
     if (!Array.isArray(this.db.rulePresets)) this.db.rulePresets = [];
+    for (const key of ['name', 'icon', 'description', 'triggerHint', 'promptInstruction', 'titleTemplate'] as const) {
+      if (input[key] !== undefined && typeof input[key] !== 'string') throw new Error(key + ' 必须为字符串');
+    }
     const now = new Date().toISOString();
-    const policy: RuleWritePolicy = ['chat_only', 'create_new', 'append_target', 'ask_first'].includes(input.writePolicy)
-      ? input.writePolicy
-      : 'create_new';
+    // A missing or invalid policy keeps the stored one: a rename must never turn a 仅对话 preset into a writer.
+    const policy: RuleWritePolicy | undefined = input.writePolicy !== undefined
+      && ['chat_only', 'create_new', 'append_target', 'ask_first'].includes(input.writePolicy) ? input.writePolicy : undefined;
     const outline = Array.isArray(input.structureOutline)
       ? input.structureOutline.map((item) => String(item).trim()).filter(Boolean).slice(0, 20)
       : undefined;
     const validPage = (id?: string | null) =>
       id && this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt ? id : null;
+    const validProject = (id?: string | null) => (id && this.getProject(id) ? id : null);
 
     if (input.id) {
       const existing = this.db.rulePresets.find((item) => item.id === input.id);
-      if (existing) {
-        existing.name = (input.name || existing.name).trim().slice(0, 60) || existing.name;
-        if (input.icon !== undefined) existing.icon = input.icon.trim().slice(0, 32) || 'file-text';
-        if (input.description !== undefined) existing.description = input.description.slice(0, 240);
-        if (input.triggerHint !== undefined) existing.triggerHint = input.triggerHint.slice(0, 200);
-        existing.promptInstruction = (input.promptInstruction ?? existing.promptInstruction).slice(0, 12_000);
-        if (outline !== undefined) existing.structureOutline = outline;
-        if (input.titleTemplate !== undefined) existing.titleTemplate = input.titleTemplate.slice(0, 120);
-        if (input.targetParentPageId !== undefined) existing.targetParentPageId = validPage(input.targetParentPageId);
-        if (input.targetPageId !== undefined) existing.targetPageId = validPage(input.targetPageId);
-        existing.writePolicy = policy;
-        if (input.showInQuickActions !== undefined) existing.showInQuickActions = Boolean(input.showInQuickActions);
-        if (input.projectId !== undefined) existing.projectId = input.projectId || null;
-        existing.updatedAt = now;
-        this.persistEntities('rulePresets', [existing.id]);
-        return existing;
-      }
+      if (!existing) throw new Error('规则预设不存在');
+      if (input.name !== undefined) existing.name = input.name.trim().slice(0, 60) || existing.name;
+      if (input.icon !== undefined) existing.icon = input.icon.trim().slice(0, 32) || 'file-text';
+      if (input.description !== undefined) existing.description = input.description.slice(0, 240);
+      if (input.triggerHint !== undefined) existing.triggerHint = input.triggerHint.slice(0, 200);
+      if (input.promptInstruction !== undefined) existing.promptInstruction = input.promptInstruction.slice(0, 12_000);
+      if (outline !== undefined) existing.structureOutline = outline;
+      if (input.titleTemplate !== undefined) existing.titleTemplate = input.titleTemplate.slice(0, 120);
+      if (input.targetParentPageId !== undefined) existing.targetParentPageId = validPage(input.targetParentPageId);
+      if (input.targetPageId !== undefined) existing.targetPageId = validPage(input.targetPageId);
+      if (policy) existing.writePolicy = policy;
+      if (input.showInQuickActions !== undefined) existing.showInQuickActions = Boolean(input.showInQuickActions);
+      if (input.projectId !== undefined) existing.projectId = validProject(input.projectId);
+      existing.updatedAt = now;
+      this.persistEntities('rulePresets', [existing.id]);
+      return existing;
     }
 
     const preset: RulePreset = {
@@ -1457,9 +1570,9 @@ export class WorkspaceStore {
       titleTemplate: (input.titleTemplate || '').slice(0, 120),
       targetParentPageId: validPage(input.targetParentPageId),
       targetPageId: validPage(input.targetPageId),
-      writePolicy: policy,
+      writePolicy: policy ?? 'create_new',
       showInQuickActions: input.showInQuickActions ?? true,
-      projectId: input.projectId || null,
+      projectId: validProject(input.projectId),
       isBuiltIn: false,
       updatedAt: now,
     };
@@ -1470,6 +1583,9 @@ export class WorkspaceStore {
 
   deleteRulePreset(presetId: string): void {
     if (!Array.isArray(this.db.rulePresets)) return;
+    const target = this.db.rulePresets.find((item) => item.id === presetId);
+    // Built-ins are re-seeded when the list is empty; deleting them one by one would just resurrect them.
+    if (!target || target.isBuiltIn) throw new Error('内置规则不能删除');
     this.db.rulePresets = this.db.rulePresets.filter((item) => item.id !== presetId);
     for (const thread of this.db.threads) {
       if (thread.activePresetId === presetId) thread.activePresetId = null;
@@ -1489,26 +1605,29 @@ export class WorkspaceStore {
 
   upsertOutputStyle(input: {
     id?: string;
-    name: string;
+    name?: string;
     description?: string;
-    instructions: string;
-    writeMode: StyleWriteMode;
+    instructions?: string;
+    writeMode?: StyleWriteMode;
   }): OutputStyle {
+    if (!this.depth) return this.atomic(() => this.upsertOutputStyle(input));
     if (!Array.isArray(this.db.outputStyles)) this.db.outputStyles = [];
-    const writeMode: StyleWriteMode = ['inherit', 'read_only', 'create_only', 'auto_write'].includes(input.writeMode)
-      ? input.writeMode
-      : 'inherit';
+    for (const key of ['name', 'description', 'instructions'] as const) {
+      if (input[key] !== undefined && typeof input[key] !== 'string') throw new Error(key + ' 必须为字符串');
+    }
+    const writeMode: StyleWriteMode | undefined = input.writeMode !== undefined
+      && ['inherit', 'read_only', 'create_only', 'auto_write'].includes(input.writeMode) ? input.writeMode : undefined;
 
     if (input.id) {
       const existing = this.db.outputStyles.find((item) => item.id === input.id);
-      if (existing) {
-        existing.name = (input.name || existing.name).trim().slice(0, 48) || existing.name;
-        if (input.description !== undefined) existing.description = input.description.slice(0, 200);
-        existing.instructions = (input.instructions ?? existing.instructions).slice(0, 8_000);
-        existing.writeMode = writeMode;
-        this.persistEntities('outputStyles', [existing.id]);
-        return existing;
-      }
+      if (!existing) throw new Error('输出风格不存在');
+      if (input.name !== undefined) existing.name = input.name.trim().slice(0, 48) || existing.name;
+      if (input.description !== undefined) existing.description = input.description.slice(0, 200);
+      if (input.instructions !== undefined) existing.instructions = input.instructions.slice(0, 8_000);
+      // A built-in style's write boundary is what projects and threads rely on; it cannot be changed.
+      if (writeMode && !existing.isBuiltIn) existing.writeMode = writeMode;
+      this.persistEntities('outputStyles', [existing.id]);
+      return existing;
     }
 
     const style: OutputStyle = {
@@ -1516,7 +1635,7 @@ export class WorkspaceStore {
       name: (input.name || '').trim().slice(0, 48) || '自定义风格',
       description: (input.description || '').slice(0, 200),
       instructions: (input.instructions || '').slice(0, 8_000),
-      writeMode,
+      writeMode: writeMode ?? 'inherit',
       isBuiltIn: false,
     };
     this.db.outputStyles.push(style);
@@ -1701,14 +1820,18 @@ export class WorkspaceStore {
     this.persist('providerVault');
   }
 
-  findResumedOperation(runId: string, fingerprint: string): ToolOperationRecord | undefined {
+  findResumedOperation(runId: string, fingerprint: string, effect?: string): ToolOperationRecord | undefined {
     const seen = new Set<string>();
     let current: string | undefined = runId;
     while (current && !seen.has(current)) {
       seen.add(current);
-      const stored = this.listToolOperations(current).find((item) => item.fingerprint === fingerprint && item.receipt.status === 'success');
+      const stored = this.listToolOperations(current).find((item) => item.receipt.status === 'success'
+        && (item.fingerprint === fingerprint || (effect !== undefined && item.effect === effect)));
       if (stored) return stored;
-      current = this.listRuns().find((run) => run.runId === current)?.continuationOf;
+      // Follow both "继续" and "重新生成" ancestry: a twice-regenerated reply must still see the first write.
+      const run = this.listRuns().find((item) => item.runId === current);
+      current = run?.continuationOf
+        ?? (run?.regenerateOf ? this.listRuns().find((item) => item.assistantMessageId === run.regenerateOf)?.runId : undefined);
     }
     return undefined;
   }

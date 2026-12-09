@@ -89,7 +89,57 @@ export const BUILT_IN_OUTPUT_STYLES: readonly OutputStyle[] = [
     writeMode: 'read_only',
     isBuiltIn: true,
   },
+  // Permission styles. Projects and threads have stored these IDs since the project feature shipped,
+  // so they must exist for the stored "只新建 / 仅对话" settings to be enforced.
+  {
+    id: 'style-create-only',
+    name: '只新建笔记',
+    description: '可以新建笔记，不修改、移动或删除已有页面',
+    instructions: '需要保存内容时新建一篇笔记，不要改动已有页面。',
+    writeMode: 'create_only',
+    isBuiltIn: true,
+  },
+  {
+    id: 'style-read-only',
+    name: '仅对话只读',
+    description: '只在对话中交流，不改动任何笔记',
+    instructions: '只在对话中回答，不要新建、修改、移动或删除任何页面。',
+    writeMode: 'read_only',
+    isBuiltIn: true,
+  },
 ];
+
+export type NotePermission = 'normal' | 'create_only' | 'read_only';
+
+/** Canonical style IDs used to store a project/thread note permission. */
+export const PERMISSION_STYLE_IDS: Readonly<Record<Exclude<NotePermission, 'normal'>, string>> = {
+  create_only: 'style-create-only',
+  read_only: 'style-read-only',
+};
+
+export function isNotePermission(value: unknown): value is NotePermission {
+  return value === 'normal' || value === 'create_only' || value === 'read_only';
+}
+
+export function styleIdForPermission(permission: NotePermission): string | null {
+  return permission === 'normal' ? null : PERMISSION_STYLE_IDS[permission];
+}
+
+const WRITE_RANK: Record<StyleWriteMode, number> = { auto_write: 0, inherit: 0, create_only: 1, read_only: 2 };
+
+/** Permission implied by a style. Unknown legacy IDs still map by their canonical permission ID. */
+export function permissionOfStyle(styles: readonly OutputStyle[] | undefined, styleId?: string | null): NotePermission {
+  if (!styleId) return 'normal';
+  if (styleId === PERMISSION_STYLE_IDS.read_only) return 'read_only';
+  if (styleId === PERMISSION_STYLE_IDS.create_only) return 'create_only';
+  const style = (styles && styles.length ? styles : BUILT_IN_OUTPUT_STYLES).find((item) => item.id === styleId);
+  return style?.writeMode === 'read_only' ? 'read_only' : style?.writeMode === 'create_only' ? 'create_only' : 'normal';
+}
+
+/** The stricter of two permissions: a project setting is a ceiling that a thread style cannot widen. */
+export function strictestPermission(...values: NotePermission[]): NotePermission {
+  return values.reduce<NotePermission>((acc, value) => (WRITE_RANK[value === 'normal' ? 'inherit' : value] > WRITE_RANK[acc === 'normal' ? 'inherit' : acc] ? value : acc), 'normal');
+}
 
 export const BUILT_IN_RULE_PRESETS: readonly RulePreset[] = [
   {

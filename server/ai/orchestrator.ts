@@ -5,7 +5,8 @@ import type { AttachmentService } from '../files/attachments';
 import type { BlobStorage } from '../app';
 import { assertModelReady, getProvidersMetadata, resolveModelRef, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
 import { buildAgentSystemPrompt, getAllowedToolNamesForAgent, isYoutubeEnabledForAgent, resolveAgentCapabilityProfile } from './agentProfiles';
-import { applyRuleToolGuardrails, compileRuleContract, mergeRuleContextScope } from './ruleCompiler';
+import { applyPermissionCeiling, applyRuleToolGuardrails, compileRuleContract, mergeRuleContextScope } from './ruleCompiler';
+import { permissionOfStyle } from '../../src/lib/workspaceRules';
 import { workspaceTools, getToolSchemasForAllowed, getCompactSchemasForAllowed } from './tools';
 import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
 import {
@@ -113,10 +114,44 @@ export class AgentOrchestrator {
     }
   }
 
+  /**
+   * Invariant: a run stored as `running` has an executor in this isolate. When its terminal write failed
+   * (storage error) nothing would ever finish it, blocking the thread and leaving subscribers waiting.
+   */
+  private recoverOrphans(): void {
+    for (const stored of this.store.listRuns()) {
+      if (stored.state !== 'running' || this.running.has(stored.runId)) continue;
+      const live = this.live.get(stored.runId);
+      try {
+        if (live) {
+          this.finish(live, 'interrupted', '任务执行中断，已保留收到的内容和已完成的操作。');
+          this.live.delete(stored.runId);
+        } else {
+          this.finalize(structuredClone(stored), 'interrupted', '任务执行中断，已保留收到的内容和已完成的操作。');
+        }
+      } catch {
+        // Storage is still failing; the next call retries.
+      }
+    }
+  }
+
+  /** Identifiers of an already accepted request (idempotent retry), or undefined for a new request. */
+  acceptedRequest(input: Pick<RunInput, 'requestId' | 'threadId' | 'prompt' | 'regenerateOf'>) {
+    const previous = this.store.listRuns().find((run) => run.requestId === input.requestId);
+    if (!previous) return undefined;
+    // A retry must describe the same request; a reused ID with different content is a client bug.
+    const sameThread = !input.threadId || input.threadId === previous.threadId;
+    const original = this.store.getMessage(previous.userMessageId)?.content;
+    const samePrompt = Boolean(input.regenerateOf) || original === undefined || original === (typeof input.prompt === 'string' ? input.prompt : '').trim();
+    if (!sameThread || !samePrompt) throw new Error('requestId 已用于不同的请求');
+    return this.identifiers(previous);
+  }
+
   startRun(input: RunInput) {
     if (!/^[A-Za-z0-9_-]{8,100}$/.test(input.requestId)) throw new Error('需要有效的 requestId');
-    const previous = this.store.listRuns().find((run) => run.requestId === input.requestId);
-    if (previous) return this.identifiers(previous);
+    const accepted = this.acceptedRequest(input);
+    if (accepted) return accepted;
+    this.recoverOrphans();
     const regenerating = typeof input.regenerateOf === 'string' && input.regenerateOf.length > 0;
     const prompt = input.prompt?.trim() ?? '';
     if (!regenerating && (!prompt || prompt.length > 200_000)) throw new Error('请输入有效的指令');
@@ -157,8 +192,15 @@ export class AgentOrchestrator {
 
       const resolvedProjectId = input.projectId !== undefined ? input.projectId : existing?.projectId ?? null;
       const resolvedProject = resolvedProjectId ? this.store.getProject(resolvedProjectId) : null;
-      const resolvedStyleId = input.styleId !== undefined ? input.styleId : existing?.styleId ?? resolvedProject?.defaultStyleId ?? null;
-      const resolvedPresetId = input.presetId !== undefined ? input.presetId : existing?.activePresetId ?? null;
+      // A thread stores only its own explicit style. The project's default is resolved at run time, so a
+      // later project permission change applies to its existing threads instead of being frozen into them.
+      const requestedStyleId = input.styleId !== undefined ? input.styleId : existing?.styleId ?? null;
+      const resolvedStyleId = requestedStyleId && this.store.getOutputStyle(requestedStyleId) ? requestedStyleId : null;
+      const requestedPresetId = input.presetId !== undefined ? input.presetId : existing?.activePresetId ?? null;
+      const requestedPreset = requestedPresetId ? this.store.getRulePreset(requestedPresetId) : null;
+      // A project-bound preset only applies inside its own project.
+      const resolvedPresetId = requestedPreset && (!requestedPreset.projectId || requestedPreset.projectId === (resolvedProject?.id ?? null))
+        ? requestedPreset.id : null;
 
       const thread = existing || this.store.createThread({
         title: deriveThreadTitle(prompt), modelRef: input.modelRef, agentId: input.agentId, scope,
@@ -187,6 +229,14 @@ export class AgentOrchestrator {
       const priorRoot = prior
         ? prior.rootInstruction || existing?.messages.find((message) => message.id === prior.userMessageId)?.content
         : replaced ? replaced.run?.rootInstruction || userMessage!.content : undefined;
+      // A tapped choice sends model-written reply text. Authorize with what the card showed the user.
+      let authorizationText: string | undefined;
+      if (input.origin === 'choice' && existing) {
+        const options = existing.messages.filter((message) => message.role === 'assistant' && !message.supersededBy).at(-1)?.toolReceipts
+          ?.flatMap((receipt) => receipt.choices?.options ?? []) ?? [];
+        const tapped = options.find((option) => option.reply.trim() === prompt);
+        if (tapped) authorizationText = [tapped.label, tapped.description].filter(Boolean).join('：');
+      }
       const now = new Date().toISOString();
       const run: AiRunSnapshot = {
         runId: 'run-' + crypto.randomUUID(), requestId: input.requestId, threadId: thread.id,
@@ -200,6 +250,7 @@ export class AgentOrchestrator {
         regenerateOf: replaced?.message.id,
         origin: input.origin,
         confirmDestructive: input.origin === 'choice' || Boolean(prior?.confirmDestructive) || Boolean(replaced?.run?.confirmDestructive) || undefined,
+        authorizationText: authorizationText ?? prior?.authorizationText ?? replaced?.run?.authorizationText,
         progress: { phase: 'queued', since: now },
       };
       this.store.saveRun(run);
@@ -479,12 +530,19 @@ export class AgentOrchestrator {
         if (!thread || !latest) throw new Error('对话已不存在');
       }
       const rawScope = snapshot.scope || thread.scope;
-      const activeProjectId = snapshot.projectId ?? thread.projectId ?? null;
+      // The run snapshot is authoritative (an explicit null means "none"); older snapshots fall back to the thread.
+      const pick = <T>(fromRun: T | null | undefined, fromThread: T | null | undefined): T | null =>
+        (fromRun !== undefined ? fromRun : fromThread) ?? null;
+      const activeProjectId = pick(snapshot.projectId, thread.projectId);
       const activeProject = activeProjectId ? this.store.getProject(activeProjectId) : null;
-      const activeStyleId = snapshot.styleId ?? thread.styleId ?? activeProject?.defaultStyleId ?? null;
+      const projectPermission = permissionOfStyle(this.store.listOutputStyles(), activeProject?.defaultStyleId);
+      const activeStyleId = pick(snapshot.styleId, thread.styleId) ?? activeProject?.defaultStyleId ?? null;
       const activeStyle = activeStyleId ? this.store.getOutputStyle(activeStyleId) : null;
-      const activePresetId = snapshot.presetId ?? thread.activePresetId ?? null;
-      const activePreset = activePresetId ? this.store.getRulePreset(activePresetId) : null;
+      const presetCandidate = pick(snapshot.presetId, thread.activePresetId);
+      const storedPreset = presetCandidate ? this.store.getRulePreset(presetCandidate) : null;
+      const activePreset = storedPreset && (!storedPreset.projectId || storedPreset.projectId === activeProject?.id) ? storedPreset : null;
+      // `scope` (with project knowledge / preset target pages) feeds context only. Authorization uses the
+      // pages the user referenced: a pinned knowledge page is not "this page" for a delete instruction.
       const scope = mergeRuleContextScope(rawScope, activeProject, activePreset, this.store);
       const overrides = this.overrides();
       const model = getProvidersMetadata(overrides).flatMap((provider) => provider.models).find((option) => option.id === snapshot.modelRef);
@@ -507,7 +565,8 @@ export class AgentOrchestrator {
         rawAllowedTools && youtubeToolsEnabled
           ? new Set([...rawAllowedTools, 'search_youtube_videos', 'get_youtube_transcript'])
           : rawAllowedTools;
-      const allowedTools = applyRuleToolGuardrails(baseAllowedTools, allToolNames, activeStyle, activePreset);
+      const allowedTools = applyPermissionCeiling(
+        applyRuleToolGuardrails(baseAllowedTools, allToolNames, activeStyle, activePreset), allToolNames, projectPermission);
       let youtubeNotes: string[] = [];
       if (youtubeContextDetected) {
         const prefetched = await this.prefetchYoutubeUrls(run, latest, signal);
@@ -522,6 +581,7 @@ export class AgentOrchestrator {
         store: this.store,
         globalRules: this.store.getGlobalRules(),
         project: activeProject,
+        projectPermission,
         preset: activePreset,
         style: activeStyle,
         availablePresets: this.store.listRulePresets(),
@@ -544,9 +604,11 @@ export class AgentOrchestrator {
         + uiReplyRulesForPrompt(latest.content);
       const previous = snapshot.continuationOf ? this.getRun(snapshot.continuationOf) : null;
       const replacedRun = snapshot.regenerateOf ? this.store.listRuns().find((item) => item.assistantMessageId === snapshot.regenerateOf) : undefined;
-      const bypassFastPath = Boolean(activePreset || activeStyle?.writeMode === 'read_only' || activeStyle?.writeMode === 'create_only' || activeProject?.instructions?.trim());
+      // Projects carry rules, a default folder and a permission ceiling that the local shortcuts don't model.
+      // Choice replies are model-written text, so they never trigger local write shortcuts either.
+      const bypassFastPath = Boolean(activePreset || activeProject || snapshot.authorizationText || activeStyle?.writeMode === 'read_only' || activeStyle?.writeMode === 'create_only');
       if (this.opt.fastPath !== false && !bypassFastPath) {
-        const match = await tryFastPath({ store: this.store, prompt: latest.content, scope,
+        const match = await tryFastPath({ store: this.store, prompt: latest.content, scope: rawScope,
           runId: snapshot.runId, threadId: thread.id, timeZone, now, allowedTools, capabilityProfile,
           forceConfirm: Boolean(snapshot.confirmDestructive), customInstructions: agent?.instructions,
           hasAttachments: Boolean(latest.attachments?.length), isRegenerate: Boolean(snapshot.regenerateOf),
@@ -704,7 +766,7 @@ export class AgentOrchestrator {
       preparedAt = Date.now();
       const result = await runAgentTurn({
         store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, reasoningEffort: snapshot.reasoningEffort, overrides, systemInstruction: effectiveSystem, history, budget,
-        userInstruction: composeInstruction(snapshot.rootInstruction, latest.content), scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
+        userInstruction: snapshot.authorizationText ?? composeInstruction(snapshot.rootInstruction, latest.content), scope: rawScope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
         resumeFrom: previous?.runId ?? replacedRun?.runId, attachments: this.attachments, youtube: this.youtube, timeZone, allowedTools,
         forceConfirm: Boolean(snapshot.confirmDestructive), capabilityProfile,
@@ -812,6 +874,7 @@ export class AgentOrchestrator {
   }
 
   cancelRun(runId: string): boolean {
+    this.recoverOrphans();
     const snapshot = this.getRun(runId);
     if (!snapshot || !active(snapshot)) return false;
     const run = this.liveRun(snapshot);
@@ -865,9 +928,14 @@ export class AgentOrchestrator {
   }
 
   hasQueued(): boolean { return this.store.listRuns().some((run) => run.state === 'queued'); }
-  hasActive(): boolean { return this.running.size > 0 || this.store.listRuns().some(active); }
+  hasActive(): boolean {
+    if (this.running.size > 0) return true;
+    this.recoverOrphans();
+    return this.store.listRuns().some(active);
+  }
 
   subscribe(runId: string, after: number, listener: (event: AgentRunEvent) => void): () => void {
+    this.recoverOrphans();
     const snapshot = this.getRun(runId);
     if (!snapshot) throw new Error('运行记录不存在');
     if (!active(snapshot)) {

@@ -144,6 +144,10 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 function clientIp(c: Context): string {
+  // On Node the forwarding headers are client-controlled (a random cf-connecting-ip per request would get
+  // unlimited login attempts); trust them only behind a proxy that sets them. Workers set cf-connecting-ip.
+  const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket;
+  if (socket && process.env.MYNOTION_TRUST_PROXY !== '1') return socket.remoteAddress || 'local';
   return c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
 }
 
@@ -168,6 +172,7 @@ export function createApiApp(deps: AppDeps): Hono {
   const confirmingOps = new Set<string>();
   const compactingThreads = new Set<string>();
   const jsonCache = new VersionCache<string>(24, (value) => value.length <= 256_000);
+  const etagCache = new VersionCache<string>(64);
   const cachedJson = (c: Context, key: string, version: string, build: () => unknown) =>
     c.body(jsonCache.get(key, version, () => JSON.stringify(build())), 200, { 'Content-Type': 'application/json; charset=UTF-8' });
 
@@ -351,13 +356,18 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/pages/:id', (c) => {
     const page = store.getPageMeta(c.req.param('id'));
     if (!page) return c.json({ error: '页面不存在' }, 404);
+    // The ETag is a hash of the exact response. A per-process counter repeats after a restart (a stale page
+    // could be answered 304), and a global edit counter changes on every edit anywhere (a 304 never happens).
     const version = store.cacheVersion('pages', 'blocks');
-    const etag = `"page-${page.id}-r${page.revision}-v${version}-${supportsSymbolIcons(c) ? 'symbol-v1' : 'legacy'}"`;
+    const body = jsonCache.get('page:' + page.id, version, () => JSON.stringify(store.getPage(page.id)));
+    const digest = etagCache.get('page:' + page.id, version + ':' + body.length,
+      () => crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27));
+    const etag = `"p-${digest}-${supportsSymbolIcons(c) ? 's1' : 'l'}"`;
     c.header('ETag', etag);
     if (c.req.header('If-None-Match') === etag) {
       return c.body(null, 304);
     }
-    return cachedJson(c, 'page:' + page.id, version, () => store.getPage(page.id));
+    return c.body(body, 200, { 'Content-Type': 'application/json; charset=UTF-8' });
   });
 
   app.post('/api/pages', async (c) => {
@@ -734,7 +744,6 @@ export function createApiApp(deps: AppDeps): Hono {
 
   // ---- Agent runs (SSE) ----
   app.post('/api/ai/runs', async (c) => {
-    if (rateLimited(providerTestTimestamps, 'run:' + clientIp(c), 35)) return c.json({ error: '新任务发起过于频繁' }, 429);
     try {
       const body = await c.req.json<{
         requestId?: string; threadId?: string | null; prompt: string; modelRef?: string; agentId?: string;
@@ -742,6 +751,13 @@ export function createApiApp(deps: AppDeps): Hono {
         regenerateOf?: string; origin?: string; reasoningEffort?: ReasoningEffort;
         projectId?: string | null; styleId?: string | null; presetId?: string | null;
       }>();
+      // A retry of an accepted request must reach the requestId dedupe: rejecting it here (rate limit,
+      // compaction in progress) would make the client discard a run that is already executing.
+      const accepted = typeof body.requestId === 'string'
+        ? orchestrator.acceptedRequest({ requestId: body.requestId, threadId: body.threadId, prompt: body.prompt, regenerateOf: body.regenerateOf })
+        : undefined;
+      if (accepted) return c.json(accepted, 201);
+      if (rateLimited(providerTestTimestamps, 'run:' + clientIp(c), 35)) return c.json({ error: '新任务发起过于频繁' }, 429);
       if (body.reasoningEffort !== undefined && !isReasoningEffort(body.reasoningEffort)) return c.json({ error: '思考强度参数无效' }, 400);
       if (body.threadId && compactingThreads.has(body.threadId)) return c.json({ error: '该对话正在整理上下文，请稍后发送' }, 409);
       const overrides = providers.read();

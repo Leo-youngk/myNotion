@@ -66,6 +66,9 @@ async function bootstrapServer() {
         hmr: !disableHmr,
         ws: { server: httpServer },
         watch: disableHmr ? null : {},
+        // The dev server serves project files; the workspace database and attachments must never be among them.
+        fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '.data/**', '**/.data/**',
+          ...(path.relative(process.cwd(), DATA_DIR).startsWith('..') ? [] : [path.relative(process.cwd(), DATA_DIR) + '/**'])] },
       },
       appType: 'spa',
     });
@@ -80,7 +83,12 @@ async function bootstrapServer() {
     });
   }
 
-  const host = process.env.HOST?.trim() || '0.0.0.0';
+  // Without an access code the API (export, restore, saved provider keys) is open, so listen on loopback
+  // unless the operator explicitly chooses an address.
+  const host = process.env.HOST?.trim() || (accessCode() ? '0.0.0.0' : '127.0.0.1');
+  if (!accessCode() && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+    console.warn('ACCESS_CODE is not set: the workspace API is reachable without authentication on ' + host);
+  }
   httpServer.listen(PORT, host, () => {
     console.log(`myNotion listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${PORT}`);
   });
