@@ -218,6 +218,11 @@
     height: var(--viewport-height, 100dvh);
   }
 
+  /* The keyboard covers the tab bar's place: hide it in the same frame as the viewport resize (see docs/VIEWPORT.md). */
+  :root[data-keyboard-open] .claude-tabbar {
+    display: none;
+  }
+
   /* Prevent iOS auto-zoom on form focus & eliminate 300ms tap jitter */
   input,
   textarea,

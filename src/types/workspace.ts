@@ -596,6 +596,8 @@ export interface ToolOperationRecord {
   taskId: string;
   toolCallId: string;
   fingerprint: string;
+  /** Arguments without revision fields: identifies the same intended change made against a newer revision. */
+  effect?: string;
   receipt: ToolReceipt;
   modelOutput: Record<string, unknown>;
   executedAt: string;

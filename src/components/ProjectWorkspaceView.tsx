@@ -55,6 +55,7 @@ function ClaudeSheetOverlay({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.16 }}
+      data-layout-fixed="modal backdrop over the whole frame"
       className="fixed inset-0 z-[1200] bg-black/40 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
       onClick={onClose}
     >
@@ -555,7 +556,7 @@ export function ProjectWorkspaceView({
           <AnimatePresence>
             {menuOpen && (
               <>
-                <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
+                <div data-layout-fixed="click-away layer for the project menu" className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
                 <motion.div
                   initial={{ opacity: 0, scale: 0.94, y: -4 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -688,7 +689,7 @@ export function ProjectWorkspaceView({
             {(startDrag) => (
               <form
                 onSubmit={handleSaveInstructionsSheet}
-                className="max-h-[86dvh] overflow-y-auto px-5 pt-2 sm:pt-4 pb-6 space-y-5"
+                className="max-h-[calc(var(--viewport-height)*0.86)] overflow-y-auto px-5 pt-2 sm:pt-4 pb-6 space-y-5"
               >
                 <div
                   onPointerDown={startDrag}
@@ -810,7 +811,7 @@ export function ProjectWorkspaceView({
         {showFilesSheet && (
           <ClaudeSheetOverlay onClose={() => setShowFilesSheet(false)} maxWidthClass="sm:max-w-[480px]">
             {(startDrag) => (
-              <div className="max-h-[82dvh] flex flex-col overflow-hidden">
+              <div className="max-h-[calc(var(--viewport-height)*0.82)] flex flex-col overflow-hidden">
                 <div
                   onPointerDown={startDrag}
                   className="px-5 pt-2 sm:pt-4 pb-3 flex items-center justify-between touch-none"

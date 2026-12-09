@@ -85,7 +85,7 @@ import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
 import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
 import { lazyWithReload, useStableCallback } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
-import { useKeyboardOpen } from '../lib/viewport';
+import { readVisualViewport, useKeyboardOpen } from '../lib/viewport';
 import { useComposerPlacement } from '../hooks/useComposerPlacement';
 import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
@@ -412,6 +412,21 @@ interface AiChatPanelProps {
   pendingInitialPrompt?: { text: string; requestId: string } | null;
   consumeLaunch?: (requestId: string) => boolean;
   canPersistDraft?: () => boolean;
+  /**
+   * "引用此页问 AI": pages (and an optional selection) to attach to the conversation on screen. Applied once per id,
+   * then acknowledged so a later remount does not attach them again.
+   */
+  pageReference?: { id: number; scope: ContextScope } | null;
+  onPageReferenceHandled?: (id: number) => void;
+}
+
+/** Adds referenced pages to a scope without dropping the pages already attached. */
+export function mergeReferencedScope(current: ContextScope, added: ContextScope): ContextScope {
+  return {
+    mode: 'page',
+    pageIds: [...current.pageIds, ...added.pageIds.filter((id) => !current.pageIds.includes(id))],
+    selection: added.selection ?? current.selection,
+  };
 }
 
 /** Pending confirmation cards older than this can't be confirmed anymore (server enforces the same). */
@@ -471,6 +486,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   pendingInitialPrompt = null,
   consumeLaunch,
   canPersistDraft,
+  pageReference = null,
+  onPageReferenceHandled,
 }) => {
   const globalAiAvatar = useGlobalAiAvatar();
   const effectiveAiAvatar = propAiAvatar ?? globalAiAvatar;
@@ -573,6 +590,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const blankDraftKey = activeProjectId ? `project:${activeProjectId}:` : 'blank:';
   const draftKey = 'chat-draft:' + (activeThreadId ?? blankDraftKey + initialScope.pageIds.join(','));
   const draftTouched = useRef(false);
+  /** Pages referenced into this conversation ("引用此页问 AI"); thread copies and drafts loaded later keep them. */
+  const referencedScope = useRef<ContextScope | null>(null);
+  const handledReference = useRef<number | null>(null);
   const pendingDraft = useRef<{ key: string; data: ComposerDraft } | null>(null);
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
@@ -795,6 +815,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     stickTimerRef.current = null;
     modalPullActiveRef.current = false;
     draftTouched.current = false;
+    referencedScope.current = null;
     setLatestRun(null);
     activeThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
@@ -892,7 +913,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setAgentId(t.agentId || initialDefaultsRef.current.initialAgentId);
     setModelRef(t.modelRef || initialDefaultsRef.current.defaultModelRef);
     setReasoningEffort(t.reasoningEffort ?? 'auto');
-    setScope(t.scope || { mode: 'workspace', pageIds: [] });
+    const loadedScope: ContextScope = t.scope || { mode: 'workspace', pageIds: [] };
+    setScope(referencedScope.current ? mergeReferencedScope(loadedScope, referencedScope.current) : loadedScope);
     setProjectId(t.projectId ?? null);
     setStyleId(t.styleId || DEFAULT_STYLE_ID);
     setActivePresetId(t.activePresetId ?? null);
@@ -977,7 +999,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       draftTouched.current = true;
       setInput(draft.text || '');
       setAttachments(draft.attachments || []);
-      if (draft.scope) setScope(draft.scope);
+      if (draft.scope) setScope(referencedScope.current ? mergeReferencedScope(draft.scope, referencedScope.current) : draft.scope);
       pendingRequest.current = draft.request || null;
     }).catch(() => {
       if (!cancelled) setErrorBanner('对话草稿的本地存储不可用');
@@ -1086,7 +1108,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       if (!el) return;
       const prevScrollTop = el.scrollTop;
       const wasAtBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 8;
-      const viewportHeight = Math.round(window.visualViewport?.height ?? window.innerHeight);
+      const viewportHeight = Math.round(readVisualViewport().height);
 
       // Measure natural scrollHeight cleanly, then restore scrollTop so editing mid-draft never jumps.
       el.style.height = '0px';
@@ -1675,6 +1697,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const toggleScopePage = (pid: string) => {
     draftTouched.current = true;
+    referencedScope.current = null; // The scope is edited by hand from here on.
     setScope((prev) => {
       const exists = prev.pageIds.includes(pid);
       const nextIds = exists ? prev.pageIds.filter((x) => x !== pid) : [...prev.pageIds, pid];
@@ -1739,6 +1762,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       setInput((current) => current || text);
     });
   }, [pendingInitialPrompt, consumeLaunch]);
+
+  // "引用此页问 AI" attaches to the conversation on screen. It used to change only App's scope for the next new chat,
+  // so with a conversation already open the page was silently dropped.
+  useEffect(() => {
+    if (!pageReference || handledReference.current === pageReference.id) return;
+    handledReference.current = pageReference.id;
+    onPageReferenceHandled?.(pageReference.id);
+    const added = pageReference.scope;
+    referencedScope.current = referencedScope.current ? mergeReferencedScope(referencedScope.current, added) : added;
+    setScope((current) => mergeReferencedScope(current, added));
+  }, [pageReference, onPageReferenceHandled]);
 
   const visibleThreadMessages = useMemo(() => messages.filter((m) => !m.supersededBy), [messages]);
   const isBlank = visibleThreadMessages.length === 0 && !loadingThread && !loadThreadError;
@@ -2396,9 +2430,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </div>
             )}
 
-            {/* Single-Row Resting Pill (Matches Screenshot 1) vs Multi-Line Expanded Pill */}
-            {!composerExpanded ? (
-              <div className="flex items-center gap-2 min-h-[36px]">
+            {/* The resting pill and the expanded card share ONE textarea element. Swapping two textareas when the
+                draft passed 36 characters dropped focus mid-typing: the iPhone keyboard closed and the Chinese IME
+                composition was cut off. Only the surrounding layout changes. */}
+            <div className={composerExpanded ? 'flex flex-col gap-2' : 'flex items-center gap-2 min-h-[36px]'}>
+              {!composerExpanded && (
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
@@ -2408,55 +2444,66 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 >
                   <Plus className="w-[18px] h-[18px]" strokeWidth={1.9} />
                 </button>
-
-                <textarea
-                  ref={textareaRef}
-                  value={input}
-                  rows={1}
-                  enterKeyHint={
-                    typeof window !== 'undefined' &&
-                    window.matchMedia?.('(pointer: coarse)').matches &&
-                    window.innerWidth < 768
-                      ? 'enter'
-                      : 'send'
-                  }
-                  placeholder={activeProject ? `向 ${activeProject.name} 提问` : '向 Claude 提问'}
-                  aria-label="向 Claude 提问"
-                  onFocus={() => setComposerFocused(true)}
-                  onBlur={() => setComposerFocused(false)}
-                  onScroll={(e) => syncTextareaMask(e.currentTarget)}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    draftTouched.current = true;
-                    setInput(val);
-                  }}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={() => {
-                    isComposingRef.current = false;
-                  }}
-                  onKeyDown={(e) => {
-                    const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-                    if (e.key === 'Enter' && !composing) {
-                      if (e.metaKey || e.ctrlKey) {
-                        e.preventDefault();
-                        void handleSend();
-                        return;
-                      }
-                      const isTouchPhone =
-                        typeof window !== 'undefined' &&
-                        window.matchMedia?.('(pointer: coarse)').matches &&
-                        window.innerWidth < 768;
-                      if (!e.shiftKey && !isTouchPhone) {
-                        e.preventDefault();
-                        void handleSend();
-                      }
+              )}
+              <textarea
+                key="composer-input"
+                ref={textareaRef}
+                value={input}
+                rows={1}
+                enterKeyHint={
+                  typeof window !== 'undefined' &&
+                  window.matchMedia?.('(pointer: coarse)').matches &&
+                  window.innerWidth < 768
+                    ? 'enter'
+                    : 'send'
+                }
+                placeholder={
+                  composerExpanded && activePreset
+                    ? `输入内容，将按「${activePreset.name}」执行…`
+                    : activeProject
+                    ? `向 ${activeProject.name} 提问`
+                    : '向 Claude 提问'
+                }
+                aria-label="向 Claude 提问"
+                onFocus={() => setComposerFocused(true)}
+                onBlur={() => setComposerFocused(false)}
+                onScroll={(e) => syncTextareaMask(e.currentTarget)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  draftTouched.current = true;
+                  setInput(val);
+                }}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false;
+                }}
+                onKeyDown={(e) => {
+                  const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+                  if (e.key === 'Enter' && !composing) {
+                    if (e.metaKey || e.ctrlKey) {
+                      e.preventDefault();
+                      void handleSend();
+                      return;
                     }
-                  }}
-                  className="notion-composer-input flex-1 min-w-0 bg-transparent resize-none text-[15.5px] leading-[1.45] py-1 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none whitespace-nowrap overflow-hidden"
-                />
-
+                    const isTouchPhone =
+                      typeof window !== 'undefined' &&
+                      window.matchMedia?.('(pointer: coarse)').matches &&
+                      window.innerWidth < 768;
+                    if (!e.shiftKey && !isTouchPhone) {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }
+                }}
+                className={
+                  composerExpanded
+                    ? 'notion-composer-input w-full bg-transparent resize-none text-[15.5px] leading-[1.5] py-0.5 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none'
+                    : 'notion-composer-input flex-1 min-w-0 bg-transparent resize-none text-[15.5px] leading-[1.45] py-1 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none whitespace-nowrap overflow-hidden'
+                }
+              />
+              {!composerExpanded && (
                 <div className="flex items-center shrink-0">
                   <button
                     type="button"
@@ -2477,63 +2524,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     )}
                   </button>
                 </div>
-              </div>
-            ) : (
-              <>
-                <textarea
-                  ref={textareaRef}
-                  value={input}
-                  rows={1}
-                  enterKeyHint={
-                    typeof window !== 'undefined' &&
-                    window.matchMedia?.('(pointer: coarse)').matches &&
-                    window.innerWidth < 768
-                      ? 'enter'
-                      : 'send'
-                  }
-                  placeholder={
-                    activePreset
-                      ? `输入内容，将按「${activePreset.name}」执行…`
-                      : activeProject
-                      ? `向 ${activeProject.name} 提问`
-                      : '向 Claude 提问'
-                  }
-                  aria-label="向 Claude 提问"
-                  onFocus={() => setComposerFocused(true)}
-                  onBlur={() => setComposerFocused(false)}
-                  onScroll={(e) => syncTextareaMask(e.currentTarget)}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    draftTouched.current = true;
-                    setInput(val);
-                  }}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={() => {
-                    isComposingRef.current = false;
-                  }}
-                  onKeyDown={(e) => {
-                    const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
-                    if (e.key === 'Enter' && !composing) {
-                      if (e.metaKey || e.ctrlKey) {
-                        e.preventDefault();
-                        void handleSend();
-                        return;
-                      }
-                      const isTouchPhone =
-                        typeof window !== 'undefined' &&
-                        window.matchMedia?.('(pointer: coarse)').matches &&
-                        window.innerWidth < 768;
-                      if (!e.shiftKey && !isTouchPhone) {
-                        e.preventDefault();
-                        void handleSend();
-                      }
-                    }
-                  }}
-                  className="notion-composer-input w-full bg-transparent resize-none text-[15.5px] leading-[1.5] py-0.5 text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
-                />
-
+              )}
+              {composerExpanded && (
                 <div className="notion-composer-toolbar">
                   <div className="notion-composer-add">
                     <button
@@ -2601,8 +2593,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     </button>
                   </div>
                 </div>
-              </>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>

@@ -471,6 +471,14 @@ export function getPageSync(pageId: string): PageSync {
   return sync;
 }
 
+/**
+ * The revision this device already holds for a page (its own committed save, or the last copy it absorbed), read
+ * without opening a sync session. A change event at or below it describes what this device already shows.
+ */
+export function knownPageRevision(pageId: string): number | undefined {
+  return sessions.get(pageId)?.record.snapshot?.revision;
+}
+
 export function clearPageSyncSessions() {
   sessions.forEach((session) => session.dispose());
   sessions.clear();

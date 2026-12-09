@@ -18,7 +18,7 @@ import { generateUuid } from './lib/uuid';
 import { resetAfterCloudRestore } from './lib/workspaceReset';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
-import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, persistLocalPageDrafts, replayOfflineQueue, unsyncedDraftKeys } from './lib/offlineSync';
+import { clearPageSyncSessions, getPageSync, knownPageRevision, PAGE_SYNC_EVENT, persistLocalPageDrafts, replayOfflineQueue, unsyncedDraftKeys } from './lib/offlineSync';
 import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCache';
 import { blocksToMarkdown } from './lib/workspaceLogic';
 import { clearPagePresentations } from './lib/pagePresentation';
@@ -31,7 +31,6 @@ import { createThrottledWriter } from './lib/shellPersist';
 import { CoalescedTask } from './lib/coalescedTask';
 import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
-import { useKeyboardOpen } from './lib/viewport';
 import { ClaudeSidebar } from './components/ClaudeSidebar';
 import { ClaudeBottomTabs, type ClaudePrimaryTab } from './components/ClaudeBottomTabs';
 import { ClaudeChatsListView, ClaudeNotesListView } from './components/ClaudeListsView';
@@ -214,6 +213,11 @@ export default function App() {
   });
   const [pendingQuickAction, setPendingQuickAction] = useState<PendingQuickAction | null>(null);
   const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ text: string; requestId: string } | null>(null);
+  /** "引用此页问 AI" for the conversation on screen; cleared once the chat panel has applied it. */
+  const [pageReference, setPageReference] = useState<{ id: number; scope: ContextScope } | null>(null);
+  const handlePageReferenceHandled = useCallback((id: number) => {
+    setPageReference((current) => (current?.id === id ? null : current));
+  }, []);
   const queuedLaunch = useRef<string | null>(null);
   const consumeLaunch = useCallback((requestId: string) => {
     if (queuedLaunch.current !== requestId) return false;
@@ -222,7 +226,6 @@ export default function App() {
     setPendingQuickAction(null);
     return true;
   }, []);
-  const isKeyboardOpen = useKeyboardOpen();
 
   // Sidebar & Split-Screen Canvas State
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
@@ -455,6 +458,7 @@ export default function App() {
     queuedLaunch.current = null;
     setPendingInitialPrompt(null);
     setPendingQuickAction(null);
+    setPageReference(null);
     setNeedsLogin(true);
     setSessionOpen(false);
     dataRef.current = null;
@@ -699,7 +703,12 @@ export default function App() {
       const removedThreads = new Set<string>();
       for (const event of events) {
         if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
-        else if ('page' in event) { changedPages.add(event.entityId); removedPages.delete(event.entityId); }
+        else if ('page' in event) {
+          removedPages.delete(event.entityId);
+          // This device's own save comes back as an event. It already holds that revision (the cache was committed
+          // when the save returned), so refetching would only download what it just sent, once per autosave.
+          if (event.page.revision > (knownPageRevision(event.entityId) ?? 0)) changedPages.add(event.entityId);
+        }
         if ('pageId' in event) changedPages.add(event.pageId);
         if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
         if (event.type === 'thread.updated' && event.source === 'ai') {
@@ -818,6 +827,7 @@ export default function App() {
       queuedLaunch.current = null;
       setPendingInitialPrompt(null);
       setPendingQuickAction(null);
+      setPageReference(null);
       const targetProjectId = opts?.projectId ?? null;
       const proj = targetProjectId ? dataRef.current?.projects?.find((p) => p.id === targetProjectId) : null;
       const nextSession: ChatSessionState = {
@@ -855,6 +865,7 @@ export default function App() {
     queuedLaunch.current = null;
     setPendingInitialPrompt(null);
     setPendingQuickAction(null);
+    setPageReference(null);
     setMobileDrawerOpen(false);
     setDesktopModal(null);
     setSplitExpanded(false);
@@ -1033,7 +1044,9 @@ export default function App() {
 
   useEffect(() => {
     const onSaved = (event: Event) => {
-      handlePageMutated((event as CustomEvent<PageWithBlocks>).detail);
+      const saved = (event as CustomEvent<PageWithBlocks>).detail;
+      pageCache.commit(saved);
+      handlePageMutated(saved);
       void handleWorkspaceMutated();
     };
     window.addEventListener(PAGE_SYNC_EVENT, onSaved);
@@ -1150,6 +1163,7 @@ export default function App() {
       };
       setSplitExpanded(false);
       setMainView('chat');
+      setPageReference({ id: Date.now(), scope });
       setChatSession((prev) => ({
         ...prev,
         scope,
@@ -1588,6 +1602,8 @@ export default function App() {
           pendingQuickAction={pendingQuickAction}
           pendingInitialPrompt={pendingInitialPrompt}
           consumeLaunch={consumeLaunch}
+          pageReference={pageReference}
+          onPageReferenceHandled={handlePageReferenceHandled}
           canPersistDraft={() => !needsLoginRef.current}
           focusRequestKey={chatSession.focusKey}
           onClose={() => handleStartNewChat({ projectId: chatSession.projectId })}
@@ -1751,6 +1767,7 @@ export default function App() {
           {/* Mobile Drawer Underlay (Exact Screenshot 2: drawer sits at left while main stage slides right) */}
           {!isDesktop && (
             <motion.div
+              data-layout-fixed="mobile drawer under the sliding stage; spans the frame height"
               aria-hidden={!mobileDrawerOpen}
               inert={!mobileDrawerOpen}
               style={{ opacity: drawerOpacity, x: drawerUnderlayX }}
@@ -1801,8 +1818,9 @@ export default function App() {
                   </ErrorBoundary>
                 </div>
 
-                {/* Authentic iOS 26 Claude Bottom Tab Bar (Mobile only, auto-hides when keyboard opens) */}
-                {!isDesktop && !isKeyboardOpen && (
+                {/* Mobile tab bar. The keyboard hides it in CSS (:root[data-keyboard-open]) in the same frame as the
+                    viewport resize; unmounting it re-rendered the whole shell on every keyboard open and close. */}
+                {!isDesktop && (
                   <ClaudeBottomTabs
                     activeTab={activePrimaryTab}
                     onSelectTab={handleSelectPrimaryTab}

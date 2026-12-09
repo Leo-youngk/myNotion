@@ -813,7 +813,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({
         }}
       >
         {activeCover && (
-          <div className={`group relative h-[24vh] max-h-[240px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
+          <div className={`group relative h-[calc(var(--app-height)*0.24)] max-h-[240px] min-h-[120px] w-full bg-gradient-to-r ${activeCover.style}`}>
             {!isReadOnly && (
               <button
                 type="button"
