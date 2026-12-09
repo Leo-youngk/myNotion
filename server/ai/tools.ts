@@ -10,12 +10,13 @@ import type { AttachmentService } from '../files/attachments';
 import type { WorkspaceDatabase } from '../db/seed';
 import { getAllowedToolNames, YOUTUBE_TOOL_NAMES } from './agentProfiles';
 import { resolveModelRef } from './providers';
-import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
+import { explicitlyRequestsMajorRewrite, explicitlyChangesAgentInstructions, explicitlyRequestsPolicyChange, authorizeTool, isDestructiveIntent, matchPageTarget, shouldOfferConfirmation, targetsContentInsidePage, type ToolIntent } from './toolAuthorization';
 import { createSpecContext, describeBlocks, hasBlockMarkdown, normalizeBlockSpec, normalizeBlockSpecs, parseBlockProps, resolveBlockRef, type SpecContext } from './blockSpecs';
 import { defaultYoutubeService, YoutubeError, type YoutubeService } from '../youtube/service';
 import { buildYoutubeAttachmentFileName } from '../../src/lib/youtube';
 import { describePageChanges } from './toolOutcomes';
 import { expandBlockRefs } from './blockRefs';
+import { isNotePermission, permissionOfStyle, strictestPermission, styleIdForPermission } from '../../src/lib/workspaceRules';
 import { executeHighLevelTool, getCompactToolSchemasForProfile, HIGH_LEVEL_TOOL_NAMES, markdownToBlockInputs } from './highLevelTools';
 export { getCompactToolSchemasForProfile };
 
@@ -542,6 +543,20 @@ function buildConfirmationSummary(store: WorkspaceStore, name: string, args: Arg
     }
     case 'restore_backup':
       return '确认从备份恢复整个工作区？（将替换当前数据）';
+    case 'update_settings': {
+      const preview = Array.from(String(args.global_rules ?? '').replace(/\s+/g, ' ').trim()).slice(0, 80).join('');
+      return `确认修改全局个人偏好？之后所有对话都会遵守。${preview ? '新内容：' + preview : '（清空偏好）'}`;
+    }
+    case 'save_project': {
+      const project = typeof args.project_id === 'string' ? store.getProject(args.project_id.trim()) : null;
+      const parts = projectPolicyChanges(store, project, args);
+      return `确认修改项目「${project?.name || '指定项目'}」的${parts.join('、') || '设置'}？之后项目内的对话都会按新设置执行。`;
+    }
+    case 'update_thread': {
+      const project = typeof args.project_id === 'string' && args.project_id.trim() ? store.getProject(args.project_id.trim()) : null;
+      if (typeof args.project_id === 'string') return project ? `确认把对话移到项目「${project.name}」？之后将按该项目的指令和权限执行。` : '确认把对话移出当前项目？';
+      return '确认放宽这个对话的笔记权限？';
+    }
     default:
       return '确认执行此操作？';
   }
@@ -567,6 +582,68 @@ function assertAgentInstructionsAreSafe(instructions: string, userInstruction: s
   if (Array.from(instructions).length > MAX_AI_AGENT_INSTRUCTION_CHARS) throw new Error(`助手指令超过 ${MAX_AI_AGENT_INSTRUCTION_CHARS} 字，确认卡片无法完整展示，请缩短后再保存，或在设置里手动编辑`);
   const foreign = externalReferencesIn(instructions).filter((reference) => !userInstruction.includes(reference));
   if (foreign.length) throw new Error('助手指令不能包含用户没有提供过的外部链接或图片：' + foreign.slice(0, 3).join('、'));
+}
+
+/** Fields of an existing project whose change persists into every conversation in it. */
+function projectPolicyChanges(store: WorkspaceStore, prior: ReturnType<WorkspaceStore['getProject']>, args: Arguments): string[] {
+  if (!prior) return [];
+  const parts: string[] = [];
+  if (typeof args.instructions === 'string' && args.instructions.trim() !== prior.instructions.trim()) parts.push('固定指令');
+  const nextStyle = isNotePermission(args.permission) ? styleIdForPermission(args.permission)
+    : typeof args.default_style_id === 'string' ? args.default_style_id.trim() || null : undefined;
+  if (nextStyle !== undefined && (nextStyle ?? null) !== (prior.defaultStyleId ?? null)) parts.push('笔记权限');
+  if (args.knowledge_page_ids !== undefined) {
+    const next = [...new Set(ids(args.knowledge_page_ids, 30))].sort().join(',');
+    if (next !== [...prior.knowledgePageIds].sort().join(',')) parts.push('参考笔记');
+  }
+  if (typeof args.default_parent_page_id === 'string' && (args.default_parent_page_id.trim() || null) !== (prior.defaultParentPageId ?? null)) parts.push('默认保存目录');
+  void store;
+  return parts;
+}
+
+/**
+ * Persistent rule/permission changes need the user's own words to point at the setting, otherwise a card.
+ * Tightening a permission is always allowed: it can only reduce what later runs may do.
+ */
+function policyGate(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): ConfirmationGate | null {
+  const prompt = context.userInstruction;
+  const card = () => ({ summary: buildConfirmationSummary(store, name, args) });
+  if (name === 'update_settings') {
+    if (typeof args.global_rules !== 'string' || args.global_rules.trim() === store.getGlobalRules().trim()) return null;
+    return context.forceConfirm || !explicitlyRequestsPolicyChange('global_rules', prompt) ? card() : null;
+  }
+  if (name === 'save_project') {
+    const prior = typeof args.project_id === 'string' && args.project_id.trim() ? store.getProject(args.project_id.trim()) : null;
+    if (!prior || projectPolicyChanges(store, prior, args).length === 0) return null;
+    const styles = store.listOutputStyles();
+    const onlyTightens = projectPolicyChanges(store, prior, args).every((part) => part === '笔记权限') && (() => {
+      const next = isNotePermission(args.permission) ? args.permission : permissionOfStyle(styles, String(args.default_style_id ?? '').trim() || null);
+      const current = permissionOfStyle(styles, prior.defaultStyleId);
+      return strictestPermission(current, next) === next && next !== current;
+    })();
+    if (onlyTightens) return null;
+    return context.forceConfirm || !explicitlyRequestsPolicyChange('project', prompt) ? card() : null;
+  }
+  if (name === 'update_thread') {
+    const thread = store.getThread(value(args, 'thread_id'));
+    if (!thread) return null;
+    if (typeof args.project_id === 'string' && (args.project_id.trim() || null) !== (thread.projectId ?? null)) {
+      const target = args.project_id.trim() ? store.getProject(args.project_id.trim()) : null;
+      // Naming the destination project ("移到「读书」") is as explicit as saying "项目".
+      const namesTarget = Boolean(target?.name && prompt.includes(target.name) && /移|放|归|加入|挪|关联|绑定|\b(?:move|add|assign)\b/i.test(prompt));
+      if (context.forceConfirm || !(namesTarget || explicitlyRequestsPolicyChange('thread_project', prompt))) return card();
+    }
+    const nextStyle = isNotePermission(args.permission) ? styleIdForPermission(args.permission)
+      : typeof args.style_id === 'string' ? args.style_id.trim() || null : undefined;
+    if (nextStyle !== undefined) {
+      const styles = store.listOutputStyles();
+      const current = permissionOfStyle(styles, thread.styleId);
+      const next = permissionOfStyle(styles, nextStyle);
+      const loosens = strictestPermission(current, next) === current && current !== next;
+      if (loosens && (context.forceConfirm || !explicitlyRequestsPolicyChange('permission', prompt))) return { summary: '确认放宽这个对话的笔记权限？' };
+    }
+  }
+  return null;
 }
 
 interface ConfirmationGate {
@@ -645,6 +722,13 @@ function confirmationGate(store: WorkspaceStore, name: string, args: Arguments, 
         assertAgentInstructionsAreSafe(args.instructions, context.userInstruction);
         if (!explicitlyChangesAgentInstructions(context.userInstruction)) return { summary: buildConfirmationSummary(store, name, args) };
       }
+      break;
+    }
+    case 'update_settings':
+    case 'save_project':
+    case 'update_thread': {
+      const gate = policyGate(store, name, args, context);
+      if (gate) return gate;
       break;
     }
     case 'patch_blocks': {
@@ -996,10 +1080,12 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         }
       }
       let styleId: string | null | undefined;
-      if (args.permission === 'read_only') styleId = 'style-read-only';
-      else if (args.permission === 'create_only') styleId = 'style-create-only';
-      else if (args.permission === 'normal') styleId = 'style-structured';
-      else if (typeof args.style_id === 'string') styleId = args.style_id.trim() || null;
+      if (isNotePermission(args.permission)) styleId = styleIdForPermission(args.permission);
+      else if (typeof args.style_id === 'string') {
+        const trimmed = args.style_id.trim();
+        if (trimmed && !store.getOutputStyle(trimmed)) throw new Error('输出风格不存在');
+        styleId = trimmed || null;
+      }
       const updated = store.updateThread(threadId, {
         title: typeof args.title === 'string' ? args.title : undefined,
         pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
@@ -1008,7 +1094,8 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         projectId,
         styleId,
       });
-      return success('已更新对话', { thread_id: updated.id, project_id: updated.projectId ?? null, style_id: updated.styleId ?? null });
+      return success('已更新对话', { thread_id: updated.id, project_id: updated.projectId ?? null, style_id: updated.styleId ?? null,
+        permission: permissionOfStyle(store.listOutputStyles(), updated.styleId) });
     }
     case 'delete_threads': {
       // Deleting conversations is irreversible (their undo records go too), so it only ever runs from a confirmation card.
@@ -1029,7 +1116,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         instructions: project.instructions,
         knowledge_page_ids: project.knowledgePageIds,
         default_parent_page_id: project.defaultParentPageId,
-        permission: project.defaultStyleId === 'style-read-only' ? 'read_only' : project.defaultStyleId === 'style-create-only' ? 'create_only' : 'normal',
+        permission: permissionOfStyle(store.listOutputStyles(), project.defaultStyleId),
         default_model_ref: project.defaultModelRef,
         pinned: Boolean(project.pinned),
         updated_at: project.updatedAt,
@@ -1055,7 +1142,7 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         instructions: project.instructions,
         knowledge_pages: knowledgePages,
         default_parent_page: defaultParent && !defaultParent.deletedAt ? { id: defaultParent.id, title: defaultParent.title || '无标题' } : null,
-        permission: project.defaultStyleId === 'style-read-only' ? 'read_only' : project.defaultStyleId === 'style-create-only' ? 'create_only' : 'normal',
+        permission: permissionOfStyle(store.listOutputStyles(), project.defaultStyleId),
         default_model_ref: project.defaultModelRef,
         pinned: Boolean(project.pinned),
         threads,
@@ -1081,10 +1168,12 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
         }
       }
       let defaultStyleId: string | null | undefined = prior?.defaultStyleId;
-      if (args.permission === 'read_only') defaultStyleId = 'style-read-only';
-      else if (args.permission === 'create_only') defaultStyleId = 'style-create-only';
-      else if (args.permission === 'normal') defaultStyleId = null;
-      else if (typeof args.default_style_id === 'string') defaultStyleId = args.default_style_id.trim() || null;
+      if (isNotePermission(args.permission)) defaultStyleId = styleIdForPermission(args.permission);
+      else if (typeof args.default_style_id === 'string') {
+        const trimmed = args.default_style_id.trim();
+        if (trimmed && !store.getOutputStyle(trimmed)) throw new Error('输出风格不存在');
+        defaultStyleId = trimmed || null;
+      }
 
       let defaultModelRef: string | null | undefined = prior?.defaultModelRef;
       if (typeof args.default_model_ref === 'string') {
@@ -1106,13 +1195,14 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
       return success(`${prior ? '已更新' : '已创建'}项目空间「${saved.name}」`, {
         project_id: saved.id,
         name: saved.name,
-        permission: saved.defaultStyleId === 'style-read-only' ? 'read_only' : saved.defaultStyleId === 'style-create-only' ? 'create_only' : 'normal',
+        permission: permissionOfStyle(store.listOutputStyles(), saved.defaultStyleId),
       });
     }
     case 'delete_project': {
       const project = store.getProject(value(args, 'project_id'));
       if (!project) throw new Error('项目空间不存在');
-      if (!context.confirmed && !matchNamedTarget(context.userInstruction, project.name, project.id, /这个(?:项目|空间)|当前(?:项目|空间)|this project/i)) {
+      // Irreversible (instructions, knowledge list and bound presets go with it): always a confirmation card.
+      if (!context.confirmed) {
         if (shouldOfferConfirmation('delete_project', context.userInstruction)) {
           throw new NeedsConfirmationError(buildConfirmationSummary(store, name, args));
         }
@@ -1143,7 +1233,8 @@ function runTool(store: WorkspaceStore, name: string, args: Arguments, context: 
     case 'delete_agent': {
       const agent = store.listAgents().find((item) => item.id === value(args, 'agent_id'));
       if (!agent) throw new Error('AI 助手不存在');
-      if (!context.confirmed && !matchNamedTarget(context.userInstruction, agent.name, agent.id, /这个(?:代理|助手)|当前(?:代理|助手)|this agent/i)) {
+      // Irreversible: always a confirmation card.
+      if (!context.confirmed) {
         if (shouldOfferConfirmation('delete_agent', context.userInstruction)) {
           throw new NeedsConfirmationError(buildConfirmationSummary(store, name, args));
         }
@@ -1456,18 +1547,42 @@ function rollBackPageEdit(store: WorkspaceStore, before: PageWithBlocks, opId: s
   }
 }
 
+/**
+ * Identity of a write's intended effect: the arguments without the revision it was based on. A regenerated
+ * or continued reply re-reads the page after the first write, so its retry of the same edit carries a newer
+ * base_revision; matching on the effect keeps "重新生成 / 继续" from applying the same change twice.
+ */
+function effectFingerprint(name: string, args: Arguments): string {
+  const strip = (input: unknown): unknown => Array.isArray(input) ? input.map(strip)
+    : input && typeof input === 'object' ? Object.fromEntries(Object.entries(input as Arguments)
+      .filter(([key]) => key !== 'base_revision' && key !== 'revision').map(([key, item]) => [key, strip(item)]))
+    : input;
+  return crypto.createHash('sha256').update(JSON.stringify([name, strip(args)])).digest('hex');
+}
+
+function alreadyApplied(record: { receipt: ToolReceipt; modelOutput: Arguments }): ToolExecutionResult {
+  return { receipt: record.receipt, modelOutput: { ...record.modelOutput, already_applied: true,
+    note: '上一版回复已经执行过这个操作，没有重复执行。' } };
+}
+
 export async function executeWorkspaceTool(store: WorkspaceStore, name: string, args: Arguments, context: ToolContext): Promise<ToolExecutionResult> {
   // Idempotency belongs to the original request, not to a resolution against mutable page contents.
   // A short reference stops resolving after its block is deleted; its retry must still find the first receipt.
   const requestFingerprint = crypto.createHash('sha256').update(JSON.stringify([name, args])).digest('hex');
+  const requestEffect = effectFingerprint(name, args);
   // Context frames show block ids in short form (blockRefs.ts); resolve them against the page(s) of this call before anything reads the arguments.
   args = expandBlockRefs(args, (pageId) => store.getPage(pageId)?.blocks);
   const opId = context.runId + ':' + context.toolCallId;
   if (HIGH_LEVEL_TOOL_NAMES.has(name)) {
     const fingerprint = requestFingerprint;
+    const effect = requestEffect;
     const existing = store.getToolOperation(opId);
     if (existing?.fingerprint === fingerprint) return {receipt:existing.receipt,modelOutput:existing.modelOutput};
     if (existing) return {receipt:{opId,toolName:name,status:'error',summary:'操作 ID 已用于不同参数'},modelOutput:{ok:false,error:'操作 ID 已用于不同参数'}};
+    if (context.resumeFrom && name !== 'workspace_query') {
+      const resumed = store.findResumedOperation(context.resumeFrom, fingerprint, effect);
+      if (resumed) return alreadyApplied(resumed);
+    }
     const before = name === 'edit_page' && typeof args.page_id === 'string' ? store.getPage(args.page_id) : null;
     if (name === 'edit_page' && context.askBeforeWrite && !context.confirmed && before
         && before.revision === args.base_revision && (!context.allowedTools || context.allowedTools.has('patch_blocks'))
@@ -1490,7 +1605,7 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
             previousRevision:before.revision,revision:after.revision,workspaceChanged:true,reversible:true};
           result.modelOutput.undo_content_revision = before.revision;
           result.modelOutput.undo_metadata = {title:before.title,icon:before.icon,parentId:before.parentId,favorite:before.favorite,coverKey:before.coverKey};
-          store.recordToolOperation(opId,{taskId:context.runId,toolCallId:context.toolCallId,fingerprint,
+          store.recordToolOperation(opId,{taskId:context.runId,toolCallId:context.toolCallId,fingerprint,effect,
             receipt:result.receipt,modelOutput:result.modelOutput,executedAt:new Date().toISOString(),reversible:true});
         } else if (name === 'edit_page' && rollBackPageEdit(store, before, opId)) {
           // A multi-step edit is all-or-nothing: the page is back to what it was, so say so instead of reporting a half-applied change.
@@ -1517,9 +1632,12 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
     args = { ...args, parent_id: context.defaultParentPageId };
   }
   const fingerprint = requestFingerprint;
+  const effect = requestEffect;
   const existing = store.getToolOperation(opId);
-  const resumed = tool?.write && context.resumeFrom ? store.findResumedOperation(context.resumeFrom, fingerprint) : undefined;
-  if (resumed) return { receipt: resumed.receipt, modelOutput: resumed.modelOutput };
+  // Navigation/export actions are presentation, not effects: a regenerated reply may legitimately repeat them.
+  const resumed = tool?.write && tool.write !== 'navigate' && tool.write !== 'export' && context.resumeFrom
+    ? store.findResumedOperation(context.resumeFrom, fingerprint, effect) : undefined;
+  if (resumed) return alreadyApplied(resumed);
   if (existing?.fingerprint === fingerprint) return { receipt: existing.receipt, modelOutput: existing.modelOutput };
   const finish = (result: ToolExecutionResult) => {
     if (tool?.write && result.receipt.status === 'success') {
@@ -1527,7 +1645,7 @@ export async function executeWorkspaceTool(store: WorkspaceStore, name: string, 
       result.receipt.reversible = reversible.has(name);
     }
     if (tool?.write) store.recordToolOperation(opId, {
-      taskId: context.runId, toolCallId: context.toolCallId, fingerprint, receipt: result.receipt, modelOutput: result.modelOutput,
+      taskId: context.runId, toolCallId: context.toolCallId, fingerprint, effect, receipt: result.receipt, modelOutput: result.modelOutput,
       executedAt: new Date().toISOString(), reversible: result.receipt.status === 'success' && reversible.has(name),
     });
     return result;

@@ -174,6 +174,10 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 function clientIp(c: Context): string {
+  // On Node the forwarding headers are client-controlled (a random cf-connecting-ip per request would get
+  // unlimited login attempts); trust them only behind a proxy that sets them. Workers set cf-connecting-ip.
+  const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket;
+  if (socket && process.env.MYNOTION_TRUST_PROXY !== '1') return socket.remoteAddress || 'local';
   return c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
 }
 
@@ -841,7 +845,6 @@ export function createApiApp(deps: AppDeps): Hono {
 
   // ---- Agent runs (SSE) ----
   app.post('/api/ai/runs', async (c) => {
-    if (rateLimited(providerTestTimestamps, 'run:' + clientIp(c), 35)) return c.json({ error: '新任务发起过于频繁' }, 429);
     try {
       const body = await c.req.json<{
         requestId?: string; threadId?: string | null; prompt: string; modelRef?: string; agentId?: string;
@@ -849,6 +852,13 @@ export function createApiApp(deps: AppDeps): Hono {
         regenerateOf?: string; origin?: string; reasoningEffort?: ReasoningEffort;
         projectId?: string | null; styleId?: string | null; presetId?: string | null;
       }>();
+      // A retry of an accepted request must reach the requestId dedupe: rejecting it here (rate limit,
+      // compaction in progress) would make the client discard a run that is already executing.
+      const accepted = typeof body.requestId === 'string'
+        ? orchestrator.acceptedRequest({ requestId: body.requestId, threadId: body.threadId, prompt: body.prompt, regenerateOf: body.regenerateOf })
+        : undefined;
+      if (accepted) return c.json(accepted, 201);
+      if (rateLimited(providerTestTimestamps, 'run:' + clientIp(c), 35)) return c.json({ error: '新任务发起过于频繁' }, 429);
       if (body.reasoningEffort !== undefined && !isReasoningEffort(body.reasoningEffort)) return c.json({ error: '思考强度参数无效' }, 400);
       if (body.threadId && compactingThreads.has(body.threadId)) return c.json({ error: '该对话正在整理上下文，请稍后发送' }, 409);
       const overrides = providers.read();

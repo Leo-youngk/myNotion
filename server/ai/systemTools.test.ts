@@ -78,13 +78,18 @@ test('AI can create, inspect, list, update, bind threads, and safely delete Proj
   assert.equal(pendingDelete.receipt.status, 'pending_confirmation');
   assert.ok(store.getProject(projectId), 'project stays intact until confirmed');
 
-  // Explicit named deletion succeeds and detaches thread without deleting the thread
-  const deleted = await executeWorkspaceTool(
+  // Deleting a project cannot be undone (its instructions, knowledge list and presets go with it), so even an
+  // explicit, named request only produces a card. "移除这条对话" style substring matches used to delete directly.
+  const named = await executeWorkspaceTool(
     store,
     'manage_workspace',
     { action: 'delete_project', project_id: projectId },
     { runId: 'sys-1', toolCallId: 'c6', userInstruction: '删除项目 YouTube 播客助理' },
   );
+  assert.equal(named.receipt.status, 'pending_confirmation');
+  assert.ok(store.getProject(projectId));
+  const deleted = await executeWorkspaceTool(store, 'delete_project', { project_id: projectId },
+    { runId: 'confirm-c6', toolCallId: 'confirmed', userInstruction: '用户确认执行', confirmed: true, source: 'user' });
   assert.equal(deleted.receipt.status, 'success');
   assert.equal(store.getProject(projectId), null);
   assert.equal(store.getThread(thread.id)?.projectId, null);
