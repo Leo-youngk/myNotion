@@ -521,6 +521,7 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
             aria-modal="true"
             aria-label={alt || '图片预览'}
             onClick={() => setZoomed(false)}
+            data-layout-fixed="full-screen image preview"
             className="fixed inset-0 z-[260] bg-black/80 flex items-center justify-center p-4 animate-[notion-fade-in_160ms_ease-out]"
           >
             <button
@@ -536,7 +537,7 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
               alt={alt || '文档插图'}
               referrerPolicy="no-referrer"
               onClick={(e) => e.stopPropagation()}
-              className="max-w-full max-h-[86dvh] rounded-xl object-contain shadow-2xl"
+              className="max-w-full max-h-[calc(var(--viewport-height)*0.86)] rounded-xl object-contain shadow-2xl"
             />
           </div>,
           portalTarget

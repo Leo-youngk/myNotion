@@ -735,7 +735,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       >
         {importPreview && (
           <div className="p-2 space-y-3">
-            <div className="max-h-[45dvh] overflow-y-auto rounded-xl bg-[#F2F2F7] dark:bg-[#1C1C1E]">
+            <div className="max-h-[calc(var(--viewport-height)*0.45)] overflow-y-auto rounded-xl bg-[#F2F2F7] dark:bg-[#1C1C1E]">
               {importPreview.map((item, index) => (
                 <div
                   key={item.tempId}

@@ -235,7 +235,7 @@ export const YoutubePickerSheet: React.FC<YoutubePickerSheetProps> = ({
         )}
 
         {!isDirectLink && !searching && !searchError && videos.length > 0 && (
-          <div className="space-y-1.5 max-h-[52vh] overflow-y-auto pr-0.5">
+          <div className="space-y-1.5 max-h-[calc(var(--viewport-height)*0.52)] overflow-y-auto pr-0.5">
             {videos.map((video) => {
               const isBusy = extractingId === video.videoId;
               const alreadyAttached = attachedVideoIds.has(video.videoId);

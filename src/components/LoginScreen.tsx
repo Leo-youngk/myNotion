@@ -29,7 +29,7 @@ export const LoginScreen: React.FC<{ onSuccess: () => void }> = ({ onSuccess }) 
       className="absolute inset-0 z-[100] flex flex-col items-center justify-center px-6 bg-[#F2F2F7] dark:bg-[#0E0E0E] text-[#191919] dark:text-[#EBEBEB]"
       style={{ paddingTop: 'var(--safe-top)', paddingBottom: 'var(--safe-bottom)' }}
     >
-      <form onSubmit={submit} className="w-full max-w-[360px] flex flex-col items-center -mt-[8vh]">
+      <form onSubmit={submit} className="w-full max-w-[360px] flex flex-col items-center -mt-[calc(var(--app-height)*0.08)]">
         <img
           src="/pwa-192x192.png"
           alt=""
