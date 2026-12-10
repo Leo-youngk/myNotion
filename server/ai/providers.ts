@@ -642,6 +642,8 @@ export interface StreamCompletionParams {
 interface AgentRunCallbacks {
   onDelta: (text: string) => void;
   onToolStart: (name: string) => void;
+  /** Called once a call's arguments are complete, right before it runs (the live status shows the search query). */
+  onToolArgs?: (name: string, args: Record<string, unknown>) => void;
   onToolResult: (receipt: ToolReceipt) => void;
   onUsage?: (usage: AiUsage) => void;
   /** Heartbeat (~1.5 s) while the model streams hidden reasoning; elapsed ms since the round started. */
@@ -876,6 +878,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       efficiency.toolCalls++;
       if (repeated > guardrails.maxIdenticalCalls || calls > budget * 5) throw new ProviderStreamError('任务已保存进度，重复调用或工具预算达到上限', true);
       if (index >= announced) params.callbacks.onToolStart(call.name);
+      params.callbacks.onToolArgs?.(call.name, call.args);
       const invoke = () => executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, webSearch: params.webSearch, ruleContext: params.ruleContext, signal: params.signal, timeZone: params.timeZone,

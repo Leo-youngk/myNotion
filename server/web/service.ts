@@ -28,11 +28,68 @@ const DEFAULT_CONFIG: WebSearchConfigRecord = {
   monthlyBudgetUsd: 10,
 };
 
-const SEARCH_CACHE_TTL_MS = 5 * 60_000;
+const SEARCH_CACHE_TTL_MS = 15 * 60_000;
+/** Results about fast-moving things (prices, today, latest…) go stale quickly. */
+const VOLATILE_SEARCH_TTL_MS = 3 * 60_000;
+const VOLATILE_QUERY = /(今天|今日|实时|最新|现在|当前|价格|股价|汇率|行情|比分|天气|news|today|latest|live|price|stock|score|weather)/i;
+/** Outbound calls at once across all runs (the Durable Object is one isolate per workspace). */
+const SEARCH_CONCURRENCY = 3;
+const FETCH_CONCURRENCY = 4;
+/** Per run: enough for a few rounds of research, not for a loop that burns the budget. */
+const MAX_SEARCHES_PER_RUN = 8;
+const MAX_FETCHES_PER_RUN = 10;
+const PERSISTED_PAGE_MAX_CHARS = 60_000;
 /** Exa /contents is billed per page; used only when a direct fetch fails or returns an empty shell. */
 const EXA_CONTENTS_COST_USD = 0.001;
 const MAX_TRACKED_RUNS = 64;
-const FETCH_CACHE_TTL_MS = 10 * 60_000;
+const FETCH_CACHE_TTL_MS = 30 * 60_000;
+
+/** A FIFO gate for outbound requests. A waiter whose run is cancelled leaves the queue without taking a slot. */
+class Gate {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+  constructor(private readonly limit: number) {}
+  async run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve, reject) => {
+        const grant = () => { signal?.removeEventListener('abort', onAbort); resolve(); };
+        const onAbort = () => {
+          const index = this.queue.indexOf(grant);
+          if (index >= 0) this.queue.splice(index, 1);
+          reject(signal?.reason instanceof Error ? signal.reason : new Error('已取消'));
+        };
+        this.queue.push(grant);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    } else {
+      this.active += 1;
+    }
+    try {
+      signal?.throwIfAborted();
+      return await task();
+    } finally {
+      const next = this.queue.shift();
+      if (next) next(); else this.active -= 1;
+    }
+  }
+}
+
+/** A caller stops waiting when its own run is cancelled; the shared request carries on for the other callers. */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('已取消'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+function hashKey(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex').slice(0, 32);
+}
+
+export class WebSearchLimitError extends Error {}
 const MAX_CACHE_ENTRIES = 64;
 
 /** Higher trust score for official/primary/authoritative sources during ranking. */
@@ -53,19 +110,19 @@ function stableCitationId(url: string): string {
   return `src-${hash}`;
 }
 
-export function isTimelyOrWebQuery(prompt: string): boolean {
-  const text = prompt.trim();
-  if (!text) return false;
-  if (/https?:\/\/\S+/i.test(text)) return true;
-  return /(最新|今天|今日|昨天|本周|本月|今年|近期|刚刚|新闻|动态|财报|股价|行情|汇率|天气|发布会|版本更新|官方|官网|联网|搜一下|查一下|搜索一下|研究一下|latest|today|recent|news|earnings|stock price|release notes|official docs|search the web)/i.test(text);
-}
-
 export class WebSearchService {
   private readonly providers = new Map<string, SearchProvider>();
   private readonly searchCache = new Map<string, { expiresAt: number; value: WebSearchResponse }>();
   private readonly fetchCache = new Map<string, { expiresAt: number; value: WebFetchResult }>();
   /** Canonical result URLs of web_search per run, the sources web_fetch may open (see isFetchAuthorized). */
   private readonly runSources = new Map<string, Set<string>>();
+  private readonly runUsage = new Map<string, { searches: number; fetches: number }>();
+  private readonly inflightSearches = new Map<string, Promise<WebSearchResponse>>();
+  private readonly inflightFetches = new Map<string, Promise<WebFetchResult>>();
+  private readonly searchGate = new Gate(SEARCH_CONCURRENCY);
+  private readonly fetchGate = new Gate(FETCH_CONCURRENCY);
+  /** Searches started but not yet recorded, so concurrent runs cannot overshoot the daily budget together. */
+  private reservedSearches = 0;
   private readonly hostGuard?: (hostname: string) => Promise<void>;
   private readonly fetchImpl?: typeof fetch;
 
@@ -323,6 +380,32 @@ export class WebSearchService {
     return isFetchAuthorized(url, userText, known);
   }
 
+  /** What a run may still do (shown to the model so it plans its last searches instead of hitting the limit). */
+  runAllowanceLeft(runKey: string | undefined): { searches: number; fetches: number } {
+    const usage = (runKey && this.runUsage.get(runKey)) || { searches: 0, fetches: 0 };
+    return { searches: Math.max(0, MAX_SEARCHES_PER_RUN - usage.searches), fetches: Math.max(0, MAX_FETCHES_PER_RUN - usage.fetches) };
+  }
+
+  /** Counts a search or fetch against its run; throws a WebSearchLimitError once the run has used its share. */
+  private takeRunAllowance(runKey: string | undefined, kind: 'search' | 'fetch'): void {
+    if (!runKey) return;
+    const usage = this.runUsage.get(runKey) ?? { searches: 0, fetches: 0 };
+    if (kind === 'search' && usage.searches >= MAX_SEARCHES_PER_RUN) {
+      throw new WebSearchLimitError(`本轮已搜索 ${MAX_SEARCHES_PER_RUN} 次，请基于已找到的来源回答`);
+    }
+    if (kind === 'fetch' && usage.fetches >= MAX_FETCHES_PER_RUN) {
+      throw new WebSearchLimitError(`本轮已阅读 ${MAX_FETCHES_PER_RUN} 个网页，请基于已读内容回答`);
+    }
+    if (kind === 'search') usage.searches += 1; else usage.fetches += 1;
+    this.runUsage.delete(runKey);
+    this.runUsage.set(runKey, usage);
+    while (this.runUsage.size > MAX_TRACKED_RUNS) {
+      const oldest = this.runUsage.keys().next().value;
+      if (oldest === undefined) break;
+      this.runUsage.delete(oldest);
+    }
+  }
+
   private withinBudget(): boolean {
     try { this.assertWithinBudget(); return true; } catch { return false; }
   }
@@ -330,7 +413,7 @@ export class WebSearchService {
   private assertWithinBudget(): void {
     const cfg = this.getConfig();
     const usage = this.getRolledUsage();
-    if (usage.searchesToday >= cfg.dailySearchBudget) {
+    if (usage.searchesToday + this.reservedSearches >= cfg.dailySearchBudget) {
       throw new Error(`已达到今日联网搜索预算上限（${cfg.dailySearchBudget} 次），可在设置中调整预算`);
     }
     if (usage.estimatedCostMonthUsd >= cfg.monthlyBudgetUsd) {
@@ -338,7 +421,7 @@ export class WebSearchService {
     }
   }
 
-  async search(request: WebSearchRequest): Promise<WebSearchResponse> {
+  async search(request: WebSearchRequest & { runKey?: string }): Promise<WebSearchResponse> {
     const startedAt = Date.now();
     const query = sanitizeSearchQuery(request.query);
     const limit = Math.min(10, Math.max(1, request.limit ?? 6));
@@ -349,86 +432,149 @@ export class WebSearchService {
     if (!activeProvider) {
       throw new Error(`当前所选搜索服务（${cfg.provider}）暂未启用，请在设置中切换到 Exa`);
     }
-
     const apiKey = activeProvider.isMock ? 'mock-test-key' : this.resolveApiKey(cfg.provider).apiKey;
     if (!apiKey) {
       throw new Error('联网搜索尚未配置 API Key，请前往「设置 › 联网搜索」配置 Exa API Key');
     }
 
     const cacheKey = JSON.stringify([
-      activeProvider.id,
-      query.toLowerCase(),
-      limit,
-      request.topic ?? 'general',
-      request.recencyDays ?? null,
-      request.includeDomains ?? [],
-      request.excludeDomains ?? [],
+      activeProvider.id, query.toLowerCase(), limit, request.topic ?? 'general', request.recencyDays ?? null,
+      request.includeDomains ?? [], request.excludeDomains ?? [], Boolean(request.includeText),
     ]);
-    const nowMs = Date.now();
-    const cached = this.searchCache.get(cacheKey);
-    if (cached && cached.expiresAt > nowMs) {
-      return { ...cached.value, cached: true, elapsedMs: Date.now() - startedAt };
+    const persistedKey = 'websearch:q:' + hashKey(cacheKey);
+    const hit = (value: WebSearchResponse): WebSearchResponse => ({ ...value, cached: true, elapsedMs: Date.now() - startedAt });
+    const memory = this.searchCache.get(cacheKey);
+    if (memory && memory.expiresAt > Date.now()) return hit(memory.value);
+    const persisted = this.store.getExternalCache<WebSearchResponse>(persistedKey);
+    if (persisted?.results) {
+      this.remember(this.searchCache, cacheKey, persisted, VOLATILE_QUERY.test(query) ? VOLATILE_SEARCH_TTL_MS : SEARCH_CACHE_TTL_MS);
+      return hit(persisted);
     }
+    // The same query from parallel tool calls or another open tab shares one provider request.
+    const pending = this.inflightSearches.get(cacheKey);
+    if (pending) return hit(await untilAborted(pending, request.signal));
 
+    this.takeRunAllowance(request.runKey, 'search');
     this.assertWithinBudget();
-
-    const raw = await activeProvider.search({ ...request, query, limit }, apiKey);
-    const deduped = this.dedupeAndRank(raw.items, limit);
-    const accessedAt = new Date().toISOString();
-    const citations: WebSourceCitation[] = deduped.map((item) => ({
-      id: stableCitationId(item.url),
-      title: item.title,
-      url: item.url,
-      domain: item.domain,
-      snippet: item.snippet.slice(0, 260),
-      publishedDate: item.publishedDate,
-      updatedDate: item.updatedDate,
-      accessedAt,
-      provider: activeProvider.id,
-      readFull: false,
-    }));
-
-    if (!activeProvider.isMock) {
-      this.recordUsage('search', raw.estimatedCostUsd);
-    }
-
-    const response: WebSearchResponse = {
-      provider: activeProvider.id,
-      query,
-      results: deduped,
-      citations,
-      cached: false,
-      elapsedMs: Date.now() - startedAt,
-      estimatedCostUsd: raw.estimatedCostUsd,
-      ...(activeProvider.isMock ? { isMock: true } : {}),
-    };
-
-    if (this.searchCache.size >= MAX_CACHE_ENTRIES) {
-      const oldest = this.searchCache.keys().next().value;
-      if (oldest) this.searchCache.delete(oldest);
-    }
-    this.searchCache.set(cacheKey, { expiresAt: nowMs + SEARCH_CACHE_TTL_MS, value: response });
-    return response;
+    this.reservedSearches += 1;
+    const job = (async () => {
+      try {
+        // The shared request has its own timeout instead of the first caller's signal.
+        const raw = await this.searchGate.run(() => activeProvider.search({ ...request, query, limit, signal: AbortSignal.timeout(20_000) }, apiKey));
+        const deduped = this.dedupeAndRank(raw.items, limit);
+        const accessedAt = new Date().toISOString();
+        const citations: WebSourceCitation[] = deduped.map((item) => ({
+          id: stableCitationId(item.url), title: item.title, url: item.url, domain: item.domain,
+          snippet: item.snippet.slice(0, 260), publishedDate: item.publishedDate, updatedDate: item.updatedDate,
+          accessedAt, provider: activeProvider.id, readFull: false,
+        }));
+        if (!activeProvider.isMock) this.recordUsage('search', raw.estimatedCostUsd);
+        const response: WebSearchResponse = {
+          provider: activeProvider.id, query, results: deduped, citations, cached: false,
+          elapsedMs: Date.now() - startedAt, estimatedCostUsd: raw.estimatedCostUsd,
+          ...(activeProvider.isMock ? { isMock: true } : {}),
+        };
+        const ttl = VOLATILE_QUERY.test(query) ? VOLATILE_SEARCH_TTL_MS : SEARCH_CACHE_TTL_MS;
+        this.remember(this.searchCache, cacheKey, response, ttl);
+        // Persisted so a Durable Object restart (deploys, eviction) does not pay for the same search again.
+        if (deduped.length) { try { this.store.setExternalCache(persistedKey, response, ttl); } catch { /* cache only */ } }
+        return response;
+      } finally {
+        this.reservedSearches -= 1;
+      }
+    })();
+    this.inflightSearches.set(cacheKey, job);
+    job.catch(() => {}).finally(() => this.inflightSearches.delete(cacheKey));
+    return untilAborted(job, request.signal);
   }
 
-  async fetchPage(request: WebFetchRequest, fetchImpl?: typeof fetch): Promise<WebFetchResult> {
+  /**
+   * Several phrasings of one information need, in parallel (Onyx's multi-query search). One failed query does
+   * not fail the call; results are interleaved round-robin and de-duplicated so every phrasing contributes.
+   */
+  async searchMany(queries: readonly string[], request: Omit<WebSearchRequest, 'query'> & { runKey?: string }): Promise<{
+    responses: WebSearchResponse[]; results: WebSearchItem[]; citations: WebSourceCitation[]; failures: { query: string; error: string }[];
+  }> {
+    const unique = [...new Set(queries.map((item) => item.trim()).filter(Boolean))].slice(0, 3);
+    const settled = await Promise.allSettled(unique.map((query) => this.search({ ...request, query })));
+    const responses: WebSearchResponse[] = [];
+    const failures: { query: string; error: string }[] = [];
+    settled.forEach((outcome, index) => {
+      if (outcome.status === 'fulfilled') responses.push(outcome.value);
+      else failures.push({ query: unique[index], error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason) });
+    });
+    if (!responses.length) {
+      request.signal?.throwIfAborted();
+      const limit = failures.find((failure) => /本轮已搜索/.test(failure.error));
+      throw new Error(limit ? limit.error : failures.length ? `联网搜索失败：${failures[0].error}` : '没有可用的检索词');
+    }
+    const limit = Math.min(12, Math.max(1, request.limit ?? 6) * Math.max(1, responses.length));
+    const results: WebSearchItem[] = [];
+    const citations: WebSourceCitation[] = [];
+    const seen = new Set<string>();
+    for (let rank = 0; results.length < limit; rank++) {
+      let added = false;
+      for (const response of responses) {
+        const item = response.results[rank];
+        if (!item) continue;
+        added = true;
+        const key = canonicalizeUrl(item.url);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push(item);
+        const citation = response.citations.find((cite) => cite.url === item.url);
+        if (citation) citations.push(citation);
+        if (results.length >= limit) break;
+      }
+      if (!added) break;
+    }
+    return { responses, results, citations, failures };
+  }
+
+  private remember<T>(cache: Map<string, { expiresAt: number; value: T }>, key: string, value: T, ttlMs: number): void {
+    cache.delete(key);
+    while (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(key, { expiresAt: Date.now() + ttlMs, value });
+  }
+
+  async fetchPage(request: WebFetchRequest & { runKey?: string }, fetchImpl?: typeof fetch): Promise<WebFetchResult> {
     const safeUrl = assertSafePublicUrl(request.url).toString();
     const canonical = canonicalizeUrl(safeUrl);
     const maxChars = Math.min(40_000, Math.max(1_000, request.maxChars ?? 18_000));
     const cacheKey = `${canonical}|${maxChars}`;
-    const nowMs = Date.now();
-    const cached = this.fetchCache.get(cacheKey);
-    if (cached && cached.expiresAt > nowMs) {
-      return { ...cached.value, cached: true };
+    const persistedKey = 'websearch:p:' + hashKey(cacheKey);
+    const memory = this.fetchCache.get(cacheKey);
+    if (memory && memory.expiresAt > Date.now()) return { ...memory.value, cached: true };
+    const persisted = this.store.getExternalCache<WebFetchResult>(persistedKey);
+    if (persisted?.content !== undefined) {
+      this.remember(this.fetchCache, cacheKey, persisted, FETCH_CACHE_TTL_MS);
+      return { ...persisted, cached: true };
     }
+    const pending = this.inflightFetches.get(cacheKey);
+    if (pending) return { ...(await untilAborted(pending, request.signal)), cached: true };
+    this.takeRunAllowance(request.runKey, 'fetch');
+    const job = this.fetchGate.run(() => this.fetchUncached({ ...request, signal: AbortSignal.timeout(25_000) }, safeUrl, maxChars, fetchImpl))
+      .then((result) => {
+        this.remember(this.fetchCache, cacheKey, result, FETCH_CACHE_TTL_MS);
+        if (!result.isMock && result.content.length <= PERSISTED_PAGE_MAX_CHARS) {
+          try { this.store.setExternalCache(persistedKey, result, FETCH_CACHE_TTL_MS); } catch { /* cache only */ }
+        }
+        return result;
+      });
+    this.inflightFetches.set(cacheKey, job);
+    job.catch(() => {}).finally(() => this.inflightFetches.delete(cacheKey));
+    return untilAborted(job, request.signal);
+  }
 
+  private async fetchUncached(request: WebFetchRequest, safeUrl: string, maxChars: number, fetchImpl?: typeof fetch): Promise<WebFetchResult> {
     const mockProvider = this.providers.get('mock');
     if (mockProvider?.isMock && mockProvider.fetchPage) {
       const mocked = await mockProvider.fetchPage({ ...request, url: safeUrl, maxChars }, 'mock-test-key');
-      if (mocked) {
-        this.fetchCache.set(cacheKey, { expiresAt: nowMs + FETCH_CACHE_TTL_MS, value: mocked });
-        return mocked;
-      }
+      if (mocked) return mocked;
     }
 
     // Exa /contents is the paid fallback when a direct fetch is blocked (anti-bot) or returns an empty JS shell.
@@ -461,11 +607,6 @@ export class WebSearchService {
     }
 
     this.recordUsage('fetch', paidCost);
-    if (this.fetchCache.size >= MAX_CACHE_ENTRIES) {
-      const oldest = this.fetchCache.keys().next().value;
-      if (oldest) this.fetchCache.delete(oldest);
-    }
-    this.fetchCache.set(cacheKey, { expiresAt: nowMs + FETCH_CACHE_TTL_MS, value: result });
     return result;
   }
 

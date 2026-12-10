@@ -49,7 +49,6 @@ import type {
   ProviderMetadata,
   RulePreset,
   ToolReceipt,
-  WebSearchMode,
   WebSearchSettingsSummary,
   WebSourceCitation,
   WorkspaceProject,
@@ -107,13 +106,6 @@ import {
   isYoutubeEnabledForAgent,
   isYoutubeTranscriptFileName,
 } from '../lib/youtube';
-
-const WEB_SEARCH_MODE_LABELS: Record<WebSearchMode, { short: string; label: string; hint: string }> = {
-  auto: { short: '自动联网', label: '自动联网', hint: '需要时自动搜索最新资料' },
-  force: { short: '强制联网', label: '强制联网', hint: '本轮优先检索互联网来源' },
-  deep_research: { short: '深度研究', label: '深度研究', hint: '多轮搜索、阅读原文并交叉核验' },
-  off: { short: '关闭联网', label: '关闭联网', hint: '仅用模型能力与个人工作区' },
-};
 
 function collectMessageCitations(msg: ChatMessage): WebSourceCitation[] {
   const seen = new Map<string, WebSourceCitation>();
@@ -187,6 +179,7 @@ const SourcesSection = memo(function SourcesSection({ citations }: { citations: 
                   <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-[#787774] dark:text-[#9B9A97]">
                     <span className="truncate max-w-[200px]">{c.domain}</span>
                     {c.publishedDate && <span>· {c.publishedDate}</span>}
+                    {c.cited && <span className="text-[#191919] dark:text-[#EBEBEB]">· 回答中引用</span>}
                     {c.readFull && (
                       <span className="text-[#2E7D52] dark:text-[#66C28F] font-medium">· 已读原文</span>
                     )}
@@ -269,6 +262,7 @@ interface AssistantMessageProps {
   onUiReceipt: (messageId: string, receipt: ToolReceipt) => void;
   msg: ChatMessage;
   activeToolName: string | null;
+  activeToolDetail?: string | null;
   elapsedMs?: number;
   thinkingElapsedMs?: number;
   progress?: AiRunProgress;
@@ -302,6 +296,7 @@ const AssistantMessage = memo(function AssistantMessage({
   pages, onUiReceipt,
   msg,
   activeToolName,
+  activeToolDetail,
   elapsedMs,
   thinkingElapsedMs,
   progress, connection, runStartedAt,
@@ -330,6 +325,7 @@ const AssistantMessage = memo(function AssistantMessage({
         isStreaming={isMsgStreaming}
         hasContent={Boolean(msg.content)}
         activeToolName={isMsgStreaming ? activeToolName : null}
+        activeToolDetail={isMsgStreaming ? activeToolDetail : null}
         thinkingElapsedMs={isMsgStreaming ? thinkingElapsedMs : undefined}
         progress={isMsgStreaming ? progress : undefined}
         connection={isMsgStreaming ? connection : undefined}
@@ -377,6 +373,17 @@ const AssistantMessage = memo(function AssistantMessage({
         const citations = collectMessageCitations(msg);
         return citations.length > 0 ? <SourcesSection citations={citations} /> : null;
       })()}
+
+      {msg.webSearchNotice === 'not_configured' && msg.status !== 'streaming' && (
+        <p data-web-search-notice="" className="text-[12px] leading-5 text-[#9B9A97]">
+          这个问题可能需要最新资料。接入联网搜索后，AI 会在需要时自动查找。
+          {onOpenSettings && (
+            <button type="button" onClick={onOpenSettings} className="ml-1 font-medium text-[var(--accent-brand)] hover:underline">
+              去设置
+            </button>
+          )}
+        </p>
+      )}
 
       {msg.status === 'complete' && msg.content && (
         <div className="flex items-center gap-1 -ml-1.5 text-[#9B9A97]">
@@ -493,7 +500,6 @@ interface AiChatPanelProps {
   initialScope: ContextScope;
   initialAgentId: string;
   initialModelRef?: string | null;
-  initialWebSearchMode?: WebSearchMode | null;
   defaultModelRef: string;
   webSearchSettings?: WebSearchSettingsSummary;
   pages: Page[];
@@ -577,7 +583,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   initialScope,
   initialAgentId,
   initialModelRef = null,
-  initialWebSearchMode = null,
   defaultModelRef,
   webSearchSettings,
   pages,
@@ -647,15 +652,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [projectId, setProjectId] = useState<string | null>(() => initialCachedThread?.projectId ?? activeProjectId ?? null);
   const [styleId, setStyleId] = useState<string>(() => initialCachedThread?.styleId || initialStyleId || DEFAULT_STYLE_ID);
   const [activePresetId, setActivePresetId] = useState<string | null>(() => initialCachedThread?.activePresetId ?? initialPresetId ?? null);
-  const [webSearchMode, setWebSearchMode] = useState<WebSearchMode>(
-    () => initialCachedThread?.webSearchMode ?? initialWebSearchMode ?? webSearchSettings?.defaultMode ?? 'auto',
-  );
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const [scope, setScope] = useState<ContextScope>(() => initialCachedThread?.scope || initialScope);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
+  const [activeToolDetail, setActiveToolDetail] = useState<string | null>(null);
   /** Latest reasoning heartbeat (ms) for the streaming reply; undefined when the model isn't reasoning. */
   const [thinkingMs, setThinkingMs] = useState<number | undefined>(undefined);
   const [runProgress, setRunProgress] = useState<AiRunProgress | undefined>(initialCachedThread?.latestRun?.progress);
@@ -676,7 +679,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [showAgentSheet, setShowAgentSheet] = useState(false);
   const [showAvatarSheet, setShowAvatarSheet] = useState(false);
   const [showModelSheet, setShowModelSheet] = useState(false);
-  const [showWebSearchSheet, setShowWebSearchSheet] = useState(false);
   const [showPagePicker, setShowPagePicker] = useState(false);
   const [showPresetSheet, setShowPresetSheet] = useState(false);
   const [showStyleSheet, setShowStyleSheet] = useState(false);
@@ -715,9 +717,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     initialAgentId,
     initialScope,
     initialModelRef,
-    initialWebSearchMode,
     defaultModelRef,
-    defaultWebSearchMode: webSearchSettings?.defaultMode ?? ('auto' as WebSearchMode),
     activeProjectId,
     initialStyleId,
     initialPresetId,
@@ -726,15 +726,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     initialAgentId,
     initialScope,
     initialModelRef,
-    initialWebSearchMode,
     defaultModelRef,
-    defaultWebSearchMode: webSearchSettings?.defaultMode ?? ('auto' as WebSearchMode),
     activeProjectId,
     initialStyleId,
     initialPresetId,
   };
-  const liveMetaRef = useRef({ agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId, webSearchMode });
-  liveMetaRef.current = { agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId, webSearchMode };
+  const liveMetaRef = useRef({ agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId });
+  liveMetaRef.current = { agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId };
   const [latestRun, setLatestRun] = useState<AiRunSnapshot | null>(null);
   const mounted = useRef(true);
   const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
@@ -857,11 +855,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(() => {
     if (!activeThreadId && initialStyleId) setStyleId(initialStyleId);
   }, [initialStyleId, activeThreadId]);
-  useEffect(() => {
-    if (!activeThreadId) {
-      setWebSearchMode(initialWebSearchMode ?? webSearchSettings?.defaultMode ?? 'auto');
-    }
-  }, [initialWebSearchMode, webSearchSettings?.defaultMode, activeThreadId]);
   const activeProject = useMemo(
     () => (projectId ? projects.find((p) => p.id === projectId) || null : null),
     [projects, projectId],
@@ -986,6 +979,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setRunProgress(undefined);
     setActiveRunId(null);
     setActiveToolName(null);
+    setActiveToolDetail(null);
     thinkingRef.current = false;
     setThinkingMs(undefined);
     setErrorBanner(null);
@@ -1007,7 +1001,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       setProjectId(defaults.activeProjectId ?? null);
       setStyleId(defaults.initialStyleId || DEFAULT_STYLE_ID);
       setActivePresetId(defaults.initialPresetId ?? null);
-      setWebSearchMode(defaults.initialWebSearchMode ?? defaults.defaultWebSearchMode ?? 'auto');
       return;
     }
 
@@ -1080,7 +1073,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setProjectId(t.projectId ?? null);
     setStyleId(t.styleId || DEFAULT_STYLE_ID);
     setActivePresetId(t.activePresetId ?? null);
-    setWebSearchMode(t.webSearchMode ?? initialDefaultsRef.current.defaultWebSearchMode ?? 'auto');
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
 
@@ -1227,7 +1219,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         if (thread.projectId !== undefined) setProjectId(thread.projectId ?? null);
         if (thread.styleId !== undefined) setStyleId(thread.styleId || DEFAULT_STYLE_ID);
         if (thread.activePresetId !== undefined) setActivePresetId(thread.activePresetId ?? null);
-        if (thread.webSearchMode !== undefined) setWebSearchMode(thread.webSearchMode ?? 'auto');
       }
     };
     window.addEventListener('mynotion:thread-updated', updated);
@@ -1486,6 +1477,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       id: run.assistantMessageId, threadId: run.threadId, role: 'assistant', content, status,
       error: run.error, modelRef: run.modelRef, toolReceipts: run.receipts, citations: run.citations,
       createdAt: run.startedAt, usage: run.usage, contextInfo: run.contextInfo,
+      ...(run.webSearchNotice ? { webSearchNotice: run.webSearchNotice } : {}),
     };
     const updated = updateMessages((items) => items.some((message) => message.id === next.id)
       ? items.map((message) => message.id === next.id ? { ...message, ...next } : message)
@@ -1498,6 +1490,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     );
     if (!inProgress) {
       setActiveToolName(null);
+      setActiveToolDetail(null);
       const elapsed = Date.parse(run.updatedAt) - Date.parse(run.startedAt);
       if (Number.isFinite(elapsed)) setMsgDurations((previous) => ({ ...previous, [next.id]: elapsed }));
     }
@@ -1526,6 +1519,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setRunProgress(undefined);
     setRunConnection('connecting');
     setActiveToolName(null);
+    setActiveToolDetail(null);
     setThinking(undefined);
     // The slot closes any previous stream first. Only the stream that currently owns the panel may write
     // to it, and only for its own run and thread.
@@ -1555,9 +1549,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       } else if (event.type === 'tool_start') {
         setThinking(undefined);
         setActiveToolName(event.toolName ?? null);
+        setActiveToolDetail(event.detail ?? null);
       } else if (event.receipt && event.messageId) {
         setThinking(undefined);
         setActiveToolName(null);
+        setActiveToolDetail(null);
         const receipt = event.receipt;
         const updated = updateMessages((items) => items.map((message) => message.id === event.messageId
           && !message.toolReceipts?.some((item) => item.opId === receipt.opId)
@@ -1657,7 +1653,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         projectId: projectId ?? null,
         styleId: activeStyle.id,
         presetId: effectivePresetId ?? null,
-        webSearchMode,
         attachments: sendAttachments,
         continuationOf,
         timeZone: deviceTimeZone(),
@@ -1895,17 +1890,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
   };
 
-  const handleSelectWebSearchMode = (nextMode: WebSearchMode) => {
-    const prev = webSearchMode;
-    setWebSearchMode(nextMode);
-    if (activeThreadId) {
-      void api.updateThread(activeThreadId, { webSearchMode: nextMode }).catch((err) => {
-        setWebSearchMode(prev);
-        onNotify(err instanceof Error ? err.message : '保存联网模式失败');
-      });
-    }
-  };
-
   const handleSendRef = useRef(handleSend);
   handleSendRef.current = handleSend;
 
@@ -2036,7 +2020,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const hasComposerChips =
     Boolean(activePreset) ||
     activeStyle.id !== DEFAULT_STYLE_ID ||
-    webSearchMode !== 'auto' ||
     scope.pageIds.length > 0 ||
     Boolean(scope.selection) ||
     attachments.length > 0 ||
@@ -2354,6 +2337,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     onUiReceipt={onUiReceipt}
                     msg={msg}
                     activeToolName={isMsgStreaming ? activeToolName : null}
+          activeToolDetail={isMsgStreaming ? activeToolDetail : null}
                     elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
                     thinkingElapsedMs={isMsgStreaming ? thinkingMs : undefined}
                     progress={isMsgStreaming ? runProgress : undefined}
@@ -2513,21 +2497,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             {/* Active Rule/Style, Context Scope & Attachment Chips (Only when present) */}
             {hasComposerChips && (
               <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
-                {webSearchMode !== 'auto' && (
-                  <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[12.5px] font-medium text-[var(--accent-brand)]">
-                    <Globe className="w-3 h-3 shrink-0" />
-                    <span>{WEB_SEARCH_MODE_LABELS[webSearchMode].short}</span>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => handleSelectWebSearchMode('auto')}
-                      aria-label="恢复自动联网"
-                      className="ml-0.5 opacity-75 hover:opacity-100"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </span>
-                )}
                 {activePreset && (
                   <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[12.5px] font-medium text-[var(--accent-brand)]">
                     <span className="truncate max-w-[160px]">{activePreset.name}</span>
@@ -2879,22 +2848,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             type="button"
             onClick={() => {
               setShowPlusSheet(false);
-              setShowWebSearchSheet(true);
-            }}
-            className="w-full min-h-[46px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
-          >
-            <div className="flex items-center gap-3">
-              <Globe className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
-              <span>联网搜索</span>
-            </div>
-            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">
-              {webSearchSettings?.configured === false ? '未配置' : WEB_SEARCH_MODE_LABELS[webSearchMode].short}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowPlusSheet(false);
               setShowModelSheet(true);
             }}
             className="w-full min-h-[46px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
@@ -2944,22 +2897,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             type="button"
             onClick={() => {
               setShowChatMenu(false);
-              setShowWebSearchSheet(true);
-            }}
-            className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
-          >
-            <div className="flex items-center gap-3">
-              <Globe className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
-              <span>联网搜索</span>
-            </div>
-            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">
-              {webSearchSettings?.configured === false ? '未配置' : WEB_SEARCH_MODE_LABELS[webSearchMode].short}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowChatMenu(false);
               setShowModelSheet(true);
             }}
             className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
@@ -2985,58 +2922,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               <Layers className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
               <span>{isCompacting ? '正在整理上下文…' : '整理较早上下文'}</span>
             </button>
-          )}
-        </div>
-      </ActionSheet>
-
-      {/* Web Search Mode Sheet */}
-      <ActionSheet
-        open={showWebSearchSheet}
-        title="联网搜索"
-        subtitle={
-          webSearchSettings?.configured === false
-            ? '尚未配置 Exa API Key，前往设置配置后生效'
-            : '适用于所有已连接模型，且与笔记写入权限独立'
-        }
-        onClose={() => setShowWebSearchSheet(false)}
-      >
-        <div className="space-y-0.5 px-1 pb-1">
-          {(['auto', 'force', 'deep_research', 'off'] as WebSearchMode[]).map((modeId) => {
-            const meta = WEB_SEARCH_MODE_LABELS[modeId];
-            const selected = webSearchMode === modeId;
-            return (
-              <button
-                key={modeId}
-                type="button"
-                onClick={() => {
-                  handleSelectWebSearchMode(modeId);
-                  setShowWebSearchSheet(false);
-                }}
-                className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="text-[14.5px] font-medium text-[var(--text-primary)]">{meta.label}</div>
-                  <div className="text-[12.5px] text-[var(--text-tertiary)]">{meta.hint}</div>
-                </div>
-                {selected && <Check className="w-4 h-4 shrink-0 text-[var(--accent-brand)]" />}
-              </button>
-            );
-          })}
-          {onOpenSettings && (
-            <>
-              <div className="my-1 border-t border-[var(--border-hairline)]" />
-              <button
-                type="button"
-                onClick={() => {
-                  setShowWebSearchSheet(false);
-                  onOpenSettings();
-                }}
-                className="w-full min-h-[42px] px-3 rounded-xl flex items-center justify-between text-[14px] text-[var(--accent-brand)] hover:bg-[var(--surface-hover)]"
-              >
-                <span>{webSearchSettings?.configured ? '管理联网搜索配置与预算' : '前往设置配置 Exa API Key'}</span>
-                <span>→</span>
-              </button>
-            </>
           )}
         </div>
       </ActionSheet>

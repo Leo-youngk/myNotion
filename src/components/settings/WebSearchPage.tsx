@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import type {
-  WebSearchMode,
   WebSearchProviderId,
   WebSearchProviderInfo,
   WebSearchSettingsSummary,
@@ -15,13 +14,6 @@ import {
   SettingsRow,
   SettingsStatus,
 } from './ui';
-
-const MODE_OPTIONS: Array<{ id: WebSearchMode; label: string; sublabel: string }> = [
-  { id: 'auto', label: '自动联网（推荐）', sublabel: '涉及实时信息、新闻或外部资料时自动搜索' },
-  { id: 'force', label: '强制联网', sublabel: '每轮对话都优先获取真实互联网资料' },
-  { id: 'deep_research', label: '深度研究', sublabel: '自动拆解问题、多轮搜索、阅读原文并交叉核验' },
-  { id: 'off', label: '关闭联网', sublabel: '仅使用模型自身知识与个人工作区笔记' },
-];
 
 const ConnectedDot: React.FC<{ configured: boolean }> = ({ configured }) => (
   <span className="inline-flex items-center gap-1.5">
@@ -43,7 +35,6 @@ export const WebSearchPage: React.FC<{
   const [summary, setSummary] = useState<WebSearchSettingsSummary | null>(initialSummary ?? null);
   const [loading, setLoading] = useState(!initialSummary);
   const [provider, setProvider] = useState<WebSearchProviderId>(initialSummary?.provider ?? 'exa');
-  const [defaultMode, setDefaultMode] = useState<WebSearchMode>(initialSummary?.defaultMode ?? 'auto');
   const [dailyBudget, setDailyBudget] = useState<string>(String(initialSummary?.dailySearchBudget ?? 80));
   const [monthlyBudget, setMonthlyBudget] = useState<string>(String(initialSummary?.monthlyBudgetUsd ?? 10));
   const [apiKeyDraft, setApiKeyDraft] = useState('');
@@ -55,7 +46,6 @@ export const WebSearchPage: React.FC<{
   const hydrate = (next: WebSearchSettingsSummary) => {
     setSummary(next);
     setProvider(next.provider);
-    setDefaultMode(next.defaultMode);
     setDailyBudget(String(next.dailySearchBudget));
     setMonthlyBudget(String(next.monthlyBudgetUsd));
     onChanged(next);
@@ -103,7 +93,6 @@ export const WebSearchPage: React.FC<{
       const { parsedDaily, parsedMonthly } = parseBudgets();
       const payload: Parameters<typeof api.saveWebSearchSettings>[0] = {
         provider,
-        defaultMode,
         dailySearchBudget: parsedDaily,
         monthlyBudgetUsd: parsedMonthly,
       };
@@ -172,18 +161,6 @@ export const WebSearchPage: React.FC<{
     }
   };
 
-  const handleQuickMode = async (nextMode: WebSearchMode) => {
-    const prev = defaultMode;
-    setDefaultMode(nextMode);
-    try {
-      const next = await api.saveWebSearchSettings({ defaultMode: nextMode });
-      hydrate(next);
-    } catch (error) {
-      setDefaultMode(prev);
-      onNotify(error instanceof Error ? error.message : '切换默认模式失败');
-    }
-  };
-
   const usage = summary?.usage;
 
   return (
@@ -193,9 +170,9 @@ export const WebSearchPage: React.FC<{
         footer={
           configured
             ? keySource === 'env'
-              ? '当前由服务端环境变量（EXA_API_KEY）提供。联网搜索对所有已连接的模型（OpenAI / Anthropic / Gemini / 兼容接口）统一生效。'
-              : 'Key 已加密保存在服务端，不会发送到浏览器。所有已连接模型均可使用联网搜索与原文阅读。'
-            : '尚未配置搜索服务 Key。未配置时，日常对话与笔记功能完全正常运行；配置后即可为所有模型开启联网搜索与深度研究。'
+              ? '当前由服务端环境变量（EXA_API_KEY）提供。AI 会在需要时自动联网，无需手动开启。'
+              : 'Key 已加密保存在服务端，不会发送到浏览器。AI 会在需要最新或外部资料时自动联网，并附上来源。'
+            : '未配置时其他功能照常使用。接入后，AI 会在问题需要最新或外部资料时自动联网，并附上来源；只发送检索关键词，不发送你的笔记。'
         }
       >
         <SettingsRow
@@ -290,21 +267,6 @@ export const WebSearchPage: React.FC<{
           {testResult && <SettingsStatus ok={testResult.ok}>{testResult.text}</SettingsStatus>}
         </SettingsGroup>
       </form>
-
-      <SettingsGroup
-        header="默认联网模式"
-        footer="项目和单次对话均可覆盖默认模式。联网读取权限与笔记写入权限完全独立（只读对话也可以联网查阅资料）。"
-      >
-        {MODE_OPTIONS.map((opt) => (
-          <SettingsRow
-            key={opt.id}
-            label={opt.label}
-            sublabel={opt.sublabel}
-            checked={defaultMode === opt.id}
-            onClick={() => void handleQuickMode(opt.id)}
-          />
-        ))}
-      </SettingsGroup>
 
       <SettingsGroup
         header="预算与用量"

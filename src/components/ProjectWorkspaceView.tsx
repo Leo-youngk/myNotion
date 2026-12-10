@@ -27,7 +27,6 @@ import type {
   Page,
   PersonalAgent,
   RulePreset,
-  WebSearchMode,
   WorkspaceProject,
 } from '../types/workspace';
 import { api } from '../lib/api';
@@ -43,12 +42,6 @@ import {
 } from './ClaudeIcons';
 import { formatClaudeRelativeDate } from './ClaudeListsView';
 
-const WEB_MODE_OPTIONS: Array<{ id: WebSearchMode; label: string; hint: string }> = [
-  { id: 'auto', label: '自动', hint: '需要时自动搜索' },
-  { id: 'force', label: '强制', hint: '每轮优先联网' },
-  { id: 'deep_research', label: '深度研究', hint: '多轮检索交叉核验' },
-  { id: 'off', label: '关闭', hint: '仅用个人知识库' },
-];
 
 export interface ProjectStarterTemplate {
   id: string;
@@ -132,7 +125,6 @@ interface ClaudeProjectsListViewProps {
     defaultParentPageId?: string | null;
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
-    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }) => Promise<void>;
   onDeleteProject?: (projectId: string) => Promise<void>;
@@ -443,7 +435,6 @@ interface ProjectWorkspaceViewProps {
     defaultParentPageId?: string | null;
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
-    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
@@ -475,7 +466,6 @@ export function ProjectWorkspaceView({
   const [permissionDraft, setPermissionDraft] = useState<ProjectNotePermission>(() =>
     styleIdToPermission(project.defaultStyleId),
   );
-  const [webModeDraft, setWebModeDraft] = useState<WebSearchMode>(() => project.defaultWebSearchMode || 'auto');
   const [savingInstructions, setSavingInstructions] = useState(false);
   const [draftingInstructions, setDraftingInstructions] = useState(false);
   const [pageFilter, setPageFilter] = useState('');
@@ -488,9 +478,8 @@ export function ProjectWorkspaceView({
     setInstructionsDraft(project.instructions);
     setDefaultParentDraft(project.defaultParentPageId || '');
     setPermissionDraft(styleIdToPermission(project.defaultStyleId));
-    setWebModeDraft(project.defaultWebSearchMode || 'auto');
     setMenuOpen(false);
-  }, [project.id, project.instructions, project.defaultParentPageId, project.defaultStyleId, project.defaultWebSearchMode]);
+  }, [project.id, project.instructions, project.defaultParentPageId, project.defaultStyleId]);
 
   const activePages = useMemo(() => pages.filter((p) => !p.deletedAt), [pages]);
   const pageById = useMemo(() => new Map(activePages.map((p) => [p.id, p])), [activePages]);
@@ -561,7 +550,6 @@ export function ProjectWorkspaceView({
         instructions: instructionsDraft.trim(),
         defaultParentPageId: defaultParentDraft || null,
         defaultStyleId: permissionToStyleId(permissionDraft),
-        defaultWebSearchMode: webModeDraft,
       });
       setShowInstructionsSheet(false);
     } finally {
@@ -852,38 +840,6 @@ export function ProjectWorkspaceView({
                 </div>
               </div>
 
-              {/* Project Default Web Search Mode */}
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <label className="text-[13.5px] text-[var(--text-secondary)] inline-flex items-center gap-1.5">
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>默认联网模式</span>
-                  </label>
-                  <span className="text-[12.5px] text-[var(--text-tertiary)]">
-                    {WEB_MODE_OPTIONS.find((o) => o.id === webModeDraft)?.hint}
-                  </span>
-                </div>
-                <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-[var(--surface-tile)]">
-                  {WEB_MODE_OPTIONS.map((opt) => {
-                    const active = webModeDraft === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setWebModeDraft(opt.id)}
-                        className={`h-8 rounded-full text-[12.5px] font-medium transition-colors ${
-                          active
-                            ? 'bg-[var(--surface-composer)] text-[var(--text-primary)] shadow-[0_1px_4px_rgba(0,0,0,0.08)]'
-                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
               {/* Optional Default Folder */}
               <div>
                 <label className="block text-[13.5px] text-[var(--text-secondary)] mb-1.5">
@@ -1065,7 +1021,6 @@ export function ProjectEditorModal({
     defaultParentPageId?: string | null;
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
-    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }) => Promise<void>;
 }) {
@@ -1101,7 +1056,6 @@ export function ProjectEditorModal({
         defaultParentPageId: initial?.defaultParentPageId || null,
         defaultStyleId,
         defaultAgentId: initial?.defaultAgentId || null,
-        defaultWebSearchMode: initial?.defaultWebSearchMode ?? 'auto',
         pinned: initial?.pinned,
       });
     } finally {
