@@ -504,6 +504,8 @@ export interface AgentRunEvent {
   progress?: AiRunProgress;
   /** For 'tool_start': what the tool works on once known (a search query, a site), for the live status line. */
   detail?: string;
+  /** For 'tool_start': the opId the call's receipt will carry. Absent on the early "name seen in the stream" announcement. */
+  toolCallId?: string;
 }
 
 export interface AiRunProgress {

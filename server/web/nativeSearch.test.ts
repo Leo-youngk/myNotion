@@ -234,4 +234,7 @@ test('tool_start events carry the real query and site for the live status line',
   assert.equal(detailed?.toolName, 'web_search');
   assert.equal(detailed?.detail, 'Cloudflare Workers 定价 2026');
   assert.ok(events.some((event) => event.type === 'tool_result'));
+  // The UI binds a running node to its result: the start event's id is the opId the receipt carries.
+  const result = events.find((event) => event.type === 'tool_result') as { receipt?: { opId: string } } | undefined;
+  assert.equal((detailed as { toolCallId?: string }).toolCallId, result?.receipt?.opId);
 });

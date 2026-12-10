@@ -400,7 +400,9 @@ export class AgentOrchestrator {
     if (toFetch.length === 0) return { latest, notes: [] };
 
     const snapshot = run.snapshot;
-    this.emit(run, { type: 'tool_start', toolName: 'get_youtube_transcript', messageId: snapshot.assistantMessageId });
+    for (const videoId of toFetch) {
+      this.emit(run, { type: 'tool_start', toolName: 'get_youtube_transcript', toolCallId: `${snapshot.runId}:auto-youtube:${videoId}`, messageId: snapshot.assistantMessageId });
+    }
 
     const notes: string[] = [];
     const addedAttachments: MessageAttachment[] = [];
@@ -894,9 +896,10 @@ export class AgentOrchestrator {
             this.emit(run, { type: 'delta', delta, messageId: snapshot.assistantMessageId });
             if (Date.now() - run.checkpointAt >= 2000 || snapshot.text.length - run.savedLength >= 8192) this.checkpoint(run);
           },
-          onToolArgs: (toolName, args) => {
+          onToolArgs: (toolName, args, toolCallId) => {
+            // One event per call, keyed like its receipt: parallel calls each get a node, and the result updates it in place.
             const detail = describeToolTarget(toolName, args);
-            if (detail) this.emit(run, { type: 'tool_start', toolName, detail, messageId: snapshot.assistantMessageId });
+            this.emit(run, { type: 'tool_start', toolName, toolCallId, ...(detail ? { detail } : {}), messageId: snapshot.assistantMessageId });
           },
           onToolStart: (toolName) => {
             const phase: AiRunProgress['phase'] =
@@ -1017,7 +1020,7 @@ export class AgentOrchestrator {
     };
     const read = async (url: string, index: number): Promise<string | null> => {
       this.reportProgress(run, 'reading');
-      this.emit(run, { type: 'tool_start', toolName: 'web_fetch', detail: describeToolTarget('web_fetch', { url }), messageId });
+      this.emit(run, { type: 'tool_start', toolName: 'web_fetch', toolCallId: `${snapshot.runId}:pre-web-fetch:${index}`, detail: describeToolTarget('web_fetch', { url }), messageId });
       try {
         const page = await web.fetchPage({ url, maxChars: 8000, signal, runKey: snapshot.runId });
         record({ opId: `${snapshot.runId}:pre-web-fetch:${index}`, toolName: 'web_fetch', status: 'success',
@@ -1048,7 +1051,7 @@ export class AgentOrchestrator {
           onUsage }),
       });
       if (!plan.queries.length) return [];
-      this.emit(run, { type: 'tool_start', toolName: 'web_search', detail: plan.queries[0], messageId });
+      this.emit(run, { type: 'tool_start', toolName: 'web_search', toolCallId: `${snapshot.runId}:pre-web-search`, detail: plan.queries[0], messageId });
       const found = await web.searchMany(plan.queries, { limit: 5, includeText: true, signal, runKey: snapshot.runId });
       web.rememberSources(snapshot.runId, found.results.map((item) => item.url));
       record({ opId: `${snapshot.runId}:pre-web-search`, toolName: 'web_search', status: 'success',

@@ -31,6 +31,8 @@ export function describeRunProgress(input: {
   /** The most recent finished step of this run. */
   lastReceipt?: ToolReceipt;
   completedSteps: number; hasContent: boolean; thinking?: boolean;
+  /** A tool is running and the timeline names it: the label is the stage, never a finished step's result. */
+  toolRunning?: boolean;
 }) {
   const started = Date.parse(input.startedAt || '');
   const elapsedSeconds = Number.isFinite(started) ? Math.max(0, Math.floor((input.now - started) / 1000)) : 0;
@@ -49,7 +51,7 @@ export function describeRunProgress(input: {
     detail = '正在取回同一个任务的进度，无需重新发送';
   } else if (input.activeToolLabel) {
     detail = detailOf(input.activeToolName, input.activeToolDetail) || detail;
-  } else if (sourcesFound && !input.hasContent && ['waiting', 'connecting', 'thinking', 'tools', 'searching', 'reading'].includes(phase)) {
+  } else if (sourcesFound && !input.hasContent && !input.toolRunning && ['waiting', 'connecting', 'thinking', 'tools', 'searching', 'reading'].includes(phase)) {
     // The search finished and the model is working with its results.
     label = `已找到 ${sourcesFound} 个来源`;
     const domains = [...new Set((last?.citations || []).map((cite) => cite.domain).filter(Boolean))].slice(0, 3);

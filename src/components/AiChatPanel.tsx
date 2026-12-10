@@ -56,6 +56,7 @@ import type {
 import { api, ApiError, subscribeRunEvents } from '../lib/api';
 import { deviceTimeZone } from '../lib/aiStream';
 import type { RunConnection } from '../lib/aiProgress';
+import { trackToolResult, trackToolStart, type LiveToolCall } from '../lib/aiFlow';
 import { offlineStore } from '../lib/offlineStore';
 import { registerUpdatePreparation } from '../lib/pwaUpdates';
 import { DeltaBatcher } from '../lib/chatDeltaBatcher';
@@ -262,6 +263,9 @@ interface AssistantMessageProps {
   msg: ChatMessage;
   activeToolName: string | null;
   activeToolDetail?: string | null;
+  liveTools?: readonly LiveToolCall[];
+  /** The conversation's agent icon: the waiting mark is that avatar. */
+  avatarIcon?: string | null;
   elapsedMs?: number;
   thinkingElapsedMs?: number;
   progress?: AiRunProgress;
@@ -296,6 +300,8 @@ const AssistantMessage = memo(function AssistantMessage({
   msg,
   activeToolName,
   activeToolDetail,
+  liveTools,
+  avatarIcon,
   elapsedMs,
   thinkingElapsedMs,
   progress, connection, runStartedAt,
@@ -325,6 +331,9 @@ const AssistantMessage = memo(function AssistantMessage({
         hasContent={Boolean(msg.content)}
         activeToolName={isMsgStreaming ? activeToolName : null}
         activeToolDetail={isMsgStreaming ? activeToolDetail : null}
+        liveTools={isMsgStreaming ? liveTools : undefined}
+        avatarIcon={avatarIcon}
+        outcome={msg.status === 'error' ? 'error' : msg.status === 'interrupted' ? 'interrupted' : 'complete'}
         thinkingElapsedMs={isMsgStreaming ? thinkingElapsedMs : undefined}
         progress={isMsgStreaming ? progress : undefined}
         connection={isMsgStreaming ? connection : undefined}
@@ -669,6 +678,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
   const [activeToolDetail, setActiveToolDetail] = useState<string | null>(null);
+  /** Tool calls of the current run that started and have no receipt yet, keyed by the opId their receipt will carry. */
+  const [liveTools, setLiveTools] = useState<readonly LiveToolCall[]>([]);
+  const liveToolsRef = useRef<readonly LiveToolCall[]>([]);
+  const updateLiveTools = (next: readonly LiveToolCall[]) => {
+    if (next === liveToolsRef.current) return;
+    liveToolsRef.current = next;
+    setLiveTools(next);
+  };
   /** Latest reasoning heartbeat (ms) for the streaming reply; undefined when the model isn't reasoning. */
   const [thinkingMs, setThinkingMs] = useState<number | undefined>(undefined);
   const [runProgress, setRunProgress] = useState<AiRunProgress | undefined>(initialCachedThread?.latestRun?.progress);
@@ -994,6 +1011,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setActiveRunId(null);
     setActiveToolName(null);
     setActiveToolDetail(null);
+    updateLiveTools([]);
     thinkingRef.current = false;
     setThinkingMs(undefined);
     setErrorBanner(null);
@@ -1508,6 +1526,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       inProgress ? 'streaming' : run.state === 'completed' ? 'idle' : run.state === 'error' ? 'error' : 'interrupted',
       inProgress ? { ...run, seq: Math.max(run.seq, runCursor.seq), text: content } : run,
     );
+    // A snapshot carries finished calls only: drop the ones it already reports, and all of them once the run is over.
+    updateLiveTools(inProgress ? run.receipts.reduce((calls, receipt) => trackToolResult(calls, receipt.opId), liveToolsRef.current) : []);
     if (!inProgress) {
       setActiveToolName(null);
       setActiveToolDetail(null);
@@ -1540,6 +1560,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setRunConnection('connecting');
     setActiveToolName(null);
     setActiveToolDetail(null);
+    updateLiveTools([]);
     setThinking(undefined);
     // The slot closes any previous stream first. Only the stream that currently owns the panel may write
     // to it, and only for its own run and thread.
@@ -1570,11 +1591,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         setThinking(undefined);
         setActiveToolName(event.toolName ?? null);
         setActiveToolDetail(event.detail ?? null);
+        updateLiveTools(trackToolStart(liveToolsRef.current, event));
       } else if (event.receipt && event.messageId) {
         setThinking(undefined);
-        setActiveToolName(null);
-        setActiveToolDetail(null);
         const receipt = event.receipt;
+        // Parallel calls finish one receipt at a time; the header keeps naming a call that is still running.
+        const stillRunning = trackToolResult(liveToolsRef.current, receipt.opId);
+        updateLiveTools(stillRunning);
+        const running = stillRunning[stillRunning.length - 1];
+        setActiveToolName(running?.toolName ?? null);
+        setActiveToolDetail(running?.detail ?? null);
         const updated = updateMessages((items) => items.map((message) => message.id === event.messageId
           && !message.toolReceipts?.some((item) => item.opId === receipt.opId)
           ? { ...message, toolReceipts: [...(message.toolReceipts || []), receipt] } : message));
@@ -2357,7 +2383,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     onUiReceipt={onUiReceipt}
                     msg={msg}
                     activeToolName={isMsgStreaming ? activeToolName : null}
-          activeToolDetail={isMsgStreaming ? activeToolDetail : null}
+                    activeToolDetail={isMsgStreaming ? activeToolDetail : null}
+                    liveTools={isMsgStreaming ? liveTools : undefined}
+                    avatarIcon={activeAgent?.icon}
                     elapsedMs={isMsgStreaming ? undefined : msgDurations[msg.id]}
                     thinkingElapsedMs={isMsgStreaming ? thinkingMs : undefined}
                     progress={isMsgStreaming ? runProgress : undefined}

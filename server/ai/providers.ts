@@ -643,7 +643,8 @@ interface AgentRunCallbacks {
   onDelta: (text: string) => void;
   onToolStart: (name: string) => void;
   /** Called once a call's arguments are complete, right before it runs (the live status shows the search query). */
-  onToolArgs?: (name: string, args: Record<string, unknown>) => void;
+  /** Right before a tool runs. `toolCallId` is the opId its receipt will carry, so the UI can update one node per call. */
+  onToolArgs?: (name: string, args: Record<string, unknown>, toolCallId: string) => void;
   onToolResult: (receipt: ToolReceipt) => void;
   onUsage?: (usage: AiUsage) => void;
   /** Heartbeat (~1.5 s) while the model streams hidden reasoning; elapsed ms since the round started. */
@@ -878,14 +879,14 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       efficiency.toolCalls++;
       if (repeated > guardrails.maxIdenticalCalls || calls > budget * 5) throw new ProviderStreamError('任务已保存进度，重复调用或工具预算达到上限', true);
       if (index >= announced) params.callbacks.onToolStart(call.name);
-      params.callbacks.onToolArgs?.(call.name, call.args);
+      const opId = params.runId + ':' + round + ':' + call.id;
+      params.callbacks.onToolArgs?.(call.name, call.args, opId);
       const invoke = () => executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
         userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, webSearch: params.webSearch, ruleContext: params.ruleContext, signal: params.signal, timeZone: params.timeZone,
         allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
         askBeforeWrite: params.askBeforeWrite, defaultParentPageId: params.defaultParentPageId,
       });
-      const opId = params.runId + ':' + round + ':' + call.id;
       const output = params.enableRunReadDedup !== false && (CACHEABLE_READ_TOOLS.has(call.name) || call.name === 'workspace_query')
         ? await reads.read(call.name, call.args, opId, invoke) : await invoke();
       if (output.receipt.status === 'pending_confirmation' || output.receipt.choices?.options.length) interactiveSignatures.add(signature);
