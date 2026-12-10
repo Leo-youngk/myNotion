@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit && tsc --noEmit -p worker",
-    "test": "node --import tsx --test src/editor/*.test.ts src/lib/*.test.ts server/*.test.ts server/ai/*.test.ts",
+    "test": "node --import tsx --test src/editor/*.test.ts src/lib/*.test.ts server/*.test.ts server/ai/*.test.ts server/web/*.test.ts",
     "deploy:parser": "wrangler deploy --config wrangler.parser.jsonc",
     "benchmark:backend": "node --import tsx scripts/benchmark-backend.ts",
     "benchmark:ui": "node --import tsx scripts/benchmark-ui.ts",

@@ -322,14 +322,20 @@ test('parseMarkdownToBlocks handles nesting, #### headings, toggles and callouts
   assert.equal(noTitle.blocks[0].type, 'heading_1');
 });
 
-test('chat-only assistant creates new notes at root and never edits existing pages', async () => {
+test('chat-only assistant can create child notes under a filing folder while never editing existing pages', async () => {
   const store = new WorkspaceStore();
   const parent = store.createPage({ title: '《臣服实验》｜深度带读' });
   const allowedTools = getAllowedToolNames('dialogue_notes');
   const created = await executeWorkspaceTool(store, 'create_page', { title: '万字精读指南', parent_id: parent.id }, ctx('继续上一项任务，保留已完成的操作。', { allowedTools, capabilityProfile: 'dialogue_notes' }));
   assert.equal(created.receipt.status, 'success', created.receipt.summary);
-  assert.equal(store.getPage(String(created.receipt.pageId))!.parentId, null);
-  assert.equal(store.getPage(parent.id)!.revision, parent.revision, 'parent page is not modified');
+  assert.equal(store.getPage(String(created.receipt.pageId))!.parentId, parent.id);
+  const editAttempt = await executeWorkspaceTool(
+    store,
+    'patch_blocks',
+    { page_id: parent.id, base_revision: store.getPage(parent.id)!.revision, operations: [{ type: 'insert', block: { type: 'paragraph', content: '不应写入' } }] },
+    ctx('改写父页面', { allowedTools, capabilityProfile: 'dialogue_notes' }),
+  );
+  assert.equal(editAttempt.receipt.status, 'error', 'existing page content edits remain blocked for dialogue_notes');
   assert.equal(BUILT_IN_AGENTS.find((agent) => agent.id === DEEP_CHAT_AGENT_ID)!.name, '自由聊天');
 });
 

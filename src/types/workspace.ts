@@ -119,6 +119,56 @@ export interface ToolChoicePrompt {
   options: ToolChoiceOption[];
 }
 
+export type WebSearchMode = 'auto' | 'force' | 'deep_research' | 'off';
+export type WebSearchProviderId = 'exa' | 'tavily' | 'brave' | 'jina' | 'cf_browser';
+
+export interface WebSourceCitation {
+  id: string;
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+  publishedDate?: string;
+  updatedDate?: string;
+  accessedAt: string;
+  provider?: string;
+  readFull?: boolean;
+}
+
+export interface WebSearchProviderInfo {
+  id: WebSearchProviderId;
+  name: string;
+  description: string;
+  status: 'supported' | 'planned';
+  configured: boolean;
+  keySource?: 'vault' | 'env' | 'none';
+  envVarHint: string;
+}
+
+export interface WebSearchUsageSummary {
+  date: string;
+  searchesToday: number;
+  fetchesToday: number;
+  totalSearches: number;
+  totalFetches: number;
+  estimatedCostTodayUsd: number;
+  estimatedCostMonthUsd: number;
+  month: string;
+  dailySearchBudget: number;
+  monthlyBudgetUsd: number;
+}
+
+export interface WebSearchSettingsSummary {
+  provider: WebSearchProviderId;
+  configured: boolean;
+  keySource: 'vault' | 'env' | 'none';
+  defaultMode: WebSearchMode;
+  dailySearchBudget: number;
+  monthlyBudgetUsd: number;
+  providers: WebSearchProviderInfo[];
+  usage: WebSearchUsageSummary;
+}
+
 export interface ToolReceipt {
   uiCardId?: string;
   uiState?: { items: { id: string; text: string; date?: string }[]; pageIds: string[]; parentId: string };
@@ -143,6 +193,16 @@ export interface ToolReceipt {
   proposedAt?: string;
   /** Block IDs created by this write (create_page / patch_blocks insert), so follow-ups can reference them. */
   createdBlockIds?: string[];
+  /** Verified external web sources retrieved by web_search / web_fetch. */
+  citations?: WebSourceCitation[];
+  /** Structured execution summary for multi-step workspace_batch operations. */
+  batchSummary?: {
+    completed: number;
+    total: number;
+    failedStep?: number;
+    rolledBack?: boolean;
+    undoOpIds?: string[];
+  };
 }
 
 export interface MessageAttachment {
@@ -165,6 +225,7 @@ export interface ChatMessage {
   error?: string;
   modelRef?: string;
   toolReceipts?: ToolReceipt[];
+  citations?: WebSourceCitation[];
   usage?: AiUsage;
   contextInfo?: AiContextInfo;
   attachments?: MessageAttachment[];
@@ -198,6 +259,7 @@ export interface WorkspaceProject {
   defaultStyleId?: string | null;
   defaultAgentId?: string | null;
   defaultModelRef?: string | null;
+  defaultWebSearchMode?: WebSearchMode | null;
   pinned?: boolean;
   createdAt: string;
   updatedAt: string;
@@ -245,6 +307,7 @@ export interface ChatThread {
   projectId?: string | null;
   styleId?: string | null;
   activePresetId?: string | null;
+  webSearchMode?: WebSearchMode | null;
   createdAt: string;
   updatedAt: string;
   /** Model-independent checkpoint; original messages remain untouched. */
@@ -402,6 +465,7 @@ export interface BootstrapPayload {
   rulePresets?: RulePreset[];
   outputStyles?: OutputStyle[];
   providers: ProviderMetadata[];
+  webSearch?: WebSearchSettingsSummary;
   defaultModelRef: string;
   fastModelRef?: string;
   aiAvatar?: AiAvatarId;
@@ -433,7 +497,7 @@ export interface AgentRunEvent {
 }
 
 export interface AiRunProgress {
-  phase: 'queued' | 'preparing' | 'attachments' | 'context' | 'compacting' | 'connecting' | 'waiting' | 'thinking' | 'tools' | 'responding' | 'finishing';
+  phase: 'queued' | 'preparing' | 'attachments' | 'context' | 'compacting' | 'connecting' | 'waiting' | 'thinking' | 'searching' | 'reading' | 'tools' | 'saving' | 'responding' | 'finishing';
   since: string;
   /** Model turn, starting at one. This is not a completion percentage. */
   round?: number;
@@ -578,6 +642,8 @@ export interface AiRunSnapshot {
   projectId?: string | null;
   styleId?: string | null;
   presetId?: string | null;
+  webSearchMode?: WebSearchMode;
+  citations?: WebSourceCitation[];
   /** The user's original instruction, carried through every "继续" so its authorization survives continuations. */
   rootInstruction?: string;
   /** Assistant message this run replaces ("重新生成"). */

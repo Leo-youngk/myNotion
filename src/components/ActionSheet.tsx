@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { animate, AnimatePresence, motion, useDragControls, useMotionValue, type PanInfo } from 'motion/react';
 import { X } from 'lucide-react';
 import { NOTION_SPRINGS } from '../lib/motion';
+import { computeSheetMaxHeight, scrollFocusedFieldIntoView, useViewportMetrics } from '../lib/viewport';
 
 const sheetStack: HTMLElement[] = [];
 const inertBefore = new Map<HTMLElement, boolean>();
@@ -46,8 +47,18 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
   const content = useRef<HTMLDivElement>(null);
   const sheetY = useMotionValue(0);
   const suppressClickUntil = useRef(0);
+  const isComposingRef = useRef(false);
   const close = useRef(onClose);
   close.current = onClose;
+  const viewport = useViewportMetrics();
+  const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 640;
+  const maxSheetHeight = computeSheetMaxHeight({
+    viewportHeight: viewport.height,
+    safeTop: viewport.safeTop,
+    keyboardOpen: viewport.keyboardOpen,
+    isDesktop,
+    preferredRatio: 0.85,
+  });
 
   useLayoutEffect(() => {
     if (!open || !dialog.current) return;
@@ -177,19 +188,23 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
             dragConstraints={{ top: 0, bottom: 0 }}
             dragElastic={{ top: 0, bottom: 1 }}
             onDragEnd={handleDragEnd}
-            className={`relative z-10 w-full ${maxWidthClass} ${heightClass} max-h-[85%] flex flex-col will-change-transform rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF] dark:bg-[#252523] border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
-            style={{ y: sheetY, paddingBottom: 'var(--sheet-bottom)' }}
+            className={`relative z-10 w-full ${maxWidthClass} ${heightClass} flex flex-col will-change-transform rounded-t-[26px] sm:rounded-[22px] bg-[#FFFFFF] dark:bg-[#252523] border-t sm:border border-black/[0.08] dark:border-white/[0.10] shadow-[0_-12px_42px_rgba(0,0,0,0.16)] sm:shadow-[0_20px_56px_rgba(0,0,0,0.24)] overflow-hidden`}
+            style={{
+              y: sheetY,
+              maxHeight: `${maxSheetHeight}px`,
+              paddingBottom: viewport.keyboardOpen ? '8px' : 'var(--sheet-bottom)',
+            }}
           >
             {/* Mobile iOS drag grabber */}
             <div
               onPointerDown={(event) => controls.start(event)}
-              className="sm:hidden flex justify-center pt-2.5 pb-1 touch-none cursor-grab active:cursor-grabbing"
+              className="sm:hidden shrink-0 flex justify-center pt-2.5 pb-1 touch-none cursor-grab active:cursor-grabbing"
             >
               <div className="w-9 h-[4.5px] rounded-full bg-black/[0.16] dark:bg-white/[0.22]" />
             </div>
 
             {(title || subtitle) && (
-              <div className="px-4 pt-2 pb-3 flex items-center justify-between gap-3 border-b border-black/[0.06] dark:border-white/[0.07]">
+              <div className="shrink-0 px-4 pt-2 pb-3 flex items-center justify-between gap-3 border-b border-black/[0.06] dark:border-white/[0.07]">
                 <div className="min-w-0">
                   {title && (
                     <h2 className="text-[16px] font-semibold text-[#191919] dark:text-[#EBEBEB] truncate">
@@ -214,7 +229,23 @@ export const ActionSheet: React.FC<ActionSheetProps> = ({
               </div>
             )}
 
-            <div ref={content} className="notion-scroll flex-1 px-2 py-2">{children}</div>
+            <div
+              ref={content}
+              onCompositionStart={() => { isComposingRef.current = true; }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+                const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+                window.requestAnimationFrame(() => scrollFocusedFieldIntoView(content.current, active, false));
+              }}
+              onFocusCapture={(e) => {
+                const target = e.target instanceof HTMLElement ? e.target : null;
+                window.requestAnimationFrame(() => scrollFocusedFieldIntoView(content.current, target, isComposingRef.current));
+                window.setTimeout(() => scrollFocusedFieldIntoView(content.current, target, isComposingRef.current), 150);
+              }}
+              className="notion-scroll flex-1 min-h-0 px-2 py-2 scroll-pb-6"
+            >
+              {children}
+            </div>
           </motion.div>
         </div>
       )}

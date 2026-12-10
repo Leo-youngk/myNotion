@@ -11,9 +11,12 @@ import type {
   PageWithBlocks,
   RulePreset,
   ThemePreference,
+  WebSearchMode,
+  WebSearchSettingsSummary,
   WorkspaceProject,
 } from './types/workspace';
 import { api } from './lib/api';
+import { generateUuid } from './lib/uuid';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
 import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
@@ -88,6 +91,8 @@ interface ChatSessionState {
   projectId: string | null;
   styleId: string | null;
   presetId: string | null;
+  modelRef: string | null;
+  webSearchMode: WebSearchMode | null;
   focusKey: number;
 }
 
@@ -216,10 +221,12 @@ export default function App() {
     projectId: initialParsed.projectId,
     styleId: DEFAULT_STYLE_ID,
     presetId: null,
+    modelRef: null,
+    webSearchMode: null,
     focusKey: 1,
   });
   const [pendingQuickAction, setPendingQuickAction] = useState<PendingQuickAction | null>(null);
-  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ text: string; nonce: number } | null>(null);
+  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ dispatchId: string; text: string; nonce: number } | null>(null);
   const isKeyboardOpen = useKeyboardOpen();
 
   // Sidebar & Split-Screen Canvas State
@@ -785,6 +792,8 @@ export default function App() {
         projectId: targetProjectId,
         styleId: proj?.defaultStyleId || DEFAULT_STYLE_ID,
         presetId: opts?.presetId ?? null,
+        modelRef: proj?.defaultModelRef || null,
+        webSearchMode: proj?.defaultWebSearchMode || null,
         focusKey: Date.now(),
       };
       const apply = () => {
@@ -822,6 +831,8 @@ export default function App() {
       projectId: thread.projectId ?? null,
       styleId: thread.styleId || DEFAULT_STYLE_ID,
       presetId: thread.activePresetId ?? null,
+      modelRef: thread.modelRef || null,
+      webSearchMode: thread.webSearchMode ?? null,
       focusKey: Date.now(),
     });
     if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
@@ -1004,6 +1015,17 @@ export default function App() {
     }
   });
 
+  const handleRenameThread = useStableCallback(async (threadId: string, title: string) => {
+    try {
+      await api.updateThread(threadId, { title });
+      await handleWorkspaceMutated();
+      notify('已重命名对话');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重命名失败');
+      throw err;
+    }
+  });
+
   const handleDeleteThread = useStableCallback(async (threadId: string) => {
     try {
       await api.deleteThread(threadId);
@@ -1015,6 +1037,55 @@ export default function App() {
       notify('已删除对话');
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除失败');
+    }
+  });
+
+  const handleToggleFavoritePage = useStableCallback(async (page: Page) => {
+    try {
+      const updated = await api.updatePageMeta(page.id, { favorite: !page.favorite });
+      pageCache.commit(updated);
+      handlePageMutated(updated);
+      await handleWorkspaceMutated();
+      notify(updated.favorite ? '已加入收藏' : '已取消收藏');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '更新收藏失败');
+    }
+  });
+
+  const handleRenamePage = useStableCallback(async (pageId: string, title: string) => {
+    try {
+      const updated = await api.updatePageMeta(pageId, { title });
+      pageCache.commit(updated);
+      handlePageMutated(updated);
+      await handleWorkspaceMutated();
+      notify('已重命名笔记');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重命名失败');
+      throw err;
+    }
+  });
+
+  const handleMovePage = useStableCallback(async (pageId: string, parentId: string | null) => {
+    try {
+      const updated = await api.updatePageMeta(pageId, { parentId });
+      pageCache.commit(updated);
+      handlePageMutated(updated);
+      await handleWorkspaceMutated();
+      notify(parentId ? '已移动笔记' : '已移至根目录');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '移动失败');
+    }
+  });
+
+  const handleDuplicatePage = useStableCallback(async (pageId: string) => {
+    try {
+      const created = await api.duplicatePage(pageId);
+      pageCache.commit(created);
+      getPageSync(created.id).seedSnapshotIfEmpty(created);
+      await handleWorkspaceMutated();
+      notify(`已复制《${created.title || '无标题'}》`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '复制失败');
     }
   });
 
@@ -1068,21 +1139,12 @@ export default function App() {
 
   const handleCreateKnowledgePage = useStableCallback(async (project: WorkspaceProject) => {
     try {
-      const created = await api.createPage({
-        parentId: project.defaultParentPageId ?? null,
-        title: '',
-      });
-      pageCache.commit(created);
-      getPageSync(created.id).seedSnapshotIfEmpty(created);
-      const nextKnowledgeIds = Array.from(new Set([...project.knowledgePageIds, created.id]));
-      const res = await api.saveProject({
-        id: project.id,
-        name: project.name,
-        knowledgePageIds: nextKnowledgeIds,
-      });
-      setData((prev) => (prev ? { ...prev, projects: res.projects } : prev));
-      void refreshBootstrap();
-      handleOpenPage(created.id);
+      const res = await api.createProjectKnowledgePage(project.id);
+      pageCache.commit(res.page);
+      getPageSync(res.page.id).seedSnapshotIfEmpty(res.page);
+      setData((prev) => (prev ? { ...prev, projects: res.projects, pages: res.pages } : prev));
+      void handleWorkspaceMutated();
+      handleOpenPage(res.page.id);
       notify(`已新建并挂载到「${project.name}」`);
     } catch (err) {
       notify(err instanceof Error ? err.message : '新建参考笔记失败');
@@ -1118,6 +1180,7 @@ export default function App() {
       popAllMobile();
     }
     setPendingQuickAction({
+      dispatchId: generateUuid(),
       presetId: preset.id,
       pageId: pageObj.id,
       pageTitle: pageObj.title || '无标题',
@@ -1310,7 +1373,7 @@ export default function App() {
   const handleStartNewChatWithPrompt = useStableCallback((promptText?: string) => {
     handleStartNewChat({ projectId: null });
     if (promptText && promptText.trim()) {
-      setPendingInitialPrompt({ text: promptText.trim(), nonce: Date.now() });
+      setPendingInitialPrompt({ dispatchId: generateUuid(), text: promptText.trim(), nonce: Date.now() });
     }
   });
 
@@ -1411,6 +1474,10 @@ export default function App() {
         onNotify={notify}
         globalRules={globalRules}
         onSaveGlobalRules={handleSaveGlobalRules}
+        webSearch={data?.webSearch}
+        onWebSearchChanged={(next: WebSearchSettingsSummary) =>
+          setData((previous) => (previous ? { ...previous, webSearch: next } : previous))
+        }
       />
     );
   };
@@ -1432,6 +1499,9 @@ export default function App() {
           onOpenSidebar={openSidebarHandler}
           onSelectThread={handleSelectThread}
           onStartNewChat={handleStartNewChatWithPrompt}
+          onTogglePinThread={handleTogglePinThread}
+          onRenameThread={handleRenameThread}
+          onDeleteThread={handleDeleteThread}
           onOpenSearch={handleOpenSearch}
         />
       );
@@ -1446,6 +1516,8 @@ export default function App() {
           onOpenSidebar={openSidebarHandler}
           onSelectProject={handleSelectProject}
           onCreateProject={(starter) => handleOpenCreateProject(starter)}
+          onSaveProject={handleSaveProject}
+          onDeleteProject={handleDeleteProject}
           onOpenSearch={handleOpenSearch}
         />
       );
@@ -1483,6 +1555,11 @@ export default function App() {
           onOpenSidebar={openSidebarHandler}
           onOpenPage={handleOpenPage}
           onCreatePage={(pid) => void handleCreatePage(pid ?? null)}
+          onToggleFavoritePage={handleToggleFavoritePage}
+          onRenamePage={handleRenamePage}
+          onMovePage={handleMovePage}
+          onDuplicatePage={handleDuplicatePage}
+          onTrashPage={handleTrashPage}
           onOpenSearch={handleOpenSearch}
         />
       );
@@ -1495,15 +1572,26 @@ export default function App() {
           threadId={chatSession.threadId}
           initialScope={chatSession.scope}
           initialAgentId={chatSession.agentId}
+          initialModelRef={chatSession.modelRef}
+          initialWebSearchMode={chatSession.webSearchMode}
           defaultModelRef={defaultModelRef}
+          webSearchSettings={data?.webSearch}
           pages={pages}
           agents={agents}
           providers={providers}
           projects={projects}
           activeProjectId={chatSession.projectId}
           onChangeProject={(pid) => {
+            const prevPid = chatSession.projectId;
             setActiveProjectId(pid);
             setChatSession((prev) => ({ ...prev, projectId: pid }));
+            if (chatSession.threadId) {
+              void api.updateThread(chatSession.threadId, { projectId: pid }).catch((err) => {
+                setActiveProjectId(prevPid);
+                setChatSession((prev) => ({ ...prev, projectId: prevPid }));
+                notify(err instanceof Error ? err.message : '切换项目失败');
+              });
+            }
           }}
           onOpenProject={handleSelectProject}
           rulePresets={rulePresets}
@@ -1515,7 +1603,13 @@ export default function App() {
           onToggleSplitNote={isDesktop ? handleToggleSplitNote : undefined}
           hasSplitNoteOpen={Boolean(splitPageId)}
           pendingQuickAction={pendingQuickAction}
+          onQuickActionConsumed={(dispatchId) =>
+            setPendingQuickAction((cur) => (cur?.dispatchId === dispatchId ? null : cur))
+          }
           pendingInitialPrompt={pendingInitialPrompt}
+          onInitialPromptConsumed={(dispatchId) =>
+            setPendingInitialPrompt((cur) => (cur?.dispatchId === dispatchId ? null : cur))
+          }
           focusRequestKey={chatSession.focusKey}
           onClose={() => handleStartNewChat({ projectId: chatSession.projectId })}
           onOpenHistory={() => setMainView('chats')}

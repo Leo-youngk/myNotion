@@ -218,6 +218,34 @@ export function stabilizeStreamingMarkdown(text: string): string {
     // Only auto-close if there is actual content after the opening backtick run
     if (!tail.endsWith('`')) tail += '`'.repeat(openCodeTicks);
   } else {
+    // Hold/clean incomplete trailing workspace mention `[[pageId|Tit` or `[[pageId` so raw IDs never flash.
+    const trailingMention = tail.match(/\[\[([a-zA-Z0-9_-]*)(?:\|([^\]\n]*))?$/);
+    if (trailingMention && trailingMention.index !== undefined) {
+      const label = trailingMention[2];
+      tail = tail.slice(0, trailingMention.index) + (label ? label : '');
+    }
+
+    // Stabilize incomplete trailing markdown link `[label](https://...` (unclosed paren) so half-typed URLs never flash raw brackets.
+    const trailingLink = tail.match(/(!?)\[([^\]\n]+)\]\(([^)\n]*)$/);
+    if (trailingLink && trailingLink.index !== undefined) {
+      const isImage = trailingLink[1] === '!';
+      const label = trailingLink[2];
+      tail = tail.slice(0, trailingLink.index) + (isImage ? '' : label);
+    }
+
+    // Hold a partial trailing GFM table separator line (e.g. `| col1 | col2 |\n| ---`) until the line completes.
+    const tailLines = tail.split('\n');
+    if (tailLines.length >= 2) {
+      const lastLine = tailLines[tailLines.length - 1];
+      const prevLine = tailLines[tailLines.length - 2];
+      const prevPipes = (prevLine.match(/\|/g) || []).length;
+      const lastPipes = (lastLine.match(/\|/g) || []).length;
+      if (/^\s*\|.*\|/.test(prevLine) && /^\s*\|[\s|:-]*$/.test(lastLine) && (!/\|\s*$/.test(lastLine) || lastPipes < prevPipes)) {
+        tailLines.pop();
+        tail = tailLines.join('\n');
+      }
+    }
+
     if (strikeOpen && !/~~\s*$/.test(tail)) tail += '~~';
     if (boldOpen) {
       if (boldStart + 2 === tail.length) tail = tail.slice(0, boldStart); // An opener without text waits for its content.

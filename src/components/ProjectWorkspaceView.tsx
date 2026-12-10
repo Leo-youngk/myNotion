@@ -1,11 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { AnimatePresence, motion, useDragControls } from 'motion/react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Calendar,
   Check,
   ChevronLeft,
   FilePlus2,
   Files,
+  Globe,
   GraduationCap,
   Home,
   Info,
@@ -26,11 +27,14 @@ import type {
   Page,
   PersonalAgent,
   RulePreset,
+  WebSearchMode,
   WorkspaceProject,
 } from '../types/workspace';
 import { api } from '../lib/api';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { PageIcon } from './PageIcon';
+import { ActionSheet } from './ActionSheet';
+import { ViewportSheet } from './ViewportSheet';
 import {
   ClaudeFilterIcon,
   ClaudeInstructionsIcon,
@@ -39,53 +43,12 @@ import {
 } from './ClaudeIcons';
 import { formatClaudeRelativeDate } from './ClaudeListsView';
 
-function ClaudeSheetOverlay({
-  onClose,
-  maxWidthClass = 'sm:max-w-[480px]',
-  children,
-}: {
-  onClose: () => void;
-  maxWidthClass?: string;
-  children: (startDrag: (e: React.PointerEvent) => void) => React.ReactNode;
-}) {
-  const dragControls = useDragControls();
-  return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.16 }}
-      className="fixed inset-0 z-[1200] bg-black/40 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
-      onClick={onClose}
-    >
-      <motion.div
-        initial={{ y: '100%', opacity: 0.92 }}
-        animate={{ y: 0, opacity: 1 }}
-        exit={{ y: '100%', opacity: 0.92 }}
-        transition={NOTION_SPRINGS.iosSheet}
-        drag="y"
-        dragControls={dragControls}
-        dragListener={false}
-        dragConstraints={{ top: 0, bottom: 0 }}
-        dragElastic={{ top: 0.04, bottom: 0.45 }}
-        onDragEnd={(_e, info) => {
-          if (info.offset.y > 90 || info.velocity.y > 500) onClose();
-        }}
-        onClick={(e) => e.stopPropagation()}
-        className={`w-full ${maxWidthClass} rounded-t-[28px] sm:rounded-[28px] bg-[var(--surface-composer)] shadow-2xl overflow-hidden will-change-transform`}
-      >
-        <div
-          onPointerDown={(e) => dragControls.start(e)}
-          className="pt-2.5 pb-1 flex justify-center cursor-grab active:cursor-grabbing touch-none sm:hidden"
-          aria-hidden="true"
-        >
-          <span className="w-10 h-1 rounded-full bg-[var(--border-strong)]" />
-        </div>
-        {children((e) => dragControls.start(e))}
-      </motion.div>
-    </motion.div>
-  );
-}
+const WEB_MODE_OPTIONS: Array<{ id: WebSearchMode; label: string; hint: string }> = [
+  { id: 'auto', label: '自动', hint: '需要时自动搜索' },
+  { id: 'force', label: '强制', hint: '每轮优先联网' },
+  { id: 'deep_research', label: '深度研究', hint: '多轮检索交叉核验' },
+  { id: 'off', label: '关闭', hint: '仅用个人知识库' },
+];
 
 export interface ProjectStarterTemplate {
   id: string;
@@ -159,6 +122,20 @@ interface ClaudeProjectsListViewProps {
   onOpenSidebar?: () => void;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (starter?: ProjectStarterTemplate) => void;
+  onSaveProject?: (project: {
+    id?: string;
+    name: string;
+    icon?: string;
+    description?: string;
+    instructions?: string;
+    knowledgePageIds?: string[];
+    defaultParentPageId?: string | null;
+    defaultStyleId?: string | null;
+    defaultAgentId?: string | null;
+    defaultWebSearchMode?: WebSearchMode | null;
+    pinned?: boolean;
+  }) => Promise<void>;
+  onDeleteProject?: (projectId: string) => Promise<void>;
   onOpenSearch: () => void;
 }
 
@@ -170,9 +147,13 @@ export function ClaudeProjectsListView({
   onOpenSidebar,
   onSelectProject,
   onCreateProject,
+  onSaveProject,
+  onDeleteProject,
   onOpenSearch,
 }: ClaudeProjectsListViewProps) {
   const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [menuProject, setMenuProject] = useState<WorkspaceProject | null>(null);
+  const [editingProject, setEditingProject] = useState<WorkspaceProject | null>(null);
 
   const visibleProjects = useMemo(
     () => (pinnedOnly ? projects.filter((p) => p.pinned) : projects),
@@ -307,31 +288,45 @@ export function ClaudeProjectsListView({
               {visibleProjects.map((project) => {
                 const count = threadCountByProject.get(project.id) || 0;
                 return (
-                  <button
+                  <div
                     key={project.id}
-                    type="button"
-                    onClick={() => onSelectProject(project.id)}
-                    className="w-full py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-4 text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors"
+                    className="group flex items-center gap-1 py-2.5 px-2 -mx-2 rounded-xl hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[15.5px] font-medium text-[var(--text-primary)] truncate">
-                          {project.name}
-                        </span>
-                        {project.pinned && (
-                          <Pin className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => onSelectProject(project.id)}
+                      className="flex-1 min-w-0 py-1 flex items-center justify-between gap-4 text-left"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[15.5px] font-medium text-[var(--text-primary)] truncate">
+                            {project.name}
+                          </span>
+                          {project.pinned && (
+                            <Pin className="w-3.5 h-3.5 text-[var(--accent-brand)] shrink-0" />
+                          )}
+                        </div>
+                        {project.description && (
+                          <p className="text-[13.5px] text-[var(--text-tertiary)] truncate mt-0.5">
+                            {project.description}
+                          </p>
                         )}
                       </div>
-                      {project.description && (
-                        <p className="text-[13.5px] text-[var(--text-tertiary)] truncate mt-0.5">
-                          {project.description}
-                        </p>
-                      )}
-                    </div>
-                    <span className="text-[13px] text-[var(--text-tertiary)] shrink-0 tabular-nums">
-                      {count > 0 ? `${count} 个对话` : formatClaudeRelativeDate(project.updatedAt)}
-                    </span>
-                  </button>
+                      <span className="text-[13px] text-[var(--text-tertiary)] shrink-0 tabular-nums">
+                        {count > 0 ? `${count} 个对话` : formatClaudeRelativeDate(project.updatedAt)}
+                      </span>
+                    </button>
+                    {(onSaveProject || onDeleteProject) && (
+                      <button
+                        type="button"
+                        onClick={() => setMenuProject(project)}
+                        aria-label={`管理项目「${project.name}」`}
+                        className="shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-pressed)] sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                      >
+                        <MoreHorizontal className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -350,6 +345,75 @@ export function ClaudeProjectsListView({
           <Plus className="w-[24px] h-[24px]" strokeWidth={2.1} />
         </button>
       )}
+
+      <ActionSheet
+        open={Boolean(menuProject)}
+        title={menuProject?.name || '项目'}
+        onClose={() => setMenuProject(null)}
+      >
+        {menuProject && (
+          <div className="space-y-0.5 px-1 pb-1">
+            {onSaveProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuProject;
+                  setMenuProject(null);
+                  void onSaveProject({ id: target.id, name: target.name, pinned: !target.pinned });
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <Pin className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>{menuProject.pinned ? '取消置顶' : '置顶项目'}</span>
+              </button>
+            )}
+            {onSaveProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuProject;
+                  setMenuProject(null);
+                  setEditingProject(target);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <PenLine className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>编辑项目信息</span>
+              </button>
+            )}
+            {onDeleteProject && (
+              <>
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = menuProject.id;
+                    setMenuProject(null);
+                    void onDeleteProject(id);
+                  }}
+                  className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] text-red-500 hover:bg-red-500/8"
+                >
+                  <Trash2 className="w-[17px] h-[17px]" />
+                  <span>删除项目</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </ActionSheet>
+
+      <AnimatePresence>
+        {editingProject && onSaveProject && (
+          <ProjectEditorModal
+            initial={editingProject}
+            onClose={() => setEditingProject(null)}
+            onSave={async (payload) => {
+              await onSaveProject(payload);
+              setEditingProject(null);
+            }}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -378,6 +442,7 @@ interface ProjectWorkspaceViewProps {
     defaultParentPageId?: string | null;
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
+    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
@@ -408,16 +473,19 @@ export function ProjectWorkspaceView({
   const [permissionDraft, setPermissionDraft] = useState<ProjectNotePermission>(() =>
     styleIdToPermission(project.defaultStyleId),
   );
+  const [webModeDraft, setWebModeDraft] = useState<WebSearchMode>(() => project.defaultWebSearchMode || 'auto');
   const [savingInstructions, setSavingInstructions] = useState(false);
   const [draftingInstructions, setDraftingInstructions] = useState(false);
   const [pageFilter, setPageFilter] = useState('');
+  const instructionsInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     setInstructionsDraft(project.instructions);
     setDefaultParentDraft(project.defaultParentPageId || '');
     setPermissionDraft(styleIdToPermission(project.defaultStyleId));
+    setWebModeDraft(project.defaultWebSearchMode || 'auto');
     setMenuOpen(false);
-  }, [project.id, project.instructions, project.defaultParentPageId, project.defaultStyleId]);
+  }, [project.id, project.instructions, project.defaultParentPageId, project.defaultStyleId, project.defaultWebSearchMode]);
 
   const activePages = useMemo(() => pages.filter((p) => !p.deletedAt), [pages]);
   const pageById = useMemo(() => new Map(activePages.map((p) => [p.id, p])), [activePages]);
@@ -477,6 +545,7 @@ export function ProjectWorkspaceView({
         instructions: instructionsDraft.trim(),
         defaultParentPageId: defaultParentDraft || null,
         defaultStyleId: permissionToStyleId(permissionDraft),
+        defaultWebSearchMode: webModeDraft,
       });
       setShowInstructionsSheet(false);
     } finally {
@@ -665,136 +734,173 @@ export function ProjectWorkspaceView({
         <Plus className="w-[24px] h-[24px]" strokeWidth={2.1} />
       </button>
 
-      {/* Native iOS Sheet: Project `指令` Editor (Zero jargon, 1-tap AI help, 3-way permission) */}
+      {/* Native iOS Sheet: Project `指令` Editor (Keyboard-aware ViewportSheet) */}
       <AnimatePresence>
         {showInstructionsSheet && (
-          <ClaudeSheetOverlay onClose={() => setShowInstructionsSheet(false)} maxWidthClass="sm:max-w-[500px]">
-            {(startDrag) => (
-              <form
-                onSubmit={handleSaveInstructionsSheet}
-                className="max-h-[86dvh] overflow-y-auto px-5 pt-2 sm:pt-4 pb-6 space-y-5"
+          <ViewportSheet
+            ariaLabel="项目指令"
+            maxWidthClass="sm:max-w-[500px]"
+            onClose={() => setShowInstructionsSheet(false)}
+            onSubmit={handleSaveInstructionsSheet}
+            initialFocusRef={instructionsInputRef}
+            bodyClassName="px-5 pt-2 pb-6 space-y-5"
+            header={(startDrag) => (
+              <div
+                onPointerDown={startDrag}
+                className="px-5 pt-2 sm:pt-4 pb-3 flex items-center justify-between touch-none"
               >
-                <div
-                  onPointerDown={startDrag}
-                  className="flex items-center justify-between touch-none"
+                <button
+                  type="button"
+                  onClick={() => setShowInstructionsSheet(false)}
+                  aria-label="关闭"
+                  className="claude-circle-btn !w-10 !h-10"
                 >
+                  <X className="w-[18px] h-[18px]" strokeWidth={1.9} />
+                </button>
+                <h2 className="text-[16.5px] font-semibold text-[var(--text-primary)]">指令</h2>
+                <button
+                  type="submit"
+                  disabled={savingInstructions}
+                  aria-label="保存指令"
+                  className="w-10 h-10 rounded-full bg-[var(--ink-cta)] text-[var(--ink-cta-text)] disabled:opacity-40 flex items-center justify-center active:scale-95 transition-transform"
+                >
+                  <Check className="w-[18px] h-[18px]" strokeWidth={2.2} />
+                </button>
+              </div>
+            )}
+          >
+            <div className="space-y-4">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label className="text-[14px] text-[var(--text-secondary)]">
+                    固定工作规则
+                  </label>
                   <button
                     type="button"
-                    onClick={() => setShowInstructionsSheet(false)}
-                    aria-label="关闭"
-                    className="claude-circle-btn !w-10 !h-10"
+                    disabled={draftingInstructions}
+                    onClick={() => void handleAiDraftInstructions()}
+                    className="h-7 px-3 rounded-full bg-[var(--surface-tile)] hover:bg-[var(--surface-pressed)] active:scale-95 text-[12.5px] font-medium text-[var(--accent-brand)] inline-flex items-center gap-1.5 disabled:opacity-50 transition-[background-color,transform] duration-150"
                   >
-                    <X className="w-[18px] h-[18px]" strokeWidth={1.9} />
-                  </button>
-                  <h2 className="text-[16.5px] font-semibold text-[var(--text-primary)]">指令</h2>
-                  <button
-                    type="submit"
-                    disabled={savingInstructions}
-                    aria-label="保存指令"
-                    className="w-10 h-10 rounded-full bg-[var(--ink-cta)] text-[var(--ink-cta-text)] disabled:opacity-40 flex items-center justify-center active:scale-95 transition-transform"
-                  >
-                    <Check className="w-[18px] h-[18px]" strokeWidth={2.2} />
+                    {draftingInstructions ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>{draftingInstructions ? '生成中…' : 'AI 帮我写'}</span>
                   </button>
                 </div>
+                <textarea
+                  ref={instructionsInputRef}
+                  rows={5}
+                  value={instructionsDraft}
+                  onChange={(e) => setInstructionsDraft(e.target.value)}
+                  placeholder="写下你希望 AI 在这个项目里始终遵守的习惯，或者直接点右上角「AI 帮我写」…"
+                  className="w-full rounded-[20px] bg-[var(--surface-tile)] p-4 text-[16px] sm:text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none resize-y"
+                />
+              </div>
 
-                <div className="space-y-4">
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <label className="text-[14px] text-[var(--text-secondary)]">
-                        固定工作规则
-                      </label>
+              {/* Simple 3-way Note Permission Control with Spring Sliding Pill */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-[13.5px] text-[var(--text-secondary)]">笔记权限</label>
+                  <span className="text-[12.5px] text-[var(--text-tertiary)]">
+                    {currentPermissionMeta.hint}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[var(--surface-tile)]">
+                  {PERMISSION_OPTIONS.map((opt) => {
+                    const active = permissionDraft === opt.id;
+                    return (
                       <button
+                        key={opt.id}
                         type="button"
-                        disabled={draftingInstructions}
-                        onClick={() => void handleAiDraftInstructions()}
-                        className="h-7 px-3 rounded-full bg-[var(--surface-tile)] hover:bg-[var(--surface-pressed)] active:scale-95 text-[12.5px] font-medium text-[var(--accent-brand)] inline-flex items-center gap-1.5 disabled:opacity-50 transition-[background-color,transform] duration-150"
+                        onClick={() => setPermissionDraft(opt.id)}
+                        className={`relative h-9 rounded-full text-[13.5px] font-medium transition-colors ${
+                          active
+                            ? 'text-[var(--text-primary)]'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
                       >
-                        {draftingInstructions ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="w-3.5 h-3.5" />
+                        {active && (
+                          <motion.span
+                            layoutId="project-permission-pill"
+                            transition={NOTION_SPRINGS.capsule}
+                            className="absolute inset-0 rounded-full bg-[var(--surface-composer)] shadow-[0_1px_4px_rgba(0,0,0,0.08)]"
+                            aria-hidden="true"
+                          />
                         )}
-                        <span>{draftingInstructions ? '生成中…' : 'AI 帮我写'}</span>
+                        <span className="relative z-10">{opt.label}</span>
                       </button>
-                    </div>
-                    <textarea
-                      rows={6}
-                      autoFocus
-                      value={instructionsDraft}
-                      onChange={(e) => setInstructionsDraft(e.target.value)}
-                      placeholder="写下你希望 Claude 在这个项目里始终遵守的习惯，或者直接点右上角「AI 帮我写」…"
-                      className="w-full rounded-[20px] bg-[var(--surface-tile)] p-4 text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none resize-y"
-                    />
-                  </div>
-
-                  {/* Simple 3-way Note Permission Control with Spring Sliding Pill */}
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <label className="text-[13.5px] text-[var(--text-secondary)]">笔记权限</label>
-                      <span className="text-[12.5px] text-[var(--text-tertiary)]">
-                        {currentPermissionMeta.hint}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-[var(--surface-tile)]">
-                      {PERMISSION_OPTIONS.map((opt) => {
-                        const active = permissionDraft === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => setPermissionDraft(opt.id)}
-                            className={`relative h-9 rounded-full text-[13.5px] font-medium transition-colors ${
-                              active
-                                ? 'text-[var(--text-primary)]'
-                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            {active && (
-                              <motion.span
-                                layoutId="project-permission-pill"
-                                transition={NOTION_SPRINGS.capsule}
-                                className="absolute inset-0 rounded-full bg-[var(--surface-composer)] shadow-[0_1px_4px_rgba(0,0,0,0.08)]"
-                                aria-hidden="true"
-                              />
-                            )}
-                            <span className="relative z-10">{opt.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Optional Default Folder */}
-                  <div>
-                    <label className="block text-[13.5px] text-[var(--text-secondary)] mb-1.5">
-                      新建笔记默认保存到
-                    </label>
-                    <select
-                      value={defaultParentDraft}
-                      onChange={(e) => setDefaultParentDraft(e.target.value)}
-                      className="w-full h-11 px-4 rounded-full bg-[var(--surface-tile)] text-[14.5px] text-[var(--text-primary)] focus:outline-none"
-                    >
-                      <option value="">工作区根目录</option>
-                      {activePages.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.title || '无标题'}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                    );
+                  })}
                 </div>
-              </form>
-            )}
-          </ClaudeSheetOverlay>
+              </div>
+
+              {/* Project Default Web Search Mode */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-[13.5px] text-[var(--text-secondary)] inline-flex items-center gap-1.5">
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>默认联网模式</span>
+                  </label>
+                  <span className="text-[12.5px] text-[var(--text-tertiary)]">
+                    {WEB_MODE_OPTIONS.find((o) => o.id === webModeDraft)?.hint}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-[var(--surface-tile)]">
+                  {WEB_MODE_OPTIONS.map((opt) => {
+                    const active = webModeDraft === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setWebModeDraft(opt.id)}
+                        className={`h-8 rounded-full text-[12.5px] font-medium transition-colors ${
+                          active
+                            ? 'bg-[var(--surface-composer)] text-[var(--text-primary)] shadow-[0_1px_4px_rgba(0,0,0,0.08)]'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Optional Default Folder */}
+              <div>
+                <label className="block text-[13.5px] text-[var(--text-secondary)] mb-1.5">
+                  新建笔记默认保存到
+                </label>
+                <select
+                  value={defaultParentDraft}
+                  onChange={(e) => setDefaultParentDraft(e.target.value)}
+                  className="w-full h-11 px-4 rounded-full bg-[var(--surface-tile)] text-[16px] sm:text-[14.5px] text-[var(--text-primary)] focus:outline-none"
+                >
+                  <option value="">工作区根目录</option>
+                  {activePages.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title || '无标题'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </ViewportSheet>
         )}
       </AnimatePresence>
 
-      {/* Native iOS Sheet: Project `文件` (Knowledge Notes) */}
+      {/* Native iOS Sheet: Project `文件` (Knowledge Notes, Keyboard-aware ViewportSheet) */}
       <AnimatePresence>
         {showFilesSheet && (
-          <ClaudeSheetOverlay onClose={() => setShowFilesSheet(false)} maxWidthClass="sm:max-w-[480px]">
-            {(startDrag) => (
-              <div className="max-h-[82dvh] flex flex-col overflow-hidden">
+          <ViewportSheet
+            ariaLabel="项目文件"
+            maxWidthClass="sm:max-w-[480px]"
+            onClose={() => setShowFilesSheet(false)}
+            bodyClassName="px-4 pb-6 space-y-0.5"
+            header={(startDrag) => (
+              <>
                 <div
                   onPointerDown={startDrag}
                   className="px-5 pt-2 sm:pt-4 pb-3 flex items-center justify-between touch-none"
@@ -830,74 +936,72 @@ export function ProjectWorkspaceView({
                       value={pageFilter}
                       onChange={(e) => setPageFilter(e.target.value)}
                       placeholder="搜索并挂载工作区笔记…"
-                      className="w-full h-10 pl-10 pr-4 rounded-full bg-[var(--surface-tile)] text-[14.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+                      className="w-full h-10 pl-10 pr-4 rounded-full bg-[var(--surface-tile)] text-[16px] sm:text-[14.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
                     />
                   </div>
                 </div>
-
-                <div className="flex-1 overflow-y-auto px-4 pb-6 space-y-0.5">
-                  {knowledgePages.length > 0 && !pageFilter.trim() && (
-                    <div className="mb-3">
-                      <div className="px-2 py-1 text-[12px] font-medium text-[var(--text-tertiary)]">
-                        已挂载（点击打开）
-                      </div>
-                      {knowledgePages.map((page) => (
-                        <div
-                          key={page.id}
-                          className="flex items-center gap-2 px-2 py-2.5 rounded-xl hover:bg-[var(--surface-hover)] transition-colors"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowFilesSheet(false);
-                              onOpenPage(page.id);
-                            }}
-                            className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
-                          >
-                            <PageIcon icon={page.icon} className="w-4 h-4 shrink-0" />
-                            <span className="text-[15px] text-[var(--text-primary)] truncate">
-                              {page.title || '无标题'}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void toggleKnowledgePage(page.id)}
-                            aria-label={`移除 ${page.title}`}
-                            className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-500 transition-colors"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="px-2 py-1 text-[12px] font-medium text-[var(--text-tertiary)]">
-                    全部工作区笔记
-                  </div>
-                  {filteredCandidates.map((page) => {
-                    const selected = project.knowledgePageIds.includes(page.id);
-                    return (
-                      <button
-                        key={page.id}
-                        type="button"
-                        onClick={() => void toggleKnowledgePage(page.id)}
-                        className="w-full px-2 py-2.5 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <PageIcon icon={page.icon} className="w-4 h-4 shrink-0" />
-                          <span className="text-[15px] text-[var(--text-primary)] truncate">
-                            {page.title || '无标题'}
-                          </span>
-                        </div>
-                        {selected && <Check className="w-4 h-4 text-[var(--accent-brand)] shrink-0" />}
-                      </button>
-                    );
-                  })}
+              </>
+            )}
+          >
+            {knowledgePages.length > 0 && !pageFilter.trim() && (
+              <div className="mb-3">
+                <div className="px-2 py-1 text-[12px] font-medium text-[var(--text-tertiary)]">
+                  已挂载（点击打开，最多 30 篇）
                 </div>
+                {knowledgePages.map((page) => (
+                  <div
+                    key={page.id}
+                    className="flex items-center gap-2 px-2 py-2.5 rounded-xl hover:bg-[var(--surface-hover)] transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFilesSheet(false);
+                        onOpenPage(page.id);
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
+                    >
+                      <PageIcon icon={page.icon} className="w-4 h-4 shrink-0" />
+                      <span className="text-[15px] text-[var(--text-primary)] truncate">
+                        {page.title || '无标题'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void toggleKnowledgePage(page.id)}
+                      aria-label={`移除 ${page.title}`}
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-500 transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
-          </ClaudeSheetOverlay>
+
+            <div className="px-2 py-1 text-[12px] font-medium text-[var(--text-tertiary)]">
+              全部工作区笔记
+            </div>
+            {filteredCandidates.map((page) => {
+              const selected = project.knowledgePageIds.includes(page.id);
+              return (
+                <button
+                  key={page.id}
+                  type="button"
+                  onClick={() => void toggleKnowledgePage(page.id)}
+                  className="w-full px-2 py-2.5 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <PageIcon icon={page.icon} className="w-4 h-4 shrink-0" />
+                    <span className="text-[15px] text-[var(--text-primary)] truncate">
+                      {page.title || '无标题'}
+                    </span>
+                  </div>
+                  {selected && <Check className="w-4 h-4 text-[var(--accent-brand)] shrink-0" />}
+                </button>
+              );
+            })}
+          </ViewportSheet>
         )}
       </AnimatePresence>
 
@@ -918,7 +1022,7 @@ export function ProjectWorkspaceView({
   );
 }
 
-/** Exact replica of Screenshot 6: `✕  创建项目  ✓` Native iOS Sheet + Optional 1-Tap Starters */
+/** Exact replica of Screenshot 6: `✕  创建项目  ✓` Native iOS Sheet (Keyboard-aware ViewportSheet) */
 export function ProjectEditorModal({
   initial,
   starter,
@@ -941,6 +1045,7 @@ export function ProjectEditorModal({
     defaultParentPageId?: string | null;
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
+    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }) => Promise<void>;
 }) {
@@ -951,6 +1056,7 @@ export function ProjectEditorModal({
     initial?.defaultStyleId ?? starter?.defaultStyleId ?? null,
   );
   const [saving, setSaving] = useState(false);
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
   const canSubmit = Boolean(name.trim()) && !saving;
 
@@ -975,6 +1081,7 @@ export function ProjectEditorModal({
         defaultParentPageId: initial?.defaultParentPageId || null,
         defaultStyleId,
         defaultAgentId: initial?.defaultAgentId || null,
+        defaultWebSearchMode: initial?.defaultWebSearchMode ?? 'auto',
         pinned: initial?.pinned,
       });
     } finally {
@@ -983,98 +1090,103 @@ export function ProjectEditorModal({
   };
 
   return (
-    <ClaudeSheetOverlay onClose={onClose} maxWidthClass="sm:max-w-[460px]">
-      {(startDrag) => (
-        <form
-          onSubmit={handleSubmit}
-          className="px-5 pt-2 sm:pt-4 pb-8 space-y-6"
+    <ViewportSheet
+      ariaLabel={initial ? '编辑项目' : '创建项目'}
+      maxWidthClass="sm:max-w-[460px]"
+      onClose={onClose}
+      onSubmit={handleSubmit}
+      initialFocusRef={nameInputRef}
+      bodyClassName="px-5 pt-2 pb-6 space-y-5"
+      header={(startDrag) => (
+        <div
+          onPointerDown={startDrag}
+          className="px-5 pt-2 sm:pt-4 pb-3 flex items-center justify-between touch-none"
         >
-          {/* Top Row: Circular `✕` + Centered Title + Circular `✓` */}
-          <div onPointerDown={startDrag} className="flex items-center justify-between touch-none">
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭"
-              className="claude-circle-btn !w-10 !h-10"
-            >
-              <X className="w-[18px] h-[18px]" strokeWidth={1.9} />
-            </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="claude-circle-btn !w-10 !h-10"
+          >
+            <X className="w-[18px] h-[18px]" strokeWidth={1.9} />
+          </button>
 
-            <h2 className="text-[16.5px] font-semibold text-[var(--text-primary)]">
-              {initial ? '编辑项目' : '创建项目'}
-            </h2>
+          <h2 className="text-[16.5px] font-semibold text-[var(--text-primary)]">
+            {initial ? '编辑项目' : '创建项目'}
+          </h2>
 
-            <button
-              type="submit"
-              disabled={!canSubmit}
-              aria-label="确认保存"
-              className={`w-10 h-10 rounded-full flex items-center justify-center transition-all ${
-                canSubmit
-                  ? 'bg-[var(--ink-cta)] text-[var(--ink-cta-text)] active:scale-95'
-                  : 'bg-[#9A9993]/60 text-white/90 cursor-not-allowed'
-              }`}
-            >
-              <Check className="w-[18px] h-[18px]" strokeWidth={2.2} />
-            </button>
-          </div>
-
-          {/* Clean 2 Pill Inputs Matching Screenshot 6 */}
-          <div className="space-y-5">
-            <div>
-              <label className="block text-[14.5px] text-[var(--text-secondary)] mb-2">
-                您在做什么项目?
-              </label>
-              <input
-                type="text"
-                required
-                autoFocus
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="例如：YouTube 解读、会议纪要"
-                className="w-full h-12 px-4 rounded-full bg-[var(--surface-tile)] text-[15.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[14.5px] text-[var(--text-secondary)] mb-2">
-                您想实现什么目标?
-              </label>
-              <input
-                type="text"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="描述这个专属助理要帮你做什么"
-                className="w-full h-12 px-4 rounded-full bg-[var(--surface-tile)] text-[15.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
-              />
-            </div>
-
-            {!initial && (
-              <div className="pt-1">
-                <div className="text-[12.5px] text-[var(--text-tertiary)] mb-2">快速套用场景</div>
-                <div className="flex flex-wrap gap-2">
-                  {PROJECT_STARTERS.map((tpl) => {
-                    const selected = name.trim() === tpl.name;
-                    return (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => applyStarter(tpl)}
-                        className={`h-8 px-3.5 rounded-full text-[13px] active:scale-95 transition-[background-color,color,transform] duration-150 ${
-                          selected
-                            ? 'bg-[var(--ink-cta)] text-[var(--ink-cta-text)]'
-                            : 'bg-[var(--surface-tile)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {tpl.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        </form>
+          <button
+            type="submit"
+            disabled={!canSubmit}
+            aria-label="确认保存"
+            className={`w-10 h-10 rounded-full flex items-center justify-center transition-all ${
+              canSubmit
+                ? 'bg-[var(--ink-cta)] text-[var(--ink-cta-text)] active:scale-95'
+                : 'bg-[#9A9993]/60 text-white/90 cursor-not-allowed'
+            }`}
+          >
+            <Check className="w-[18px] h-[18px]" strokeWidth={2.2} />
+          </button>
+        </div>
       )}
-    </ClaudeSheetOverlay>
+    >
+      {/* Clean 2 Pill Inputs Matching Screenshot 6 — 16px on mobile to prevent iOS Safari zoom */}
+      <div className="space-y-4">
+        <div>
+          <label htmlFor="project-name-input" className="block text-[14.5px] text-[var(--text-secondary)] mb-2">
+            您在做什么项目?
+          </label>
+          <input
+            id="project-name-input"
+            ref={nameInputRef}
+            type="text"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="例如：YouTube 解读、会议纪要"
+            className="w-full h-12 px-4 rounded-full bg-[var(--surface-tile)] text-[16px] sm:text-[15.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--border-strong)]"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="project-desc-input" className="block text-[14.5px] text-[var(--text-secondary)] mb-2">
+            您想实现什么目标?
+          </label>
+          <input
+            id="project-desc-input"
+            type="text"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="描述这个专属助理要帮你做什么"
+            className="w-full h-12 px-4 rounded-full bg-[var(--surface-tile)] text-[16px] sm:text-[15.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--border-strong)]"
+          />
+        </div>
+
+        {!initial && (
+          <div className="pt-1">
+            <div className="text-[12.5px] text-[var(--text-tertiary)] mb-2">快速套用场景</div>
+            <div className="flex flex-wrap gap-2">
+              {PROJECT_STARTERS.map((tpl) => {
+                const selected = name.trim() === tpl.name;
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => applyStarter(tpl)}
+                    className={`h-8 px-3.5 rounded-full text-[13px] active:scale-95 transition-[background-color,color,transform] duration-150 ${
+                      selected
+                        ? 'bg-[var(--ink-cta)] text-[var(--ink-cta-text)]'
+                        : 'bg-[var(--surface-tile)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {tpl.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </ViewportSheet>
   );
 }

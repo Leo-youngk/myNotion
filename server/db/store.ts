@@ -26,6 +26,7 @@ import type {
   StyleWriteMode,
   ThemePreference,
   ToolReceipt,
+  WebSearchMode,
   WorkspaceProject,
 } from '../../src/types/workspace';
 import { BUILT_IN_OUTPUT_STYLES, BUILT_IN_RULE_PRESETS } from '../../src/lib/workspaceRules';
@@ -1114,6 +1115,7 @@ export class WorkspaceStore {
     projectId?: string | null;
     styleId?: string | null;
     activePresetId?: string | null;
+    webSearchMode?: WebSearchMode | null;
   }): ChatThread {
     if (!this.depth) return this.atomic(() => this.createThread(input));
     const now = new Date().toISOString();
@@ -1130,6 +1132,7 @@ export class WorkspaceStore {
       ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
       ...(input.styleId !== undefined ? { styleId: input.styleId } : {}),
       ...(input.activePresetId !== undefined ? { activePresetId: input.activePresetId } : {}),
+      ...(input.webSearchMode !== undefined ? { webSearchMode: input.webSearchMode } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1141,7 +1144,7 @@ export class WorkspaceStore {
 
   updateThread(
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'projectId' | 'styleId' | 'activePresetId' | 'contextCheckpoint'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'projectId' | 'styleId' | 'activePresetId' | 'webSearchMode' | 'contextCheckpoint'>>
   ): ChatThread {
     const thread = this.db.threads.find((t) => t.id === threadId);
     if (!thread) throw new Error('对话不存在');
@@ -1158,6 +1161,7 @@ export class WorkspaceStore {
     if (patch.projectId !== undefined) thread.projectId = patch.projectId;
     if (patch.styleId !== undefined) thread.styleId = patch.styleId;
     if (patch.activePresetId !== undefined) thread.activePresetId = patch.activePresetId;
+    if (patch.webSearchMode !== undefined) thread.webSearchMode = patch.webSearchMode;
     thread.updatedAt = new Date().toISOString();
     this.persistEntities('threads', [threadId]);
     return thread;
@@ -1294,12 +1298,30 @@ export class WorkspaceStore {
   }
 
   deleteAgent(agentId: string): void {
+    if (!this.depth) return this.atomic(() => this.deleteAgent(agentId));
     const target = this.db.agents.find((a) => a.id === agentId);
     if (!target || target.isDefault) {
       throw new Error('默认个人 AI 不能删除');
     }
     this.db.agents = this.db.agents.filter((a) => a.id !== agentId);
-    this.persist('agents');
+    const touched: WorkspaceField[] = ['agents'];
+    let threadsChanged = false;
+    for (const thread of this.db.threads) {
+      if (thread.agentId === agentId) {
+        thread.agentId = DEFAULT_ADMIN_AGENT_ID;
+        threadsChanged = true;
+      }
+    }
+    if (threadsChanged) touched.push('threads');
+    let projectsChanged = false;
+    for (const project of this.db.projects || []) {
+      if (project.defaultAgentId === agentId) {
+        project.defaultAgentId = null;
+        projectsChanged = true;
+      }
+    }
+    if (projectsChanged) touched.push('projects');
+    this.persist(...touched);
   }
 
   // ---- Projects (Claude-style Knowledge & Rule Spaces) ----
@@ -1325,6 +1347,7 @@ export class WorkspaceStore {
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
     defaultModelRef?: string | null;
+    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }): WorkspaceProject {
     if (!Array.isArray(this.db.projects)) this.db.projects = [];
@@ -1335,6 +1358,8 @@ export class WorkspaceStore {
         : [];
     const validParent = (id?: string | null) =>
       id && this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt ? id : null;
+    const validWebMode = (mode?: WebSearchMode | null): WebSearchMode | null =>
+      mode && ['auto', 'force', 'deep_research', 'off'].includes(mode) ? mode : null;
 
     if (input.id) {
       const existing = this.db.projects.find((p) => p.id === input.id);
@@ -1348,6 +1373,7 @@ export class WorkspaceStore {
         if (input.defaultStyleId !== undefined) existing.defaultStyleId = input.defaultStyleId || null;
         if (input.defaultAgentId !== undefined) existing.defaultAgentId = input.defaultAgentId || null;
         if (input.defaultModelRef !== undefined) existing.defaultModelRef = input.defaultModelRef || null;
+        if (input.defaultWebSearchMode !== undefined) existing.defaultWebSearchMode = validWebMode(input.defaultWebSearchMode);
         if (input.pinned !== undefined) existing.pinned = Boolean(input.pinned);
         existing.updatedAt = now;
         this.persistEntities('projects', [existing.id]);
@@ -1366,6 +1392,7 @@ export class WorkspaceStore {
       defaultStyleId: input.defaultStyleId || null,
       defaultAgentId: input.defaultAgentId || null,
       defaultModelRef: input.defaultModelRef || null,
+      defaultWebSearchMode: validWebMode(input.defaultWebSearchMode),
       pinned: Boolean(input.pinned),
       createdAt: now,
       updatedAt: now,
@@ -1375,7 +1402,43 @@ export class WorkspaceStore {
     return project;
   }
 
+  /** Atomically creates a new reference note and binds it to the project's knowledge base. */
+  createProjectKnowledgePage(
+    projectId: string,
+    input: { title?: string; icon?: string | null; parentId?: string | null; blocks?: import('../../src/types/workspace').BlockInput[] } = {},
+  ): { page: PageWithBlocks; project: WorkspaceProject } {
+    return this.atomic(() => {
+      const project = this.getProject(projectId);
+      if (!project) throw new Error('项目空间不存在');
+      const existingActiveCount = project.knowledgePageIds.filter((id) => {
+        const meta = this.getPageMeta(id);
+        return Boolean(meta && !meta.deletedAt);
+      }).length;
+      if (existingActiveCount >= 30) {
+        throw new Error('单个项目最多绑定 30 篇参考笔记');
+      }
+      const fallbackParent = project.defaultParentPageId && this.getPageMeta(project.defaultParentPageId) && !this.getPageMeta(project.defaultParentPageId)?.deletedAt
+        ? project.defaultParentPageId
+        : null;
+      const parentId = input.parentId !== undefined ? input.parentId : fallbackParent;
+      const page = this.createPage({
+        title: (input.title || `${project.name} 参考笔记`).trim().slice(0, 120),
+        icon: input.icon ?? 'symbol:file-text',
+        parentId,
+        blocks: input.blocks,
+        actor: 'user',
+      });
+      const updated = this.upsertProject({
+        id: project.id,
+        name: project.name,
+        knowledgePageIds: [...project.knowledgePageIds, page.id],
+      });
+      return { page, project: updated };
+    }, { source: 'user' });
+  }
+
   deleteProject(projectId: string): void {
+    if (!this.depth) return this.atomic(() => this.deleteProject(projectId));
     if (!Array.isArray(this.db.projects)) return;
     this.db.projects = this.db.projects.filter((p) => p.id !== projectId);
     for (const thread of this.db.threads) {
@@ -1699,6 +1762,24 @@ export class WorkspaceStore {
   setProviderVault(vault: Record<string, string>) {
     this.db.providerVault = vault;
     this.persist('providerVault');
+  }
+
+  getWebSearchConfig() {
+    return this.db.webSearchConfig ? { ...this.db.webSearchConfig } : undefined;
+  }
+
+  setWebSearchConfig(config: NonNullable<WorkspaceDatabase['webSearchConfig']>) {
+    this.db.webSearchConfig = { ...config };
+    this.persist('webSearchConfig');
+  }
+
+  getWebSearchUsage() {
+    return this.db.webSearchUsage ? { ...this.db.webSearchUsage } : undefined;
+  }
+
+  setWebSearchUsage(usage: NonNullable<WorkspaceDatabase['webSearchUsage']>) {
+    this.db.webSearchUsage = { ...usage };
+    this.persist('webSearchUsage');
   }
 
   findResumedOperation(runId: string, fingerprint: string): ToolOperationRecord | undefined {

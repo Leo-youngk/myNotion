@@ -12,6 +12,7 @@ import { DurableWorkspacePersistence } from './persistence';
 import { AgentOrchestrator } from '../server/ai/orchestrator';
 import { ProviderSettings } from '../server/ai/providerSettings';
 import { AttachmentService } from '../server/files/attachments';
+import { WebSearchService } from '../server/web/service';
 
 interface Env {
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
@@ -19,6 +20,7 @@ interface Env {
   PARSER: Fetcher;
   ACCESS_CODE?: string;
   MYNOTION_CONFIG_KEY?: string;
+  EXA_API_KEY?: string;
 }
 
 const BLOB_CHUNK_BYTES = 1_000_000;
@@ -72,6 +74,11 @@ export class WorkspaceDO extends DurableObject<Env> {
       const blobs = new DurableObjectBlobs(ctx.storage);
       const accessCode = () => this.env.ACCESS_CODE?.trim() || undefined;
       const providers = new ProviderSettings(store, () => this.env.MYNOTION_CONFIG_KEY || accessCode());
+      const webSearch = new WebSearchService(
+        store,
+        () => this.env.MYNOTION_CONFIG_KEY || accessCode(),
+        () => ({ EXA_API_KEY: this.env.EXA_API_KEY }),
+      );
       this.attachments = new AttachmentService(store, blobs, async (bytes, mimeType) => {
         const response = await this.env.PARSER.fetch('https://parser.internal/parse', {
           method: 'POST', headers: { 'Content-Type': mimeType }, body: bytes as unknown as BodyInit,
@@ -81,9 +88,9 @@ export class WorkspaceDO extends DurableObject<Env> {
         if (!response.ok || typeof result.text !== 'string') throw new Error(result.error || '附件解析服务暂时不可用');
         return result.text;
       });
-      this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments);
+      this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments, { webSearch });
       this.app = createApiApp({
-        store, orchestrator: this.orchestrator, providers, attachments: this.attachments, blobs, accessCode,
+        store, orchestrator: this.orchestrator, providers, attachments: this.attachments, webSearch, blobs, accessCode,
         requireAuthentication: true,
         scheduleWork: () => this.scheduleWork(),
         keepAlive: (promise) => this.trackInlineJob(promise),

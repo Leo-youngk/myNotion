@@ -20,6 +20,7 @@ export class ProviderSettings {
     this.cached = {};
     if (!secret) return this.cached;
     for (const [id, encoded] of Object.entries(vault)) {
+      if (id.startsWith('websearch:')) continue;
       try {
         const raw = Buffer.from(encoded, 'base64');
         const cipher = crypto.createDecipheriv('aes-256-gcm', this.key(secret), raw.subarray(0, 12));

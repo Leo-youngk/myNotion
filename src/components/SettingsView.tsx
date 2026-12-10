@@ -6,6 +6,7 @@ import {
   CaseSensitive,
   Download,
   FileClock,
+  Globe,
   Info,
   Lightbulb,
   MessageCircle,
@@ -18,7 +19,7 @@ import {
   UserRound,
   Sparkles,
 } from 'lucide-react';
-import type { AiAvatarId, ImportPreviewItem, Page, ProviderMetadata, ThemePreference } from '../types/workspace';
+import type { AiAvatarId, ImportPreviewItem, Page, ProviderMetadata, ThemePreference, WebSearchSettingsSummary } from '../types/workspace';
 import { getAiAvatarMeta } from '../lib/aiAvatar';
 import { recoverableDrafts, type LocalDraft } from '../lib/offlineSync';
 import { blocksToMarkdown } from '../lib/workspaceLogic';
@@ -39,6 +40,7 @@ import { NotionAiAvatar } from './NotionIcons';
 import { SettingsGroup, SettingsPage, SettingsRow } from './settings/ui';
 import { SettingsStack, type StackScreen } from './settings/SettingsStack';
 import { AiServiceAdvancedPage, AiServiceDetailPage, AiServicesListPage, ModelPickerPage } from './settings/AiPages';
+import { WebSearchPage } from './settings/WebSearchPage';
 import { CostObservabilityPage } from './settings/CostObservabilityPage';
 import { AiAvatarPage, FontPage, FontSizePage, ThemePage, themeLabel } from './settings/AppearancePages';
 import { DraftsPage, TrashPage } from './settings/DataPages';
@@ -70,6 +72,8 @@ interface SettingsViewProps {
   onNotify: (msg: string) => void;
   globalRules?: string;
   onSaveGlobalRules?: (rules: string) => Promise<void>;
+  webSearch?: WebSearchSettingsSummary;
+  onWebSearchChanged?: (summary: WebSearchSettingsSummary) => void;
   /** Whether the deployment uses an access code. When omitted, Settings asks `/api/auth/status`. */
   authRequired?: boolean;
 }
@@ -79,6 +83,7 @@ type Route =
   | { kind: 'ai-services' }
   | { kind: 'ai-service'; id: string }
   | { kind: 'ai-service-advanced'; id: string }
+  | { kind: 'web-search' }
   | { kind: 'ai-avatar' }
   | { kind: 'chat-model' }
   | { kind: 'writing-model' }
@@ -130,6 +135,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onNotify,
   globalRules = '',
   onSaveGlobalRules,
+  webSearch,
+  onWebSearchChanged,
   authRequired,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -348,6 +355,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       case 'ai-service-advanced':
         return '高级';
+      case 'web-search':
+        return '联网搜索';
       case 'ai-avatar':
         return 'AI 助手头像';
       case 'chat-model':
@@ -452,6 +461,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         );
       }
+      case 'web-search':
+        return (
+          <WebSearchPage
+            initialSummary={webSearch}
+            backLabel={backLabel}
+            onBack={pop}
+            onChanged={(next) => onWebSearchChanged?.(next)}
+            onNotify={onNotify}
+          />
+        );
       case 'ai-avatar':
         return <AiAvatarPage value={aiAvatar} onBack={pop} onChange={onChangeAiAvatar} />;
       case 'chat-model':
@@ -556,6 +575,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           detail={connectedCount > 0 ? `已连接 ${connectedCount}` : '未连接'}
           chevron
           onClick={() => push({ kind: 'ai-services' })}
+        />
+        <SettingsRow
+          icon={rowIcon(Globe)}
+          label="联网搜索"
+          detail={webSearch?.configured ? '已配置' : '未配置'}
+          chevron
+          onClick={() => push({ kind: 'web-search' })}
         />
         <SettingsRow
           icon={rowIcon(MessageCircle)}

@@ -18,6 +18,8 @@ import type {
   MessageAttachment,
   ThemePreference,
   ToolReceipt,
+  WebSearchMode,
+  WebSearchProviderId,
 } from '../src/types/workspace';
 import { isReasoningEffort, supportsReasoningEffort } from '../src/lib/modelReasoning';
 import { isAiAvatarId } from '../src/lib/aiAvatar';
@@ -41,6 +43,11 @@ import { SseTransport } from './sseTransport';
 import { prepareConversationContext } from './ai/conversationContext';
 import { AiRequestBudget, resolveContextLimits } from './ai/contextBudget';
 
+import type { WebSearchService } from './web/service';
+
+const isWebSearchMode = (v: unknown): v is WebSearchMode =>
+  v === 'auto' || v === 'force' || v === 'deep_research' || v === 'off';
+
 export interface BlobStorage {
   put(name: string, data: Uint8Array): Promise<void>;
   get(name: string): Promise<Uint8Array | null>;
@@ -53,6 +60,7 @@ export interface AppDeps {
   blobs: BlobStorage;
   providers: ProviderSettings;
   attachments: AttachmentService;
+  webSearch?: WebSearchService;
   youtube?: YoutubeService;
   scheduleWork: () => Promise<void>;
   /** Keeps background promises (e.g. resumable inline completions) alive after a client disconnects. */
@@ -292,7 +300,7 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/bootstrap', (c) => {
     const overrides = providers.read();
     const metadata = getProvidersMetadata(overrides);
-    const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'projects', 'rulePresets', 'outputStyles', 'theme', 'globalRules', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault')
+    const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'projects', 'rulePresets', 'outputStyles', 'theme', 'globalRules', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault', 'webSearchConfig', 'webSearchUsage')
       + ':' + store.eventsSince(0).cursor + ':' + JSON.stringify(metadata);
     return cachedJson(c, 'bootstrap', version, (): BootstrapPayload => ({
       user: { initial: 'L', name: '个人工作区' },
@@ -307,6 +315,7 @@ export function createApiApp(deps: AppDeps): Hono {
       rulePresets: store.listRulePresets(),
       outputStyles: store.listOutputStyles(),
       providers: metadata,
+      webSearch: deps.webSearch?.getSettingsSummary(),
       defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), overrides),
       fastModelRef: store.getFastModelRef(),
       aiAvatar: store.getAiAvatar(),
@@ -532,6 +541,7 @@ export function createApiApp(deps: AppDeps): Hono {
                   status,
                   error: latestRun.error ?? m.error,
                   toolReceipts: mergeReceipts(m.toolReceipts, latestRun.receipts),
+                  citations: latestRun.citations?.length ? latestRun.citations : m.citations,
                   usage: latestRun.usage ?? m.usage,
                 }
               : m,
@@ -547,6 +557,7 @@ export function createApiApp(deps: AppDeps): Hono {
               error: latestRun.error,
               modelRef: latestRun.modelRef,
               toolReceipts: latestRun.receipts,
+              citations: latestRun.citations,
               usage: latestRun.usage,
               createdAt: latestRun.startedAt,
             },
@@ -612,6 +623,10 @@ export function createApiApp(deps: AppDeps): Hono {
       if (raw.activePresetId !== undefined) {
         if (raw.activePresetId !== null && typeof raw.activePresetId !== 'string') return c.json({ error: 'activePresetId 参数无效' }, 400);
         patch.activePresetId = raw.activePresetId;
+      }
+      if (raw.webSearchMode !== undefined) {
+        if (raw.webSearchMode !== null && !isWebSearchMode(raw.webSearchMode)) return c.json({ error: 'webSearchMode 参数无效' }, 400);
+        patch.webSearchMode = raw.webSearchMode;
       }
       return c.json(store.updateThread(c.req.param('id'), patch));
     } catch (err) {
@@ -692,6 +707,27 @@ export function createApiApp(deps: AppDeps): Hono {
     }
   });
 
+  app.post('/api/projects/:id/knowledge-pages', async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { title?: string; icon?: string | null; blocks?: import('../src/types/workspace').BlockInput[] };
+      const result = store.createProjectKnowledgePage(c.req.param('id'), {
+        title: typeof body.title === 'string' ? body.title : undefined,
+        icon: body.icon === null || typeof body.icon === 'string' ? body.icon : undefined,
+        blocks: Array.isArray(body.blocks) ? body.blocks : undefined,
+      });
+      return c.json({
+        page: result.page,
+        project: result.project,
+        projects: store.listProjects(),
+        pages: store.listActivePages(),
+      }, 201);
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      const msg = errMessage(err, '创建项目参考笔记失败');
+      return c.json({ error: msg }, msg.includes('不存在') ? 404 : 400);
+    }
+  });
+
   app.post('/api/presets', async (c) => {
     try {
       const preset = store.upsertRulePreset(await c.req.json());
@@ -741,8 +777,12 @@ export function createApiApp(deps: AppDeps): Hono {
         scope?: ContextScope; attachments?: MessageAttachment[]; continuationOf?: string; timeZone?: string;
         regenerateOf?: string; origin?: string; reasoningEffort?: ReasoningEffort;
         projectId?: string | null; styleId?: string | null; presetId?: string | null;
+        webSearchMode?: WebSearchMode | null;
       }>();
       if (body.reasoningEffort !== undefined && !isReasoningEffort(body.reasoningEffort)) return c.json({ error: '思考强度参数无效' }, 400);
+      if (body.webSearchMode !== undefined && body.webSearchMode !== null && !isWebSearchMode(body.webSearchMode)) {
+        return c.json({ error: '联网模式参数无效' }, 400);
+      }
       if (body.threadId && compactingThreads.has(body.threadId)) return c.json({ error: '该对话正在整理上下文，请稍后发送' }, 409);
       const overrides = providers.read();
       const requested = typeof body.modelRef === 'string' ? body.modelRef.trim() : '';
@@ -756,6 +796,7 @@ export function createApiApp(deps: AppDeps): Hono {
         projectId: body.projectId === null || typeof body.projectId === 'string' ? body.projectId : undefined,
         styleId: body.styleId === null || typeof body.styleId === 'string' ? body.styleId : undefined,
         presetId: body.presetId === null || typeof body.presetId === 'string' ? body.presetId : undefined,
+        webSearchMode: body.webSearchMode ?? undefined,
         attachments: body.attachments, continuationOf: body.continuationOf, timeZone: typeof body.timeZone === 'string' ? body.timeZone.slice(0, 80) : undefined,
         regenerateOf: typeof body.regenerateOf === 'string' ? body.regenerateOf : undefined, origin,
       });
@@ -1196,6 +1237,68 @@ export function createApiApp(deps: AppDeps): Hono {
     if ((body.thinkingLevel !== undefined && !['low', 'medium', 'high'].includes(body.thinkingLevel))
       || (body.transport !== undefined && !['stream', 'json'].includes(body.transport))) return c.json({ error: '诊断参数无效' }, 400);
     return c.json(await diagnoseGemini(body.modelRef, providers.read(), c.req.raw.signal, body));
+  });
+
+  // ---- Web Search settings & diagnostics ----
+  app.get('/api/web-search/settings', (c) => {
+    if (!deps.webSearch) return c.json({ error: '联网搜索服务未启用' }, 503);
+    return c.json(deps.webSearch.getSettingsSummary());
+  });
+
+  app.put('/api/web-search/settings', async (c) => {
+    if (!deps.webSearch) return c.json({ error: '联网搜索服务未启用' }, 503);
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        provider?: WebSearchProviderId;
+        apiKey?: string;
+        defaultMode?: WebSearchMode;
+        dailySearchBudget?: number;
+        monthlyBudgetUsd?: number;
+      };
+      const summary = deps.webSearch.saveSettings({
+        provider: typeof body.provider === 'string' ? body.provider : undefined,
+        apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+        defaultMode: isWebSearchMode(body.defaultMode) ? body.defaultMode : undefined,
+        dailySearchBudget: typeof body.dailySearchBudget === 'number' ? body.dailySearchBudget : undefined,
+        monthlyBudgetUsd: typeof body.monthlyBudgetUsd === 'number' ? body.monthlyBudgetUsd : undefined,
+      });
+      return c.json(summary);
+    } catch (error) {
+      if (error instanceof WorkspacePersistenceError) throw error;
+      return c.json({ error: errMessage(error, '保存联网搜索配置失败') }, 400);
+    }
+  });
+
+  app.delete('/api/web-search/settings', (c) => {
+    if (!deps.webSearch) return c.json({ error: '联网搜索服务未启用' }, 503);
+    try {
+      const provider = c.req.query('provider') as WebSearchProviderId | undefined;
+      return c.json(deps.webSearch.removeApiKey(provider));
+    } catch (error) {
+      if (error instanceof WorkspacePersistenceError) throw error;
+      return c.json({ error: errMessage(error, '清除搜索 API Key 失败') }, 400);
+    }
+  });
+
+  app.post('/api/web-search/test', async (c) => {
+    if (!deps.webSearch) return c.json({ error: '联网搜索服务未启用' }, 503);
+    if (rateLimited(providerTestTimestamps, 'websearch:' + clientIp(c), 12)) {
+      return c.json({ error: '测试频率过高，请一分钟后重试' }, 429);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        provider?: WebSearchProviderId;
+        apiKey?: string;
+      };
+      const result = await deps.webSearch.testConnection({
+        provider: typeof body.provider === 'string' ? body.provider : undefined,
+        apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+        signal: c.req.raw.signal,
+      });
+      return c.json(result);
+    } catch (error) {
+      return c.json({ error: errMessage(error, '联网搜索连接测试失败') }, 400);
+    }
   });
 
   app.post('/api/attachments', async (c) => {

@@ -13,6 +13,7 @@ import { setProxiedFetch } from './server/ai/providers';
 import { createApiApp } from './server/app';
 import { ProviderSettings } from './server/ai/providerSettings';
 import { AttachmentService } from './server/files/attachments';
+import { WebSearchService } from './server/web/service';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), process.env.MYNOTION_DATA_DIR || '.data');
@@ -31,15 +32,16 @@ const store = new WorkspaceStore(new FilePersistence(path.join(DATA_DIR, 'worksp
 const blobs = new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments'));
 const accessCode = () => process.env.ACCESS_CODE?.trim() || undefined;
 const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode());
+const webSearch = new WebSearchService(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode(), () => process.env);
 const attachments = new AttachmentService(store, blobs, parseAttachment);
-const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments);
+const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments, { webSearch });
 const scheduleWork = async () => {
   orchestrator.pumpQueued();
   setImmediate(() => {
     void Promise.all([attachments.process(), orchestrator.processQueue()]).catch((error) => console.error('Background task failed', error instanceof Error ? error.name : 'Error'));
   });
 };
-const api = createApiApp({ store, orchestrator, blobs, providers, attachments, accessCode, scheduleWork });
+const api = createApiApp({ store, orchestrator, blobs, providers, attachments, webSearch, accessCode, scheduleWork });
 void scheduleWork();
 
 async function bootstrapServer() {

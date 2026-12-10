@@ -9,10 +9,12 @@ import {
   ChevronLeft,
   Clock,
   Copy,
+  ExternalLink,
   Feather,
   FileInput,
   FileText,
   FolderKanban,
+  Globe,
   Layers,
   Loader2,
   Maximize2,
@@ -47,6 +49,9 @@ import type {
   ProviderMetadata,
   RulePreset,
   ToolReceipt,
+  WebSearchMode,
+  WebSearchSettingsSummary,
+  WebSourceCitation,
   WorkspaceProject,
   YoutubeTranscriptImportResult,
 } from '../types/workspace';
@@ -79,11 +84,12 @@ import { UiMessageContext } from '../lib/generatedUiContext';
 import { uiMessageAsMarkdown } from '../lib/generatedUi';
 import { StreamingMarkdown } from './Markdown';
 import { INSERT_MARKDOWN_EVENT } from '../editor/pagesRegistry';
-import { parseMarkdownToBlocks } from '../lib/workspaceLogic';
+import { parseMarkdownToBlocks, sanitizeHref } from '../lib/workspaceLogic';
 import { useStableCallback } from '../lib/hooks';
 import { generateUuid } from '../lib/uuid';
 import { useKeyboardOpen } from '../lib/viewport';
 import { useComposerPlacement } from '../hooks/useComposerPlacement';
+import { useStickToBottom } from '../hooks/useStickToBottom';
 import { computeComposerHeight, computeScrollMask } from '../lib/composerMetrics';
 import { ActionSheet } from './ActionSheet';
 import { ModelMenu } from './ModelMenu';
@@ -99,6 +105,105 @@ import {
   isYoutubeEnabledForAgent,
   isYoutubeTranscriptFileName,
 } from '../lib/youtube';
+
+const WEB_SEARCH_MODE_LABELS: Record<WebSearchMode, { short: string; label: string; hint: string }> = {
+  auto: { short: '自动联网', label: '自动联网', hint: '需要时自动搜索最新资料' },
+  force: { short: '强制联网', label: '强制联网', hint: '本轮优先检索互联网来源' },
+  deep_research: { short: '深度研究', label: '深度研究', hint: '多轮搜索、阅读原文并交叉核验' },
+  off: { short: '关闭联网', label: '关闭联网', hint: '仅用模型能力与个人工作区' },
+};
+
+function collectMessageCitations(msg: ChatMessage): WebSourceCitation[] {
+  const seen = new Map<string, WebSourceCitation>();
+  const add = (c: WebSourceCitation) => {
+    if (!c?.url) return;
+    const prev = seen.get(c.url);
+    if (!prev) {
+      seen.set(c.url, c);
+    } else if (c.readFull && !prev.readFull) {
+      seen.set(c.url, { ...prev, ...c, readFull: true });
+    }
+  };
+  for (const c of msg.citations || []) add(c);
+  for (const r of msg.toolReceipts || []) {
+    for (const c of r.citations || []) add(c);
+  }
+  return Array.from(seen.values());
+}
+
+function appendCitationsMarkdown(body: string, citations: WebSourceCitation[]): string {
+  if (!citations.length) return body;
+  const lines = citations.map((c) => {
+    const safeUrl = sanitizeHref(c.url);
+    const title = (c.title || c.domain || c.url).replace(/[\[\]]/g, '');
+    const meta = [c.domain, c.publishedDate].filter(Boolean).join(' · ');
+    return safeUrl ? `- [${title}](${safeUrl})${meta ? ` (${meta})` : ''}` : `- ${title}`;
+  });
+  return `${body.trimEnd()}\n\n### 参考来源\n${lines.join('\n')}`;
+}
+
+const SourcesSection = memo(function SourcesSection({ citations }: { citations: WebSourceCitation[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!citations.length) return null;
+  const readCount = citations.filter((c) => c.readFull).length;
+
+  return (
+    <div className="pt-0.5" data-web-citations="">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] text-[12.5px] text-[#5A5956] dark:text-[#ABA9A4] transition-colors"
+      >
+        <Globe className="w-3.5 h-3.5 shrink-0" />
+        <span>
+          参考来源 · {citations.length}
+          {readCount > 0 ? `（已读原文 ${readCount}）` : ''}
+        </span>
+        <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`} />
+      </button>
+
+      {expanded && (
+        <div className="mt-2 rounded-[14px] border border-black/[0.075] dark:border-white/[0.09] bg-black/[0.02] dark:bg-white/[0.03] divide-y divide-black/[0.05] dark:divide-white/[0.06] overflow-hidden">
+          {citations.map((c) => {
+            const safeUrl = sanitizeHref(c.url);
+            return (
+              <a
+                key={c.id || c.url}
+                href={safeUrl || '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (!safeUrl) e.preventDefault();
+                }}
+                className="flex items-start justify-between gap-3 px-3 py-2.5 hover:bg-black/[0.03] dark:hover:bg-white/[0.045] transition-colors"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13.5px] font-medium text-[#191919] dark:text-[#EBEBEB] line-clamp-1">
+                    {c.title || c.domain}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-[#787774] dark:text-[#9B9A97]">
+                    <span className="truncate max-w-[200px]">{c.domain}</span>
+                    {c.publishedDate && <span>· {c.publishedDate}</span>}
+                    {c.readFull && (
+                      <span className="text-[#2E7D52] dark:text-[#66C28F] font-medium">· 已读原文</span>
+                    )}
+                  </div>
+                  {c.snippet && (
+                    <div className="mt-1 text-[12px] text-[#787774] dark:text-[#9B9A97] line-clamp-2">
+                      {c.snippet}
+                    </div>
+                  )}
+                </div>
+                <ExternalLink className="w-3.5 h-3.5 shrink-0 mt-1 text-[#A5A4A0]" />
+              </a>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
 
 const CompactedMessage = memo(function CompactedMessage({ msg }: { msg: ChatMessage }) {
   const [expanded, setExpanded] = useState(false);
@@ -260,11 +365,18 @@ const AssistantMessage = memo(function AssistantMessage({
         confirmationsExpired={confirmationsExpired}
       />
 
+      {(() => {
+        const citations = collectMessageCitations(msg);
+        return citations.length > 0 ? <SourcesSection citations={citations} /> : null;
+      })()}
+
       {msg.status === 'complete' && msg.content && (
         <div className="flex items-center gap-1 -ml-1.5 text-[#9B9A97]">
           <button
             type="button"
-            onClick={() => onCopy(uiMessageAsMarkdown(msg.content))}
+            onClick={() =>
+              onCopy(appendCitationsMarkdown(uiMessageAsMarkdown(msg.content), collectMessageCitations(msg)))
+            }
             aria-label="复制回复"
             title="复制"
             className="w-8 h-8 rounded-lg inline-flex items-center justify-center hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
@@ -285,7 +397,9 @@ const AssistantMessage = memo(function AssistantMessage({
           {canInsert && (
             <button
               type="button"
-              onClick={() => onInsert(uiMessageAsMarkdown(msg.content))}
+              onClick={() =>
+                onInsert(appendCitationsMarkdown(uiMessageAsMarkdown(msg.content), collectMessageCitations(msg)))
+              }
               className="h-8 px-2 rounded-lg inline-flex items-center gap-1 text-[12.5px] hover:bg-black/[0.045] dark:hover:bg-white/[0.07] hover:text-[#191919] dark:hover:text-[#EBEBEB]"
             >
               <FileInput className="w-3.5 h-3.5" />
@@ -344,17 +458,28 @@ const AssistantMessage = memo(function AssistantMessage({
 });
 
 export interface PendingQuickAction {
+  dispatchId: string;
   presetId: string;
   pageId: string;
   pageTitle?: string;
   nonce: number;
 }
 
+interface QueuedDispatch {
+  label: string;
+  prompt: string;
+  scopeOverride?: ContextScope;
+  presetIdOverride?: string | null;
+}
+
 interface AiChatPanelProps {
   threadId: string | null; // null = fresh blank composer (not persisted until first send)
   initialScope: ContextScope;
   initialAgentId: string;
+  initialModelRef?: string | null;
+  initialWebSearchMode?: WebSearchMode | null;
   defaultModelRef: string;
+  webSearchSettings?: WebSearchSettingsSummary;
   pages: Page[];
   agents: PersonalAgent[];
   providers: ProviderMetadata[];
@@ -372,6 +497,7 @@ interface AiChatPanelProps {
   onToggleSplitNote?: () => void;
   hasSplitNoteOpen?: boolean;
   pendingQuickAction?: PendingQuickAction | null;
+  onQuickActionConsumed?: (dispatchId: string) => void;
   onClose: () => void;
   onOpenHistory: () => void;
   onOpenPage: (pageId: string) => void;
@@ -393,7 +519,8 @@ interface AiChatPanelProps {
   /** Bumped when the user opens a fresh chat from the dock/sidebar so focus returns immediately. */
   focusRequestKey?: number;
   /** Optional initial prompt submitted from the Chats list bottom pill bar. */
-  pendingInitialPrompt?: { text: string; nonce: number } | null;
+  pendingInitialPrompt?: { dispatchId: string; text: string; nonce: number } | null;
+  onInitialPromptConsumed?: (dispatchId: string) => void;
 }
 
 /** Pending confirmation cards older than this can't be confirmed anymore (server enforces the same). */
@@ -418,7 +545,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   threadId,
   initialScope,
   initialAgentId,
+  initialModelRef = null,
+  initialWebSearchMode = null,
   defaultModelRef,
+  webSearchSettings,
   pages,
   agents,
   providers,
@@ -436,6 +566,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   onToggleSplitNote,
   hasSplitNoteOpen = false,
   pendingQuickAction = null,
+  onQuickActionConsumed,
   onClose,
   onOpenHistory,
   onOpenPage,
@@ -451,6 +582,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   onChangeAiAvatar,
   focusRequestKey,
   pendingInitialPrompt = null,
+  onInitialPromptConsumed,
 }) => {
   const globalAiAvatar = useGlobalAiAvatar();
   const effectiveAiAvatar = propAiAvatar ?? globalAiAvatar;
@@ -463,11 +595,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [visibleCount, setVisibleCount] = useState(28);
   const [input, setInput] = useState(() => initialCachedThread?.draft || '');
   const [agentId, setAgentId] = useState(() => initialCachedThread?.agentId || initialAgentId);
-  const [modelRef, setModelRef] = useState(() => initialCachedThread?.modelRef || defaultModelRef);
+  const [modelRef, setModelRef] = useState(() => initialCachedThread?.modelRef || initialModelRef || defaultModelRef);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => initialCachedThread?.reasoningEffort ?? 'auto');
   const [projectId, setProjectId] = useState<string | null>(() => initialCachedThread?.projectId ?? activeProjectId ?? null);
   const [styleId, setStyleId] = useState<string>(() => initialCachedThread?.styleId || initialStyleId || DEFAULT_STYLE_ID);
   const [activePresetId, setActivePresetId] = useState<string | null>(() => initialCachedThread?.activePresetId ?? initialPresetId ?? null);
+  const [webSearchMode, setWebSearchMode] = useState<WebSearchMode>(
+    () => initialCachedThread?.webSearchMode ?? initialWebSearchMode ?? webSearchSettings?.defaultMode ?? 'auto',
+  );
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const [scope, setScope] = useState<ContextScope>(() => initialCachedThread?.scope || initialScope);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
@@ -486,11 +621,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [showUsage] = useState(readShowUsage);
   const [msgDurations, setMsgDurations] = useState<Record<string, number>>({});
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [queuedDispatch, setQueuedDispatch] = useState<QueuedDispatch | null>(null);
 
   // Sheets & adaptive dual-state composer
   const [showAgentSheet, setShowAgentSheet] = useState(false);
   const [showAvatarSheet, setShowAvatarSheet] = useState(false);
   const [showModelSheet, setShowModelSheet] = useState(false);
+  const [showWebSearchSheet, setShowWebSearchSheet] = useState(false);
   const [showPagePicker, setShowPagePicker] = useState(false);
   const [showPresetSheet, setShowPresetSheet] = useState(false);
   const [showStyleSheet, setShowStyleSheet] = useState(false);
@@ -499,8 +636,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [showChatMenu, setShowChatMenu] = useState(false);
   const [showPlusSheet, setShowPlusSheet] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
-  const lastHandledQuickActionNonce = useRef<number>(0);
-  const lastHandledInitialPromptNonce = useRef<number>(0);
+  const handledDispatchIdsRef = useRef(new Set<string>());
 
   const handleSelectAiAvatar = useCallback(
     (nextAvatar: AiAvatarId) => {
@@ -524,22 +660,42 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const syncedThreadIdRef = useRef<string | null>(null);
   const syncedReloadNonceRef = useRef<number>(0);
   const threadEpochRef = useRef<number>(0);
-  const initialDefaultsRef = useRef({ initialAgentId, initialScope, defaultModelRef, activeProjectId, initialStyleId, initialPresetId });
-  initialDefaultsRef.current = { initialAgentId, initialScope, defaultModelRef, activeProjectId, initialStyleId, initialPresetId };
-  const liveMetaRef = useRef({ agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId });
-  liveMetaRef.current = { agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId };
+  const initialDefaultsRef = useRef({
+    initialAgentId,
+    initialScope,
+    initialModelRef,
+    initialWebSearchMode,
+    defaultModelRef,
+    defaultWebSearchMode: webSearchSettings?.defaultMode ?? ('auto' as WebSearchMode),
+    activeProjectId,
+    initialStyleId,
+    initialPresetId,
+  });
+  initialDefaultsRef.current = {
+    initialAgentId,
+    initialScope,
+    initialModelRef,
+    initialWebSearchMode,
+    defaultModelRef,
+    defaultWebSearchMode: webSearchSettings?.defaultMode ?? ('auto' as WebSearchMode),
+    activeProjectId,
+    initialStyleId,
+    initialPresetId,
+  };
+  const liveMetaRef = useRef({ agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId, webSearchMode });
+  liveMetaRef.current = { agentId, modelRef, reasoningEffort, scope, projectId, styleId, activePresetId, webSearchMode };
   const [latestRun, setLatestRun] = useState<AiRunSnapshot | null>(null);
   const mounted = useRef(true);
   const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
   const executedClientActions = useRef(new Set<string>());
   const [draftHydrated, setDraftHydrated] = useState<string | null>(null);
-  const draftKey = 'chat-draft:' + (activeThreadId ?? 'blank:' + initialScope.pageIds.join(','));
+  const draftKey = 'chat-draft:' + (activeThreadId ?? 'blank:' + (projectId ?? 'global') + ':' + initialScope.pageIds.join(','));
   const draftTouched = useRef(false);
   const chatPanelRef = useRef<HTMLDivElement | null>(null);
   const composerDockRef = useRef<HTMLDivElement | null>(null);
   const composerSurfaceRef = useRef<HTMLDivElement | null>(null);
-  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
-  const jumpingToLatest = useRef(false);
+  const stickToBottom = useStickToBottom();
+  const isAwayFromBottom = stickToBottom.isAwayFromBottom;
   const needsInitialBottomScrollRef = useRef<boolean>(Boolean(threadId));
   const initialFetchSettledRef = useRef<boolean>(!threadId);
   const userInteractedScrollRef = useRef(false);
@@ -550,33 +706,19 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const pendingPrependScrollRef = useRef<{ prevHeight: number; prevTop: number; anchor?: { id: string; offset: number } } | null>(null);
   const modalPullActiveRef = useRef(false);
 
-  const syncScrollState = useCallback((el: HTMLElement | null) => {
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom <= 24) {
-      jumpingToLatest.current = false;
-      setIsAwayFromBottom(false);
-      return;
-    }
-    if (!jumpingToLatest.current && distanceFromBottom > 64) {
-      setIsAwayFromBottom(true);
-    }
-  }, []);
+  const syncScrollState = useCallback(
+    (el: HTMLElement | null) => {
+      stickToBottom.sync(el, false);
+    },
+    [stickToBottom],
+  );
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'instant') => {
-    const el = messageScrollRef.current;
-    if (!el) return;
-    if (behavior === 'smooth') {
-      const reducedMotion =
-        typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      jumpingToLatest.current = !reducedMotion;
-      el.scrollTo({ top: el.scrollHeight, behavior: reducedMotion ? 'instant' : 'smooth' });
-    } else {
-      jumpingToLatest.current = false;
-      el.scrollTop = el.scrollHeight;
-    }
-    setIsAwayFromBottom(false);
-  }, []);
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = 'instant') => {
+      stickToBottom.scrollToBottom(messageScrollRef.current, behavior);
+    },
+    [stickToBottom],
+  );
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const headerTouchStartY = useRef<number | null>(null);
@@ -630,8 +772,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const connectedProviders = useMemo(() => providers.filter((p) => p.configured && p.models.length > 0), [providers]);
   const hasConnectedProvider = connectedProviders.length > 0;
   useEffect(() => {
-    if (!activeThreadId && !draftTouched.current && defaultModelRef) setModelRef((current) => current || defaultModelRef);
-  }, [defaultModelRef, activeThreadId]);
+    if (!activeThreadId && !draftTouched.current) {
+      const targetModel = initialModelRef || defaultModelRef;
+      if (targetModel) setModelRef(targetModel);
+    }
+  }, [initialModelRef, defaultModelRef, activeThreadId]);
   useEffect(() => {
     if (!activeThreadId) setAgentId(initialAgentId);
   }, [initialAgentId, activeThreadId]);
@@ -644,6 +789,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(() => {
     if (!activeThreadId && initialStyleId) setStyleId(initialStyleId);
   }, [initialStyleId, activeThreadId]);
+  useEffect(() => {
+    if (!activeThreadId) {
+      setWebSearchMode(initialWebSearchMode ?? webSearchSettings?.defaultMode ?? 'auto');
+    }
+  }, [initialWebSearchMode, webSearchSettings?.defaultMode, activeThreadId]);
   const activeProject = useMemo(
     () => (projectId ? projects.find((p) => p.id === projectId) || null : null),
     [projects, projectId],
@@ -718,8 +868,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     }
     threadEpochRef.current += 1;
     presentedLiveIds.current.clear();
-    // Persist any buffered deltas from the previous active thread before switching away.
+    // Persist any buffered deltas and scroll position from the previous active thread before switching away.
     const prevThreadId = activeThreadIdRef.current;
+    if (prevThreadId && prevThreadId !== threadId) {
+      stickToBottom.saveThreadPosition(prevThreadId, messageScrollRef.current);
+    }
     if (prevThreadId !== threadId) {
       setInput('');
       setAttachments([]);
@@ -745,8 +898,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     initialScrollRafRef.current = null;
     pendingRequest.current = null;
     pendingPrependScrollRef.current = null;
-    setIsAwayFromBottom(false);
-    jumpingToLatest.current = false;
+    stickToBottom.resetToSticky();
     needsInitialBottomScrollRef.current = Boolean(threadId);
     initialFetchSettledRef.current = !threadId;
     userInteractedScrollRef.current = false;
@@ -778,11 +930,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       setAttachments([]);
       setAgentId(defaults.initialAgentId);
       setScope(defaults.initialScope);
-      setModelRef(defaults.defaultModelRef);
+      setModelRef(defaults.initialModelRef || defaults.defaultModelRef);
       setReasoningEffort('auto');
       setProjectId(defaults.activeProjectId ?? null);
       setStyleId(defaults.initialStyleId || DEFAULT_STYLE_ID);
       setActivePresetId(defaults.initialPresetId ?? null);
+      setWebSearchMode(defaults.initialWebSearchMode ?? defaults.defaultWebSearchMode ?? 'auto');
       return;
     }
 
@@ -874,6 +1027,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setProjectId(t.projectId ?? null);
     setStyleId(t.styleId || DEFAULT_STYLE_ID);
     setActivePresetId(t.activePresetId ?? null);
+    setWebSearchMode(t.webSearchMode ?? initialDefaultsRef.current.defaultWebSearchMode ?? 'auto');
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
 
@@ -918,9 +1072,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         panel.style.setProperty('--chat-dock-height', height);
       }
       if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current && !pendingPrependScrollRef.current) {
-        feed.scrollTop = feed.scrollHeight;
-      } else {
-        syncScrollState(feed);
+        if (!stickToBottom.restoreThreadPosition(activeThreadIdRef.current, feed)) {
+          feed.scrollTop = feed.scrollHeight;
+        }
+      } else if (!pendingPrependScrollRef.current) {
+        stickToBottom.followIfSticky(feed);
       }
     };
     update();
@@ -929,7 +1085,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     observer.observe(feed, { box: 'border-box' });
     if (list) observer.observe(list, { box: 'border-box' });
     return () => observer.disconnect();
-  }, [hasMessageList, isBlankLayout, syncScrollState]);
+  }, [hasMessageList, isBlankLayout, stickToBottom]);
 
   useEffect(() => {
     mounted.current = true;
@@ -1003,6 +1159,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         if (thread.projectId !== undefined) setProjectId(thread.projectId ?? null);
         if (thread.styleId !== undefined) setStyleId(thread.styleId || DEFAULT_STYLE_ID);
         if (thread.activePresetId !== undefined) setActivePresetId(thread.activePresetId ?? null);
+        if (thread.webSearchMode !== undefined) setWebSearchMode(thread.webSearchMode ?? 'auto');
       }
     };
     window.addEventListener('mynotion:thread-updated', updated);
@@ -1248,8 +1405,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const status = inProgress ? 'streaming' : run.state === 'completed' ? 'complete' : run.state === 'error' ? 'error' : 'interrupted';
     const next: ChatMessage = {
       id: run.assistantMessageId, threadId: run.threadId, role: 'assistant', content: run.text, status,
-      error: run.error, modelRef: run.modelRef, toolReceipts: run.receipts, createdAt: run.startedAt, usage: run.usage,
-      contextInfo: run.contextInfo,
+      error: run.error, modelRef: run.modelRef, toolReceipts: run.receipts, citations: run.citations,
+      createdAt: run.startedAt, usage: run.usage, contextInfo: run.contextInfo,
     };
     setMessages((items) => {
       const updated = items.some((message) => message.id === next.id)
@@ -1418,6 +1575,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         projectId: projectId ?? null,
         styleId: activeStyle.id,
         presetId: effectivePresetId ?? null,
+        webSearchMode,
         attachments: sendAttachments,
         continuationOf,
         timeZone: deviceTimeZone(),
@@ -1631,16 +1789,35 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   };
 
   const handleSelectPreset = (nextPresetId: string | null) => {
+    const prev = activePresetId;
     setActivePresetId(nextPresetId);
     if (activeThreadId) {
-      void api.updateThread(activeThreadId, { activePresetId: nextPresetId }).catch(() => {});
+      void api.updateThread(activeThreadId, { activePresetId: nextPresetId }).catch((err) => {
+        setActivePresetId(prev);
+        onNotify(err instanceof Error ? err.message : '保存固定规则失败');
+      });
     }
   };
 
   const handleSelectStyle = (nextStyleId: string) => {
+    const prev = styleId;
     setStyleId(nextStyleId);
     if (activeThreadId) {
-      void api.updateThread(activeThreadId, { styleId: nextStyleId }).catch(() => {});
+      void api.updateThread(activeThreadId, { styleId: nextStyleId }).catch((err) => {
+        setStyleId(prev);
+        onNotify(err instanceof Error ? err.message : '保存回复风格失败');
+      });
+    }
+  };
+
+  const handleSelectWebSearchMode = (nextMode: WebSearchMode) => {
+    const prev = webSearchMode;
+    setWebSearchMode(nextMode);
+    if (activeThreadId) {
+      void api.updateThread(activeThreadId, { webSearchMode: nextMode }).catch((err) => {
+        setWebSearchMode(prev);
+        onNotify(err instanceof Error ? err.message : '保存联网模式失败');
+      });
     }
   };
 
@@ -1648,8 +1825,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   handleSendRef.current = handleSend;
 
   useEffect(() => {
-    if (!pendingQuickAction || pendingQuickAction.nonce === lastHandledQuickActionNonce.current) return;
-    lastHandledQuickActionNonce.current = pendingQuickAction.nonce;
+    if (!pendingQuickAction) return;
+    if (handledDispatchIdsRef.current.has(pendingQuickAction.dispatchId)) return;
+    handledDispatchIdsRef.current.add(pendingQuickAction.dispatchId);
+    onQuickActionConsumed?.(pendingQuickAction.dispatchId);
+
     const preset = rulePresets.find((p) => p.id === pendingQuickAction.presetId);
     if (!preset) return;
     const nextScope: ContextScope = {
@@ -1661,24 +1841,58 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setScope(nextScope);
     setActivePresetId(preset.id);
     if (activeThreadId) {
-      void api.updateThread(activeThreadId, { activePresetId: preset.id, scope: nextScope }).catch(() => {});
+      void api.updateThread(activeThreadId, { activePresetId: preset.id, scope: nextScope }).catch((err) => {
+        onNotify(err instanceof Error ? err.message : '更新引用范围失败');
+      });
     }
     const pageTitle = pendingQuickAction.pageTitle || pageMap.get(pendingQuickAction.pageId)?.title || '当前笔记';
     const promptText = `请严格按照「${preset.name}」规则处理笔记《${pageTitle}》。`;
+    if (isStreaming || sendingRef.current) {
+      setQueuedDispatch({
+        label: `快捷指令：${preset.name}`,
+        prompt: promptText,
+        scopeOverride: nextScope,
+        presetIdOverride: preset.id,
+      });
+      onNotify(`「${preset.name}」已排队，当前回复完成后自动执行`);
+      return;
+    }
     void handleSendRef.current(promptText, undefined, {
       origin: 'composer',
       scopeOverride: nextScope,
       presetIdOverride: preset.id,
     });
-  }, [pendingQuickAction, rulePresets, scope.pageIds, activeThreadId, pageMap]);
+  }, [pendingQuickAction, onQuickActionConsumed, rulePresets, scope.pageIds, activeThreadId, pageMap, isStreaming, onNotify]);
 
   useEffect(() => {
-    if (!pendingInitialPrompt || pendingInitialPrompt.nonce === lastHandledInitialPromptNonce.current) return;
-    lastHandledInitialPromptNonce.current = pendingInitialPrompt.nonce;
+    if (!pendingInitialPrompt) return;
+    if (handledDispatchIdsRef.current.has(pendingInitialPrompt.dispatchId)) return;
+    handledDispatchIdsRef.current.add(pendingInitialPrompt.dispatchId);
+    onInitialPromptConsumed?.(pendingInitialPrompt.dispatchId);
+
     const text = pendingInitialPrompt.text.trim();
     if (!text) return;
+    if (isStreaming || sendingRef.current) {
+      setQueuedDispatch({
+        label: text.slice(0, 24),
+        prompt: text,
+      });
+      onNotify('消息已排队，当前回复完成后自动发送');
+      return;
+    }
     void handleSendRef.current(text, undefined, { origin: 'composer' });
-  }, [pendingInitialPrompt]);
+  }, [pendingInitialPrompt, onInitialPromptConsumed, isStreaming, onNotify]);
+
+  useEffect(() => {
+    if (!queuedDispatch || isStreaming || sendingRef.current) return;
+    const next = queuedDispatch;
+    setQueuedDispatch(null);
+    void handleSendRef.current(next.prompt, undefined, {
+      origin: 'composer',
+      scopeOverride: next.scopeOverride,
+      presetIdOverride: next.presetIdOverride,
+    });
+  }, [queuedDispatch, isStreaming]);
 
   const visibleThreadMessages = useMemo(() => messages.filter((m) => !m.supersededBy), [messages]);
   const isBlank = visibleThreadMessages.length === 0 && !loadingThread && !loadThreadError;
@@ -1734,6 +1948,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const hasComposerChips =
     Boolean(activePreset) ||
     activeStyle.id !== DEFAULT_STYLE_ID ||
+    webSearchMode !== 'auto' ||
     scope.pageIds.length > 0 ||
     Boolean(scope.selection) ||
     attachments.length > 0 ||
@@ -1776,12 +1991,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       return;
     }
     if (needsInitialBottomScrollRef.current && !userInteractedScrollRef.current) {
-      scrollToBottom('instant');
+      if (!stickToBottom.restoreThreadPosition(activeThreadId, el)) {
+        scrollToBottom('instant');
+      }
       if (initialScrollRafRef.current !== null) window.cancelAnimationFrame(initialScrollRafRef.current);
       initialScrollRafRef.current = window.requestAnimationFrame(() => {
         initialScrollRafRef.current = null;
         if (!userInteractedScrollRef.current) {
-          scrollToBottom('instant');
+          if (!stickToBottom.restoreThreadPosition(activeThreadId, messageScrollRef.current)) {
+            scrollToBottom('instant');
+          }
         }
         if (initialFetchSettledRef.current) {
           needsInitialBottomScrollRef.current = false;
@@ -1789,15 +2008,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       });
       return;
     }
-    syncScrollState(el);
-  }, [activeThreadId, reloadNonce, visibleMessages.length, lastVisibleMessageId, scrollToBottom, syncScrollState]);
+    stickToBottom.followIfSticky(el);
+  }, [activeThreadId, reloadNonce, visibleMessages.length, lastVisibleMessageId, scrollToBottom, stickToBottom]);
 
   useEffect(() => {
     const el = messageScrollRef.current;
-    if (!jumpingToLatest.current && streamingMsg?.content && el && el.scrollHeight - el.scrollTop - el.clientHeight > 64) {
-      setIsAwayFromBottom(true);
+    if (streamingMsg?.content && el) {
+      stickToBottom.followIfSticky(el);
     }
-  }, [streamingMsg?.content]);
+  }, [streamingMsg?.content, stickToBottom]);
 
   return (
     <div
@@ -1957,13 +2176,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         ref={messageScrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          syncScrollState(el);
+          stickToBottom.handleScroll(el);
           if (!needsInitialBottomScrollRef.current && el.scrollTop < 120 && messageWindow.hiddenCount > 0) {
             loadOlderMessages();
           }
         }}
         onTouchStart={(e) => {
-          jumpingToLatest.current = false;
+          stickToBottom.handleTouchStart(e.touches[0]?.clientY);
           if (modalPullHandlers && (messageScrollRef.current?.scrollTop ?? 0) <= 2) {
             modalPullActiveRef.current = true;
             modalPullHandlers.onTouchStart(e);
@@ -1974,6 +2193,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onTouchMove={(e) => {
           userInteractedScrollRef.current = true;
           needsInitialBottomScrollRef.current = false;
+          stickToBottom.handleTouchMove(e.touches[0]?.clientY, messageScrollRef.current);
           if (modalPullHandlers && modalPullActiveRef.current) {
             modalPullHandlers.onTouchMove(e);
           }
@@ -1992,16 +2212,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         }}
         onPointerDown={(e) => {
           if (e.target === e.currentTarget) {
-            jumpingToLatest.current = false;
             userInteractedScrollRef.current = true;
             needsInitialBottomScrollRef.current = false;
           }
         }}
         className="notion-scroll flex-1 flex flex-col px-4 sm:px-6"
-        onWheel={() => {
-          jumpingToLatest.current = false;
+        onWheel={(e) => {
           userInteractedScrollRef.current = true;
           needsInitialBottomScrollRef.current = false;
+          stickToBottom.handleWheel(e.deltaY, messageScrollRef.current);
         }}
         style={{
           overflowAnchor: 'none',
@@ -2207,6 +2426,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </div>
           )}
 
+          {queuedDispatch && (
+            <div
+              role="status"
+              className="pointer-events-auto mb-2 px-3.5 py-2 rounded-2xl bg-[var(--surface-composer)] border border-[var(--border-hairline)] text-[13px] text-[var(--text-secondary)] flex items-center justify-between gap-2 shadow-sm"
+            >
+              <span className="truncate">已排队 · 完成后自动发送「{queuedDispatch.label}」</span>
+              <button
+                type="button"
+                onClick={() => setQueuedDispatch(null)}
+                className="shrink-0 text-[12.5px] font-medium text-[var(--accent-brand)] hover:underline"
+              >
+                取消
+              </button>
+            </div>
+          )}
+
           <div
             ref={composerSurfaceRef}
             data-expanded={composerExpanded ? '' : undefined}
@@ -2226,6 +2461,21 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             {/* Active Rule/Style, Context Scope & Attachment Chips (Only when present) */}
             {hasComposerChips && (
               <div className="notion-composer-chips flex flex-wrap items-center gap-1.5">
+                {webSearchMode !== 'auto' && (
+                  <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[12.5px] font-medium text-[var(--accent-brand)]">
+                    <Globe className="w-3 h-3 shrink-0" />
+                    <span>{WEB_SEARCH_MODE_LABELS[webSearchMode].short}</span>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleSelectWebSearchMode('auto')}
+                      aria-label="恢复自动联网"
+                      className="ml-0.5 opacity-75 hover:opacity-100"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                )}
                 {activePreset && (
                   <span className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[12.5px] font-medium text-[var(--accent-brand)]">
                     <span className="truncate max-w-[160px]">{activePreset.name}</span>
@@ -2619,6 +2869,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             type="button"
             onClick={() => {
               setShowPlusSheet(false);
+              setShowWebSearchSheet(true);
+            }}
+            className="w-full min-h-[46px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+          >
+            <div className="flex items-center gap-3">
+              <Globe className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
+              <span>联网搜索</span>
+            </div>
+            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">
+              {webSearchSettings?.configured === false ? '未配置' : WEB_SEARCH_MODE_LABELS[webSearchMode].short}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowPlusSheet(false);
               setShowModelSheet(true);
             }}
             className="w-full min-h-[46px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
@@ -2668,6 +2934,22 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             type="button"
             onClick={() => {
               setShowChatMenu(false);
+              setShowWebSearchSheet(true);
+            }}
+            className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+          >
+            <div className="flex items-center gap-3">
+              <Globe className="w-[18px] h-[18px] text-[var(--text-secondary)]" />
+              <span>联网搜索</span>
+            </div>
+            <span className="text-[13px] text-[var(--text-tertiary)] truncate max-w-[140px]">
+              {webSearchSettings?.configured === false ? '未配置' : WEB_SEARCH_MODE_LABELS[webSearchMode].short}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowChatMenu(false);
               setShowModelSheet(true);
             }}
             className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
@@ -2697,6 +2979,58 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         </div>
       </ActionSheet>
 
+      {/* Web Search Mode Sheet */}
+      <ActionSheet
+        open={showWebSearchSheet}
+        title="联网搜索"
+        subtitle={
+          webSearchSettings?.configured === false
+            ? '尚未配置 Exa API Key，前往设置配置后生效'
+            : '适用于所有已连接模型，且与笔记写入权限独立'
+        }
+        onClose={() => setShowWebSearchSheet(false)}
+      >
+        <div className="space-y-0.5 px-1 pb-1">
+          {(['auto', 'force', 'deep_research', 'off'] as WebSearchMode[]).map((modeId) => {
+            const meta = WEB_SEARCH_MODE_LABELS[modeId];
+            const selected = webSearchMode === modeId;
+            return (
+              <button
+                key={modeId}
+                type="button"
+                onClick={() => {
+                  handleSelectWebSearchMode(modeId);
+                  setShowWebSearchSheet(false);
+                }}
+                className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-[14.5px] font-medium text-[var(--text-primary)]">{meta.label}</div>
+                  <div className="text-[12.5px] text-[var(--text-tertiary)]">{meta.hint}</div>
+                </div>
+                {selected && <Check className="w-4 h-4 shrink-0 text-[var(--accent-brand)]" />}
+              </button>
+            );
+          })}
+          {onOpenSettings && (
+            <>
+              <div className="my-1 border-t border-[var(--border-hairline)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  setShowWebSearchSheet(false);
+                  onOpenSettings();
+                }}
+                className="w-full min-h-[42px] px-3 rounded-xl flex items-center justify-between text-[14px] text-[var(--accent-brand)] hover:bg-[var(--surface-hover)]"
+              >
+                <span>{webSearchSettings?.configured ? '管理联网搜索配置与预算' : '前往设置配置 Exa API Key'}</span>
+                <span>→</span>
+              </button>
+            </>
+          )}
+        </div>
+      </ActionSheet>
+
       {/* AI assistant switcher sheet */}
       <ActionSheet
         open={showAgentSheet}
@@ -2713,10 +3047,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 key={ag.id}
                 type="button"
                 onClick={() => {
+                  const prevAgentId = agentId;
                   setAgentId(ag.id);
                   setShowAgentSheet(false);
                   if (activeThreadId) {
-                    api.updateThread(activeThreadId, { agentId: ag.id }).catch(() => {});
+                    void api.updateThread(activeThreadId, { agentId: ag.id }).catch((err) => {
+                      setAgentId(prevAgentId);
+                      onNotify(err instanceof Error ? err.message : '保存 AI 助手设置失败');
+                    });
                   }
                 }}
                 className="w-full p-2.5 rounded-xl flex items-center gap-3 text-left hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
