@@ -60,7 +60,13 @@ export class ExaSearchProvider implements SearchProvider {
   readonly id = 'exa';
   readonly name = 'Exa';
 
-  constructor(private readonly fetchImpl: typeof fetch = fetch) {}
+  // workerd rejects the global fetch when it is called as a method of another object ("Illegal invocation"),
+  // so the default is a wrapper that calls it unbound. Node accepts either, which is why only production failed.
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(fetchImpl?: typeof fetch) {
+    this.fetchImpl = fetchImpl ?? ((input, init) => fetch(input, init));
+  }
 
   async search(request: WebSearchRequest, apiKey: string): Promise<{ items: WebSearchItem[]; estimatedCostUsd: number }> {
     const numResults = Math.min(10, Math.max(1, request.limit ?? 6));

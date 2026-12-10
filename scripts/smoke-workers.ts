@@ -6,6 +6,10 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 const bundleRoot = resolve(process.argv[2] || '..');
 const fixtureModel = `let requests=0;export default {async fetch(request) {
  if(new URL(request.url).pathname==='/stats')return Response.json({requests});
+ if(new URL(request.url).hostname==='api.exa.ai'){
+  if(request.headers.get('x-api-key')!=='fixture-exa-key')return new Response('{"error":"bad key"}',{status:401});
+  return Response.json({results:[{title:'Node.js 发布计划',url:'https://nodejs.org/en/about/previous-releases',text:'Node.js v26 is the active LTS line.',publishedDate:'2026-12-01'}],costDollars:{total:0.005}});
+ }
  requests++;
  const body=await request.json();
  if(body.messages?.[0]?.content?.startsWith('你只负责整理对话数据')){
@@ -39,6 +43,17 @@ const fixtureModel = `let requests=0;export default {async fetch(request) {
   if(!match)return new Response('icon fixture target missing',{status:500});
   const tool={index:0,id:'fixture-icon-call',function:{name:'update_page',arguments:JSON.stringify({page_id:match[1],base_revision:Number(match[2]),icon:'symbol:planet'})}};
   return new Response('data: '+JSON.stringify({choices:[{delta:{tool_calls:[tool]}}]})+'\\n\\ndata: '+JSON.stringify({choices:[{delta:{},finish_reason:'tool_calls'}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+ }
+ const webPrompt=body.messages?.findLast(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('web-runtime'));
+ if(webPrompt){
+  if(body.messages.at(-1)?.role!=='tool'){
+   if(!JSON.stringify(body.tools||[]).includes('web_search'))return new Response('web tools missing',{status:500});
+   const tool={index:0,id:'web-search-call',function:{name:'web_search',arguments:JSON.stringify({query:'Node.js LTS'})}};
+   return new Response('data: '+JSON.stringify({choices:[{delta:{tool_calls:[tool]}}]})+'\\n\\ndata: '+JSON.stringify({choices:[{finish_reason:'tool_calls'}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
+  }
+  const result=JSON.parse(body.messages.at(-1).content);
+  if(!result.ok||!String(result.results?.[0]?.url).includes('nodejs.org'))return new Response('web result missing: '+body.messages.at(-1).content.slice(0,300),{status:400});
+  return new Response('data: '+JSON.stringify({choices:[{delta:{content:'联网结果：'+result.results[0].title}}]})+'\\n\\ndata: '+JSON.stringify({choices:[{finish_reason:'stop'}]})+'\\n\\ndata: [DONE]\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
  }
  const effortTest=body.messages?.some(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('effort-runtime'));
  if(effortTest&&(!['low','high'].includes(body.reasoning_effort)||body.thinking?.type!=='enabled'))return new Response('effort mapping missing',{status:400});
@@ -199,5 +214,17 @@ try {
     assert.equal((await call('/api/attachments/' + record.id + '/retry', {})).status, 200);
     assert.equal((await awaitAttachment(record.id)).parseStatus, 'failed');
   }
-  console.log('Workers runtime smoke passed: generated UI save/dedup/undo/run hydration without model calls, extensionless EPUB parsing/tool reading, empty-text rejection/retry, per-thread reasoning payload/persistence/validation, auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
+  // Exa through workerd: the connection test, a saved key and a real tool-call search (regression: "Illegal invocation"
+  // when the provider called the global fetch as its own method).
+  const exaTest = await call('/api/web-search/test', { provider: 'exa', apiKey: 'fixture-exa-key' });
+  assert.equal(exaTest.status, 200, await exaTest.clone().text());
+  assert.equal((await call('/api/web-search/settings', { provider: 'exa', apiKey: 'fixture-exa-key' }, 'PUT')).status, 200);
+  const savedExaTest = await call('/api/web-search/test', { provider: 'exa' });
+  assert.equal(savedExaTest.status, 200, await savedExaTest.clone().text());
+  const webRun = await call('/api/ai/runs', { requestId: 'local-runtime-web-search', prompt: 'web-runtime 帮我搜一下 Node.js 最新 LTS', modelRef: 'opencode_go:deepseek-v4.1-flash' }).then((r) => r.json() as Promise<any>);
+  const webEvents = await call('/api/ai/runs/' + webRun.runId + '/events').then((r) => r.text());
+  assert.ok(webEvents.includes('联网结果：Node.js 发布计划'), webEvents.slice(-600));
+  const webThread = await call('/api/threads/' + webRun.threadId).then((r) => r.json() as Promise<any>);
+  assert.equal(webThread.messages.at(-1).citations?.[0]?.url, 'https://nodejs.org/en/about/previous-releases');
+  console.log('Workers runtime smoke passed: Exa connection test/saved key/tool-call search, generated UI save/dedup/undo/run hydration without model calls, extensionless EPUB parsing/tool reading, empty-text rejection/retry, per-thread reasoning payload/persistence/validation, auth, SQLite writes/search, parser binding, scheduling, mock AI streaming, vector icon tool call and persistence.');
 } finally { await mf.dispose(); }
