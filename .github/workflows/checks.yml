@@ -18,6 +18,14 @@ jobs:
       - run: npm test
       - run: npm run verify:invariants
       - run: npm run smoke:workers
+      - name: Upgrade from the previous release (main) on persisted Durable Object storage
+        if: github.ref != 'refs/heads/main'
+        run: |
+          git fetch --depth=1 origin main
+          git worktree add ../previous FETCH_HEAD
+          (cd ../previous && npm ci --legacy-peer-deps && npx vite build && npx wrangler deploy --dry-run --outdir ../previous-bundles/backend-worker-bundle)
+          cp -r ../parser-worker-bundle ../previous-bundles/parser-worker-bundle
+          node --import tsx scripts/smoke-upgrade.ts ../previous-bundles ..
       - name: Package verified Worker for deployment
         run: |
           node_modules/.bin/esbuild ../backend-worker-bundle/index.js --minify --format=esm --outfile=../runtime.min.js

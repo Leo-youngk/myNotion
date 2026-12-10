@@ -238,6 +238,28 @@ export function computeStandaloneAppHeight(
   return null;
 }
 
+/** The only place components read the visual viewport (docs/VIEWPORT.md, rule V3). */
+export function readVisualViewport(): { top: number; height: number; width: number; layoutHeight: number; layoutWidth: number } {
+  if (typeof window === 'undefined') return { top: 0, height: 844, width: 390, layoutHeight: 844, layoutWidth: 390 };
+  const vv = window.visualViewport;
+  return { top: vv?.offsetTop ?? 0, height: vv?.height ?? window.innerHeight, width: vv?.width ?? window.innerWidth,
+    layoutHeight: window.innerHeight, layoutWidth: window.innerWidth };
+}
+
+/** Viewport geometry changes (resize, keyboard, visual viewport pan). Returns the unsubscribe function. */
+export function subscribeVisualViewport(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const vv = window.visualViewport;
+  window.addEventListener('resize', listener);
+  vv?.addEventListener('resize', listener);
+  vv?.addEventListener('scroll', listener);
+  return () => {
+    window.removeEventListener('resize', listener);
+    vv?.removeEventListener('resize', listener);
+    vv?.removeEventListener('scroll', listener);
+  };
+}
+
 export function useKeyboardOpen(): boolean {
   return useSyncExternalStore(subscribe, () => keyboardOpen, () => false);
 }
@@ -315,6 +337,43 @@ function syncDynamicType(): void {
   }
 }
 
+const EDITABLE_SELECTOR =
+  'textarea:not([readonly]), input:not([readonly]):is(:not([type]), [type="text"], [type="search"], [type="email"], [type="url"], [type="tel"], [type="number"], [type="password"])';
+
+/**
+ * Input positioning rule (docs/VIEWPORT.md): once the keyboard has resized #root, the focused field (or the caret
+ * inside a contenteditable) must be inside the frame. The window scroll is reset on purpose (see installViewportController),
+ * which also undoes WebKit's own scroll-into-view, so this scrolls the nearest scrollable ancestor instead.
+ * Fields that are already visible are left alone.
+ */
+export function revealFocusedField(margin = 12): number {
+  if (typeof document === 'undefined') return 0;
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement) || !(el.isContentEditable || el.matches(EDITABLE_SELECTOR))) return 0;
+  const root = document.getElementById('root');
+  const frame = root?.getBoundingClientRect();
+  if (!root || !frame || frame.height <= 0) return 0;
+  let target = el.getBoundingClientRect();
+  if (el.isContentEditable) {
+    const selection = window.getSelection();
+    const caret = selection && selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : null;
+    if (caret && (caret.height || caret.width)) target = caret;
+  }
+  const below = target.bottom - (frame.bottom - margin);
+  const above = frame.top + margin - target.top;
+  const delta = below > 0 ? (target.height > frame.height ? -above : below) : above > 0 ? -above : 0;
+  if (!delta) return 0;
+  for (let node = el.parentElement; node && node !== root; node = node.parentElement) {
+    const overflow = window.getComputedStyle(node).overflowY;
+    if ((overflow === 'auto' || overflow === 'scroll') && node.scrollHeight > node.clientHeight) {
+      const before = node.scrollTop;
+      node.scrollTop = before + delta;
+      return node.scrollTop - before;
+    }
+  }
+  return 0;
+}
+
 export function getViewportRect(): { x: number; y: number; width: number; height: number; safeTop: number; safeBottom: number } {
   if (typeof window === 'undefined') {
     return { x: 0, y: 0, width: 390, height: 844, safeTop: 0, safeBottom: 0 };
@@ -341,6 +400,7 @@ export function installViewportController(): void {
   let blurTimer1 = 0;
   let blurTimer2 = 0;
   let restingVvHeight = Math.round(viewport?.height ?? window.innerHeight);
+  let lastRevealHeight = -1;
   let width = window.innerWidth;
   const standalone = window.matchMedia('(display-mode: standalone)');
 
@@ -410,9 +470,7 @@ export function installViewportController(): void {
     needsSafeAreaSync = false;
 
     const focused = document.activeElement;
-    const editable = focused instanceof HTMLElement && (focused.isContentEditable || focused.matches(
-      'textarea:not([readonly]), input:not([readonly]):is(:not([type]), [type="text"], [type="search"], [type="email"], [type="url"], [type="tel"], [type="number"], [type="password"])'
-    ));
+    const editable = focused instanceof HTMLElement && (focused.isContentEditable || focused.matches(EDITABLE_SELECTOR));
     if (editable) blurAt = 0;
     const height = Math.round(viewport?.height ?? window.innerHeight);
     const top = Math.max(0, Math.round(viewport?.offsetTop ?? 0));
@@ -455,6 +513,11 @@ export function installViewportController(): void {
     if (wasOpen !== next.open) {
       keyboardOpen = next.open;
       root.toggleAttribute('data-keyboard-open', next.open);
+    }
+    // After the frame shrinks for the keyboard (or changes while it is open), keep the field being typed in visible.
+    if (next.open && (!wasOpen || height !== lastRevealHeight)) {
+      lastRevealHeight = height;
+      window.requestAnimationFrame(() => revealFocusedField());
     }
 
     // Re-sync standalone full-screen height only when needed (never on every visualViewport scroll frame).
@@ -514,6 +577,8 @@ export function installViewportController(): void {
   document.addEventListener('focusin', () => {
     blurAt = 0;
     schedule();
+    // Moving between fields with the keyboard already up: the frame stays, the target moves.
+    if (keyboardOpen) window.setTimeout(() => revealFocusedField(), 60);
     // #root is in normal flow (see index.css), so undo iOS's document scroll on focus right away;
     // the keyboard layout itself comes from --viewport-height / --viewport-offset-top.
     for (const delay of [0, 16, 50, 100, 200]) {

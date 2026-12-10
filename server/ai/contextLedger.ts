@@ -13,7 +13,9 @@
 import { createHash } from 'node:crypto';
 import type { Block, ChatMessage, ContextScope, MessageAttachment, Page, PageWithBlocks } from '../../src/types/workspace';
 import type { WorkspaceStore } from '../db/store';
-import { buildWorkspaceOutline, renderPageForContext } from './context';
+import { blockRefFormatter } from './blockRefs';
+import { buildWorkspaceOutline, renderPageForContext, renderSelection } from './context';
+import { findPagesHint, readPagesHint, readMoreAttachmentHint, type ToolVocabulary } from './toolVocabulary';
 import { buildTimeLine } from './clock';
 
 export interface LedgerPageSnapshot {
@@ -100,7 +102,7 @@ export function computeOutlineDelta(
   return `[工作区目录增量] 共 ${totalActive} 页（仅列出变更）\n` + [...added, ...modified, ...removed].join('\n');
 }
 
-function serializeBlockForDiff(store: WorkspaceStore, block: Block, depth: number): string {
+function serializeBlockForDiff(store: WorkspaceStore, block: Block, depth: number, ref: (id: string) => string = (id) => id): string {
   const text = clip(oneLine(block.content), 600);
   let body: string;
   switch (block.type) {
@@ -124,7 +126,7 @@ function serializeBlockForDiff(store: WorkspaceStore, block: Block, depth: numbe
     case 'paragraph': body = text; break;
     default: body = `${block.type} ${text}`; break;
   }
-  return `${'  '.repeat(Math.min(depth, 8))}[${block.id}] ${body}`;
+  return `${'  '.repeat(Math.min(depth, 8))}[${ref(block.id)}] ${body}`;
 }
 
 function buildDepthMap(blocks: readonly Block[]): Map<string, number> {
@@ -176,6 +178,7 @@ export function computePageBlockDiff(
   const prevMap = new Map(sortedPrev.map((b) => [b.id, b]));
   const nextMap = new Map(sortedNext.map((b) => [b.id, b]));
   const nextDepths = buildDepthMap(sortedNext);
+  const ref = blockRefFormatter([...sortedNext, ...sortedPrev]);
 
   const added: Array<{ afterBlockId: string | null; block: Block }> = [];
   const updated: Block[] = [];
@@ -224,17 +227,17 @@ export function computePageBlockDiff(
     lines.push(`~ 标题: 「${prevTitle || '无标题'}」→「${titleChanged || '无标题'}」`);
   }
   for (const item of added) {
-    const pos = item.afterBlockId ? `after:${item.afterBlockId}` : 'start';
-    lines.push(`+ (${pos}) ${serializeBlockForDiff(store, item.block, nextDepths.get(item.block.id) ?? 0)}`);
+    const pos = item.afterBlockId ? `after:${ref(item.afterBlockId)}` : 'start';
+    lines.push(`+ (${pos}) ${serializeBlockForDiff(store, item.block, nextDepths.get(item.block.id) ?? 0, ref)}`);
   }
   for (const ub of updated) {
-    lines.push(`~ ${serializeBlockForDiff(store, ub, nextDepths.get(ub.id) ?? 0)}`);
+    lines.push(`~ ${serializeBlockForDiff(store, ub, nextDepths.get(ub.id) ?? 0, ref)}`);
   }
   for (const delId of deletedIds) {
-    lines.push(`- [${delId}]`);
+    lines.push(`- [${ref(delId)}]`);
   }
   if (reordered) {
-    lines.push(`@ 新顺序: ${orderIds.join(', ')}`);
+    lines.push(`@ 新顺序: ${orderIds.map(ref).join(', ')}`);
   }
 
   const header = `[引用页面增量] ${nextPage.id}「${nextPage.title || '无标题'}」r${prevRevision}→r${nextPage.revision} · 共 ${sortedNext.length} 块（其余块与 r${prevRevision} 一致）`;
@@ -453,9 +456,10 @@ export function buildFocusedWorkspaceOutline(
   store: WorkspaceStore,
   focusIds: ReadonlySet<string>,
   fullLimit = 25,
+  vocabulary: ToolVocabulary = 'compact',
 ): string {
   const pages = store.listActivePages();
-  if (pages.length <= fullLimit) return buildWorkspaceOutline(store);
+  if (pages.length <= fullLimit) return buildWorkspaceOutline(store, 150, vocabulary);
 
   const chosen = new Set<string>();
   const add = (p: Page | undefined) => {
@@ -483,7 +487,7 @@ export function buildFocusedWorkspaceOutline(
     }
   };
   walk(null, 0);
-  return `[工作区目录] 共 ${pages.length} 页（以下为核心根页与最近活跃的 ${chosen.size} 页；其余页面用 workspace_query 搜索或列目录）\n${lines.join('\n')}`;
+  return `[工作区目录] 共 ${pages.length} 页（以下为核心根页与最近活跃的 ${chosen.size} 页；其余页面用 ${findPagesHint(vocabulary)} 搜索或列目录）\n${lines.join('\n')}`;
 }
 
 export function buildLedgerContextFrame(params: {
@@ -497,6 +501,8 @@ export function buildLedgerContextFrame(params: {
   cacheTtlMs?: number;
   includeOutline?: boolean;
   enableEntityPrefetch?: boolean;
+  /** Tool names used in hints; must match the tools declared on the request (default: compact tools). */
+  vocabulary?: ToolVocabulary;
   /** All bound project knowledge page IDs (may exceed per-turn injection cap). */
   projectKnowledgePageIds?: readonly string[];
   /** Optional previous outline page map (held in-memory per thread for delta computation). */
@@ -516,6 +522,7 @@ export function buildLedgerContextFrame(params: {
     cacheTtlMs = DEFAULT_CACHE_TTL_MS,
     includeOutline = true,
     enableEntityPrefetch = true,
+    vocabulary = 'compact',
     previousOutlinePages,
   } = params;
 
@@ -572,7 +579,7 @@ export function buildLedgerContextFrame(params: {
         parts.push(delta);
       } else {
         outlineMode = 'full';
-        const focused = buildFocusedWorkspaceOutline(store, focusIdSet);
+        const focused = buildFocusedWorkspaceOutline(store, focusIdSet, 25, vocabulary);
         estimatedSavedChars += Math.max(0, buildWorkspaceOutline(store).length - focused.length);
         parts.push(focused);
       }
@@ -580,7 +587,7 @@ export function buildLedgerContextFrame(params: {
       outlineMode = 'full';
       outlineHash = outlineSnap.hash;
       nextOutlinePages = outlineSnap.pages;
-      const focused = buildFocusedWorkspaceOutline(store, focusIdSet);
+      const focused = buildFocusedWorkspaceOutline(store, focusIdSet, 25, vocabulary);
       estimatedSavedChars += Math.max(0, buildWorkspaceOutline(store).length - focused.length);
       parts.push(focused);
     }
@@ -588,6 +595,12 @@ export function buildLedgerContextFrame(params: {
 
   // 2. Scoped pages + High-precision Entity Prefetch
   const targetPageIds = [...explicitIds, ...prefetchedPageIds].slice(0, 5);
+  const deferredIds = scope.pageIds.filter((id) => !targetPageIds.includes(id));
+  if (deferredIds.length) {
+    parts.push(`[其余用户引用页面，尚未附带正文，必须按需读取，不得当成已读] 共 ${deferredIds.length} 页\n`
+      + deferredIds.map((id) => `${id}「${store.getPageMeta(id)?.title || '无标题'}」`).join('\n')
+      + `\n用 ${readPagesHint(vocabulary)} 按这些页面 ID 读取后再完成跨页比较或总结。`);
+  }
   let remainingChars = 24_000;
   const loadedFull: string[] = [];
   const loadedTruncated: string[] = [];
@@ -615,7 +628,7 @@ export function buildLedgerContextFrame(params: {
       pageModes[id] = 'unchanged';
       pageRevisions[id] = page.revision;
       loadedFull.push(`${id}「${page.title || '无标题'}」(沿用本轮前文)`);
-      estimatedSavedChars += renderPageForContext(store, page, Math.min(12_000, remainingChars)).length;
+      estimatedSavedChars += renderPageForContext(store, page, Math.min(12_000, remainingChars), vocabulary).length;
       continue;
     }
 
@@ -627,7 +640,7 @@ export function buildLedgerContextFrame(params: {
           pageModes[id] = 'diff';
           pageRevisions[id] = page.revision;
           loadedFull.push(`${id}「${page.title || '无标题'}」(增量更新)`);
-          const fullLen = renderPageForContext(store, page, Math.min(12_000, remainingChars)).length;
+          const fullLen = renderPageForContext(store, page, Math.min(12_000, remainingChars), vocabulary).length;
           estimatedSavedChars += Math.max(0, fullLen - diff.diffText.length);
           parts.push(diff.diffText);
           remainingChars -= diff.diffText.length;
@@ -637,10 +650,10 @@ export function buildLedgerContextFrame(params: {
     }
 
     const budgetForPage = Math.min(12_000, remainingChars);
-    const rendered = renderPageForContext(store, page, budgetForPage);
+    const rendered = renderPageForContext(store, page, budgetForPage, vocabulary);
     pageModes[id] = 'full';
     pageRevisions[id] = page.revision;
-    if (rendered.includes('其余块用 get_page')) {
+    if (!rendered.includes('，以下为完整内容')) {
       loadedTruncated.push(`${id}「${page.title || '无标题'}」`);
     } else {
       loadedFull.push(`${id}「${page.title || '无标题'}」`);
@@ -649,25 +662,27 @@ export function buildLedgerContextFrame(params: {
     remainingChars -= rendered.length;
   }
 
-  // Account for any scoped or bound project knowledge pages beyond the 5-page cap or char budget
+  // Pages the user referenced or the project binds that were not attached (cap or budget). Pages already listed with
+  // their IDs in the deferred block above appear here by title only, so the summary stays complete without repeating IDs.
   const allCandidateIds = Array.from(new Set([...scope.pageIds, ...(params.projectKnowledgePageIds || [])]));
   for (const id of allCandidateIds) {
     if (processedIds.has(id)) continue;
     const label = formatPageLabel(id);
-    if (label) notLoaded.push(label);
+    if (!label) continue;
+    notLoaded.push(deferredIds.includes(id) ? `「${store.getPageMeta(id)?.title || '无标题'}」` : label);
   }
 
   if (loadedTruncated.length > 0 || notLoaded.length > 0) {
     const statusLines: string[] = ['[参考笔记读取状态]（请如实区分已读与未读，严禁声称已读完未加载的笔记）'];
     if (loadedFull.length > 0) statusLines.push(`- 已完整加载：${loadedFull.join('、')}`);
-    if (loadedTruncated.length > 0) statusLines.push(`- 仅加载前段（已截断，需完整内容请用 get_page/workspace_query 续读）：${loadedTruncated.join('、')}`);
-    if (notLoaded.length > 0) statusLines.push(`- 尚未加载（超出首轮字数/篇数上限，按需用 workspace_query(action="get_pages") 或 batch_get_pages 读取）：${notLoaded.join('、')}`);
+    if (loadedTruncated.length > 0) statusLines.push(`- 仅加载前段（已截断，需完整内容请用 ${readPagesHint(vocabulary)} 续读）：${loadedTruncated.join('、')}`);
+    if (notLoaded.length > 0) statusLines.push(`- 尚未加载（超出首轮字数/篇数上限，按需用 ${readPagesHint(vocabulary)} 读取）：${notLoaded.join('、')}`);
     parts.push(statusLines.join('\n'));
   }
 
-  // 3. Selection snippet (always include when present — tiny and directly points to user cursor)
+  // 3. Selection (always included in full: it is what the user pointed at)
   if (scope.selection?.text) {
-    parts.push(`[选中片段] ${scope.selection.pageId}/${scope.selection.blockId}：${scope.selection.text.slice(0, 2000)}`);
+    parts.push(renderSelection(scope.selection));
   }
 
   // 4. Attachments (deduplicated against warm prior turns)
@@ -681,7 +696,7 @@ export function buildLedgerContextFrame(params: {
     if (text) {
       attachmentIds.push(att.id);
       const clipped = text.slice(0, 16_000);
-      const more = text.length > clipped.length ? `（已截断，全文 ${text.length} 字，其余用 read_attachment offset=${clipped.length} 读取）` : '';
+      const more = text.length > clipped.length ? `（已截断，全文 ${text.length} 字，其余用 ${readMoreAttachmentHint(vocabulary, clipped.length, att.id)} 读取）` : '';
       parts.push(`[附件正文] ${att.id}「${att.name}」${more}\n${clipped}`);
     }
   }

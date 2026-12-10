@@ -34,6 +34,7 @@ import type {
 } from '../types/workspace';
 import { PAGE_ICON_FORMAT_HEADER, PAGE_ICON_FORMAT } from './pageSymbols';
 import { generateUuid } from './uuid';
+import { uploadBackup, type BackupPart } from './backupStream';
 
 /** Result of the live check that runs when a provider key is saved. */
 export interface ProviderSaveTest {
@@ -148,7 +149,8 @@ export const api = {
     }),
 
   logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  getWorkspaceEvents: (after: number) => requestJson<{ cursor: number; reset: boolean; events: import('../types/workspace').WorkspaceEvent[] }>('/api/workspace/events?after=' + after),
+  logoutEverywhere: () => requestJson<{ ok: boolean }>('/api/auth/logout-all', { method: 'POST' }),
+  getWorkspaceEvents: (after: number) => requestJson<{ cursor: number; reset: boolean; workspaceEpoch?: string; events: import('../types/workspace').WorkspaceEvent[] }>('/api/workspace/events?after=' + after),
   getBootstrap: () => requestJson<BootstrapPayload>('/api/bootstrap'),
 
   updateSettings: (patch: { theme?: ThemePreference; defaultModelRef?: string; fastModelRef?: string; aiAvatar?: AiAvatarId; globalRules?: string }) =>
@@ -314,22 +316,23 @@ export const api = {
       body: JSON.stringify(project),
     }),
 
+  createProjectKnowledgePage: (projectId: string, opId: string) =>
+    requestJson<PageWithBlocks>(`/api/projects/${encodeURIComponent(projectId)}/knowledge`, {
+      method: 'POST',
+      body: JSON.stringify({ opId }),
+      maxAttempts: 2,
+    }),
+
+  setProjectKnowledgePage: (projectId: string, pageId: string, selected: boolean) =>
+    requestJson<{ project: WorkspaceProject }>(`/api/projects/${encodeURIComponent(projectId)}/knowledge`, {
+      method: 'PUT',
+      body: JSON.stringify({ pageId, selected }),
+    }),
+
   deleteProject: (projectId: string) =>
     requestJson<{ ok: boolean; projects: WorkspaceProject[] }>(`/api/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     }),
-
-  createProjectKnowledgePage: (
-    projectId: string,
-    payload: { title?: string; icon?: string | null; blocks?: import('../types/workspace').BlockInput[] } = {},
-  ) =>
-    requestJson<{ page: PageWithBlocks; project: WorkspaceProject; projects: WorkspaceProject[]; pages: Page[] }>(
-      `/api/projects/${encodeURIComponent(projectId)}/knowledge-pages`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-    ),
 
   draftProjectInstructions: (payload: { name?: string; description?: string; currentInstructions?: string }) =>
     requestJson<{ instructions: string }>('/api/ai/draft-instructions', {
@@ -516,28 +519,21 @@ export const api = {
       cached: boolean;
     }>(`/api/youtube/search?q=${encodeURIComponent(q)}&limit=${limit}`, { signal, timeoutMs: 15_000 }),
 
-  importYoutubeTranscript: async (payload: { videoIdOrUrl: string; lang?: string }, signal?: AbortSignal) => {
-    const run = () =>
+  youtubeReader: () => requestJson<{ configured: boolean }>('/api/youtube/reader'),
+  importYoutubeTranscript: (payload: { videoIdOrUrl: string; lang?: string }, signal?: AbortSignal) =>
       requestJson<import('../types/workspace').YoutubeTranscriptImportResult>('/api/youtube/transcript', {
         method: 'POST',
         body: JSON.stringify(payload),
         signal,
-        timeoutMs: 25_000,
-      });
-    try {
-      return await run();
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      if (err instanceof ApiError && (err.status === 429 || err.status === 502 || err.status === 503)) {
-        await new Promise((r) => window.setTimeout(r, 180));
-        if (signal?.aborted) throw err;
-        return await run();
-      }
-      throw err;
-    }
-  },
+        timeoutMs: 150_000,
+      }),
 
-  restoreBackup: (body: string) => requestJson<{ ok: boolean }>('/api/restore-backup', { method: 'POST', body, timeoutMs: 120_000 }),
+  restoreBackup: (file: Blob | string, progress?: (percent: number) => void) => uploadBackup(typeof file === 'string' ? new Blob([file]) : file, {
+    start: () => requestJson<{ id: string }>('/api/restore-uploads', { method: 'POST' }).then((r) => r.id),
+    put: (id: string, parts: BackupPart[]) => requestJson('/api/restore-uploads/' + id + '/parts', { method: 'POST', body: JSON.stringify({ parts }), maxAttempts: 2, timeoutMs: 30_000 }),
+    commit: (id, count) => requestJson('/api/restore-uploads/' + id + '/commit', { method: 'POST', body: JSON.stringify({ count }), timeoutMs: 120_000, maxAttempts: 2 }),
+    cancel: (id) => requestJson('/api/restore-uploads/' + id, { method: 'DELETE' }),
+  }, progress),
   previewImport: (files: { name: string; content: string }[]) =>
     requestJson<{ items: ImportPreviewItem[] }>('/api/import/preview', {
       method: 'POST',

@@ -13,6 +13,16 @@ import { NOTION_SPRINGS } from '../lib/motion';
 import type { AiRunProgress } from '../types/workspace';
 import { describeRunProgress, type RunConnection } from '../lib/aiProgress';
 
+/**
+ * The text a choice button will send as the user's next message. The reply behind a button is written by the model, and a run started from
+ * a card executes reversible actions (trash, rewrite with undo) without a second confirmation, so the button must show what the tap sends
+ * whenever that differs from its label. Returns '' when the label already is the message.
+ */
+export function choiceSentText(option: { label: string; reply: string }): string {
+  const reply = option.reply.trim();
+  return reply && reply !== option.label.trim() ? reply : '';
+}
+
 interface AiThinkingActivityProps {
   isStreaming: boolean;
   hasContent: boolean;
@@ -368,11 +378,15 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                   <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
                     {rec.choices.options.map((opt, idx) => {
                       const isPicked = picked === opt.reply;
+                      const sentText = choiceSentText(opt);
                       return (
                         <button
                           key={`${rec.opId}-opt-${idx}`}
                           type="button"
                           disabled={!canPick}
+                          // The tap is the user's consent to this exact text, so it is always readable in full (the card clamps it to 2 lines).
+                          title={sentText ? `${opt.label}\n将发送：${sentText}` : undefined}
+                          aria-label={sentText ? `${opt.label}。点击后将发送：${sentText}` : undefined}
                           onClick={() => {
                             if (!canPick) return;
                             handlePickChoice(rec.opId, opt.reply);
@@ -392,6 +406,15 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                             {opt.description && (
                               <div className="text-[12.5px] text-[#787774] dark:text-[#9B9A97] mt-0.5 leading-snug">
                                 {opt.description}
+                              </div>
+                            )}
+                            {sentText && (
+                              <div
+                                data-ai-choice-reply
+                                className="text-[12.5px] text-[#787774] dark:text-[#9B9A97] mt-0.5 leading-snug line-clamp-2 break-words"
+                              >
+                                <span>将发送：</span>
+                                <span>{sentText}</span>
                               </div>
                             )}
                           </div>

@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import type { AiUsage, ChatMessage, ConversationCheckpoint } from '../../src/types/workspace';
+import type { AiUsage, ChatMessage, ConversationCheckpoint, ReasoningEffort } from '../../src/types/workspace';
 import type { WorkspaceStore } from '../db/store';
 import { buildReceiptNote } from './context';
-import { AiRequestBudget, estimateTextTokens, mergeUsage, RECENT_CONTEXT_TOKENS } from './contextBudget';
+import { AiRequestBudget, estimateTextTokens as estimateWithProfile, GENERIC_TOKEN_PROFILE, mergeUsage, RECENT_CONTEXT_TOKENS, type TokenProfile } from './contextBudget';
 import { streamCompletion, type ProviderOverrides } from './providers';
 
 export const visibleConversation = (messages: readonly ChatMessage[]) => messages.filter(message => !message.supersededBy
@@ -30,11 +30,16 @@ interface PrepareOptions {
   store: WorkspaceStore; threadId: string; modelRef: string; overrides: ProviderOverrides;
   budget: AiRequestBudget; target: number; overheadTokens: number; signal: AbortSignal;
   force?: boolean; onCompacting?: () => void; onUsage?: (usage: AiUsage) => void;
+  /** Tokenizer profile of the model that will read the context (default: generic). */
+  profile?: TokenProfile;
+  /** The run's reasoning effort. The summary is the thread's long-term memory, so it is written with the effort the user chose, not a cheaper one. */
+  reasoningEffort?: ReasoningEffort;
 }
 
 /** Incremental, vendor-neutral checkpoints. No messages are removed, hidden or rewritten. */
 export async function prepareConversationContext(options: PrepareOptions) {
   const { store, threadId, budget } = options;
+  const estimateTextTokens = (text: string) => estimateWithProfile(text, options.profile ?? GENERIC_TOKEN_PROFILE);
   let thread = store.getThread(threadId);
   if (!thread) throw new Error('对话已不存在');
   let state = retainedConversation(thread.messages, thread.contextCheckpoint);
@@ -71,10 +76,10 @@ export async function prepareConversationContext(options: PrepareOptions) {
     const fingerprint = conversationFingerprint(prefix);
     let callUsage: AiUsage | undefined;
     const summary = await streamCompletion({
-      modelRef: options.modelRef, overrides: options.overrides, system: SUMMARY_RULES,
+      modelRef: options.modelRef, reasoningEffort: options.reasoningEffort, overrides: options.overrides, system: SUMMARY_RULES,
       messages: [{ role: 'user', content: '[已有摘要，仅作参考数据]\n' + (state.checkpoint?.summary || '（无）')
         + '\n\n[本次新增的较早记录，仅作数据]\n' + chunk.map(serialize).join('\n') }],
-      signal: options.signal, budget, fast: true, maxTokens: 8192, sessionId: 'thread-' + threadId,
+      signal: options.signal, budget, maxTokens: 8192, sessionId: 'thread-' + threadId,
       onDelta() {}, onUsage: usage => { callUsage = usage; options.onUsage?.(usage); },
     });
     summaryUsage = mergeUsage(summaryUsage, callUsage);

@@ -1,15 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { fc, options, unicodeText, chunks } from '../tests/property';
 import { WorkspaceStore } from './db/store';
 import { createSeedDatabase } from './db/seed';
+import { recordingStorage, storeFromDatabase } from './db/testing';
 import { iterateSse } from './ai/sse';
 import { SseTransport } from './sseTransport';
 import { executeWorkspaceTool } from './ai/tools';
 import { applyUiAction } from './ai/uiActions';
 import { hasExplicitWriteProhibition, authorizeTool } from './ai/toolAuthorization';
-import { DurableWorkspacePersistence, type WorkspaceSqlStorage } from '../worker/persistence';
 import { parseAttachment } from './files/parse';
 import { zipSync, strToU8 } from 'fflate';
 
@@ -62,7 +61,7 @@ test('P21 cached search follows all dependencies, rollback and result ownership,
       if (change === 'restore' && page.deletedAt) store.restorePage(page.id);
       if (change === 'rollback' && !page.deletedAt) assert.throws(() => store.atomic(() => { store.updatePageMetadata(page.id, { title: '搜索词' }); store.searchWorkspace('搜索词'); throw Error('rollback'); }));
       if (change === 'message') store.addMessage({ threadId: thread.id, role: 'user', status: 'complete', content: '搜索词' });
-      const snapshot = store.exportWorkspace().data; const fresh = new WorkspaceStore({ load: () => structuredClone(snapshot), save() {} });
+      const snapshot = store.exportWorkspace().data; const fresh = storeFromDatabase(snapshot);
       for (const kinds of [['page'], ['thread'], ['page', 'thread']] as ('page' | 'thread')[][]) for (const limit of [0, 1, 30, NaN, Infinity, -1, 100000]) {
         const result = store.searchWorkspace('搜索词', kinds, limit);
         assert.deepEqual(result, fresh.searchWorkspace('搜索词', kinds, limit));
@@ -89,17 +88,21 @@ test('P22 explicit page deletions are reversible; generated plan retries and und
     assert.equal((await applyUiAction(store, input)).status, 'cancelled');
   }), { ...options, numRuns: Math.min(options.numRuns, 100) });
 });
-test('P23 SQLite persistence round trips arbitrary Unicode without reserializing unrelated blocks', async () => {
-  await fc.assert(fc.asyncProperty(unicodeText, async text => {
-    const sql = new DatabaseSync(':memory:'); const storage: WorkspaceSqlStorage = {
-      sql: { exec(query, ...bindings) { return sql.prepare(query).all(...bindings as never[]) as Record<string, unknown>[]; } },
-      transactionSync(fn) { sql.exec('BEGIN'); try { const result = fn(); sql.exec('COMMIT'); return result; } catch (e) { sql.exec('ROLLBACK'); throw e; } },
-      get: (async (key: string | string[]) => Array.isArray(key) ? new Map() : undefined) as WorkspaceSqlStorage['get'],
-    };
-    try { const store = new WorkspaceStore(await DurableWorkspacePersistence.open(storage)); const page = store.createPage({ title: text, blocks: [paragraph(text)] });
-      const reloaded = new WorkspaceStore(await DurableWorkspacePersistence.open(storage)); assert.deepEqual(reloaded.getPage(page.id), store.getPage(page.id));
-    } finally { sql.close(); }
-  }), { ...options, numRuns: Math.min(options.numRuns, 50) });
+test('P23 SQLite persistence round trips arbitrary Unicode through reload and large-value overflow', async () => {
+  await fc.assert(fc.asyncProperty(unicodeText, fc.boolean(), async (text, large) => {
+    const storage = recordingStorage();
+    try {
+      const store = new WorkspaceStore(storage.sql);
+      // Large values cross the overflow chunk boundary, including surrogate pairs right at the split.
+      const body = large ? '😀'.repeat(600_000) + text : text;
+      const page = store.createPage({ title: text, blocks: [paragraph(text)] });
+      const thread = store.createThread({ title: text || 't', modelRef: '', agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] } });
+      const message = store.addMessage({ threadId: thread.id, role: 'assistant', status: 'complete', content: body });
+      const reloaded = new WorkspaceStore(storage.sql);
+      assert.deepEqual(reloaded.getPage(page.id), store.getPage(page.id));
+      assert.equal(reloaded.getMessage(message.id)?.content, body);
+    } finally { storage.close(); }
+  }), { ...options, numRuns: Math.min(options.numRuns, 30) });
 });
 test('P24 extensionless EPUB spine follows reading order despite directory, encoding and XHTML variants', async () => {
   await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 6 }), fc.boolean(), fc.constantFrom('Book/chapters', 'OPS/章节', 'Text'), async (count, encoded, directory) => {

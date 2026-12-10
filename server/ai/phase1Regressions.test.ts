@@ -146,7 +146,8 @@ test('dialogue_notes auto-files create_page into presetTargetParentPageId ?? pro
       userInstruction: '把今天聊的存成笔记',
       allowedTools,
       capabilityProfile: 'dialogue_notes',
-      ruleContext: { defaultParentPageId: projectFolder.id },
+      // The orchestrator resolves the folder (template target folder, else project default) into defaultParentPageId.
+      defaultParentPageId: projectFolder.id,
     },
   );
   assert.equal(inProject.receipt.status, 'success');
@@ -163,14 +164,28 @@ test('dialogue_notes auto-files create_page into presetTargetParentPageId ?? pro
       userInstruction: '按财报模板保存',
       allowedTools,
       capabilityProfile: 'dialogue_notes',
-      ruleContext: {
-        defaultParentPageId: projectFolder.id,
-        presetTargetParentPageId: presetFolder.id,
-      },
+      defaultParentPageId: presetFolder.id,
     },
   );
   assert.equal(inPreset.receipt.status, 'success');
   assert.equal(store.getPage(String(inPreset.receipt.pageId))?.parentId, presetFolder.id);
+
+  // The chat-only assistant cannot put a new page under any other existing page: that edits the parent (link block).
+  const elsewhere = await executeWorkspaceTool(
+    store,
+    'create_page',
+    { title: '随手记', parent_id: projectFolder.id },
+    {
+      runId: 'run-proj-file-3',
+      toolCallId: 'tc-3',
+      userInstruction: '把今天聊的存成笔记',
+      allowedTools,
+      capabilityProfile: 'dialogue_notes',
+      defaultParentPageId: presetFolder.id,
+    },
+  );
+  assert.equal(elsewhere.receipt.status, 'success');
+  assert.equal(store.getPage(String(elsewhere.receipt.pageId))?.parentId, null);
 });
 
 test('context ledger emits explicit [参考笔记读取状态] distinguishing loaded vs unread bound project pages', () => {
@@ -295,7 +310,7 @@ test('deleteAgent cleans up dangling references in projects and threads, and cre
   const countBefore = store.listActivePages().length;
   assert.throws(
     () => store.createProjectKnowledgePage(project.id, { title: '第 31 篇应回滚' }),
-    /最多绑定 30 篇/,
+    /最多可添加 30 篇/,
   );
   assert.equal(store.listActivePages().length, countBefore, 'failed knowledge page creation must not leave orphan page');
 });

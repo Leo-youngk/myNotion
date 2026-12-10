@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { TextSelection } from '@tiptap/pm/state';
 import { motion } from 'motion/react';
@@ -17,10 +17,12 @@ import {
 } from 'lucide-react';
 import { streamInlineAi } from '../lib/aiStream';
 import { NOTION_SPRINGS } from '../lib/motion';
-import { Markdown } from '../components/Markdown';
 import { NotionAiAvatar } from '../components/NotionIcons';
 import { EDIT_ACTIONS, WRITE_ACTIONS, type AiAction } from './aiActions';
 import { markdownToInline } from './convert';
+
+// The markdown renderer (and its parser stack) loads only when an inline result is first shown.
+const Markdown = lazy(() => import('../components/Markdown').then((module) => ({ default: module.Markdown })));
 import type { NotionEditor } from './schema';
 
 export type AiTarget =
@@ -474,12 +476,14 @@ export const AiInlinePanel: React.FC<AiInlinePanelProps> = ({
 
       {/* Streaming / result / partial-error preview */}
       {(phase === 'streaming' || phase === 'result' || (phase === 'error' && Boolean(result.trim()))) && (
-        <div className="notion-ai-preview mb-2 rounded-2xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#262624] shadow-[0_6px_24px_rgba(15,15,15,0.08)] px-3.5 py-2.5 max-h-[34vh] overflow-y-auto">
+        <div className="notion-ai-preview mb-2 rounded-2xl border border-black/[0.08] dark:border-white/[0.09] bg-white dark:bg-[#262624] shadow-[0_6px_24px_rgba(15,15,15,0.08)] px-3.5 py-2.5 max-h-[calc(var(--viewport-height)*0.34)] overflow-y-auto">
           {result ? (
             inlineOnly ? (
               <p className="text-[15.5px] leading-[1.6] whitespace-pre-wrap">{result}</p>
             ) : (
-              <Markdown text={result} className="text-[15px]" />
+              <Suspense fallback={<div className="text-[15px] whitespace-pre-wrap">{result}</div>}>
+                <Markdown text={result} className="text-[15px]" />
+              </Suspense>
             )
           ) : (
             <span className="notion-shimmer-text text-[14px]">正在思考…</span>

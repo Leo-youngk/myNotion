@@ -13,6 +13,8 @@ interface FloatingDockProps {
   /** Receives the pill's on-screen rect so the AI card can zoom out of it. */
   onAskAi: (origin: RectLike) => void;
   onCompose: () => void;
+  /** Finger down on the AI pill: load the chat panel now so the click can mount it synchronously. */
+  onAskAiIntent?: () => void;
 }
 
 export function rectOf(el: Element): RectLike {
@@ -30,6 +32,7 @@ export const FloatingDock = memo(function FloatingDock({
   onSearch,
   onAskAi,
   onCompose,
+  onAskAiIntent,
 }: FloatingDockProps) {
   const isKeyboardOpen = useKeyboardOpen();
 
@@ -58,6 +61,7 @@ export const FloatingDock = memo(function FloatingDock({
           <NotionGlassButton
             variant="dock"
             onClick={(e) => onAskAi(rectOf(e.currentTarget))}
+            onPointerDown={onAskAiIntent}
             aria-label="万事问 AI"
             className="notion-glass-clear pointer-events-auto flex-1 h-12 rounded-full pl-2 pr-4 flex items-center gap-2.5 text-left min-w-0"
           >

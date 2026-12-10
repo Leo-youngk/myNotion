@@ -9,7 +9,7 @@ import type {
 import type { WorkspaceStore } from '../db/store';
 import { fetchReadableWebPage } from './fetch';
 import { ExaSearchProvider, WEB_SEARCH_PROVIDERS_CATALOG } from './providers';
-import { assertSafePublicUrl, canonicalizeUrl, extractDomain, sanitizeSearchQuery } from './safety';
+import { assertSafePublicUrl, canonicalizeUrl, extractDomain, isFetchAuthorized, sanitizeSearchQuery } from './safety';
 import type {
   SearchProvider,
   WebFetchRequest,
@@ -29,6 +29,9 @@ const DEFAULT_CONFIG: WebSearchConfigRecord = {
 };
 
 const SEARCH_CACHE_TTL_MS = 5 * 60_000;
+/** Exa /contents is billed per page; used only when a direct fetch fails or returns an empty shell. */
+const EXA_CONTENTS_COST_USD = 0.001;
+const MAX_TRACKED_RUNS = 64;
 const FETCH_CACHE_TTL_MS = 10 * 60_000;
 const MAX_CACHE_ENTRIES = 64;
 
@@ -61,13 +64,19 @@ export class WebSearchService {
   private readonly providers = new Map<string, SearchProvider>();
   private readonly searchCache = new Map<string, { expiresAt: number; value: WebSearchResponse }>();
   private readonly fetchCache = new Map<string, { expiresAt: number; value: WebFetchResult }>();
+  /** Canonical result URLs of web_search per run, the sources web_fetch may open (see isFetchAuthorized). */
+  private readonly runSources = new Map<string, Set<string>>();
+  private readonly hostGuard?: (hostname: string) => Promise<void>;
+  private readonly fetchImpl?: typeof fetch;
 
   constructor(
     private readonly store: WorkspaceStore,
     private readonly secret: () => string | undefined = () => undefined,
     private readonly env: () => Record<string, string | undefined> = () => (typeof process !== 'undefined' ? process.env : {}),
-    options: { customProvider?: SearchProvider; fetchImpl?: typeof fetch } = {},
+    options: { customProvider?: SearchProvider; fetchImpl?: typeof fetch; hostGuard?: (hostname: string) => Promise<void> } = {},
   ) {
+    this.hostGuard = options.hostGuard;
+    this.fetchImpl = options.fetchImpl;
     this.providers.set('exa', new ExaSearchProvider(options.fetchImpl));
     if (options.customProvider) {
       this.providers.set(options.customProvider.id, options.customProvider);
@@ -294,6 +303,30 @@ export class WebSearchService {
     return { ...res, provider: providerId };
   }
 
+  /** Records which URLs a run's web_search returned; web_fetch may open them in that run (and its continuations). */
+  rememberSources(runKey: string, urls: readonly string[]): void {
+    const known = this.runSources.get(runKey) ?? new Set<string>();
+    for (const url of urls.slice(0, 50)) known.add(canonicalizeUrl(url));
+    this.runSources.delete(runKey);
+    this.runSources.set(runKey, known);
+    while (this.runSources.size > MAX_TRACKED_RUNS) {
+      const oldest = this.runSources.keys().next().value;
+      if (oldest === undefined) break;
+      this.runSources.delete(oldest);
+    }
+  }
+
+  /** Whether web_fetch may open `url` for a run: see isFetchAuthorized. */
+  canFetch(url: string, userText: string, runKeys: readonly (string | undefined)[]): boolean {
+    const known = new Set<string>();
+    for (const key of runKeys) if (key) for (const item of this.runSources.get(key) ?? []) known.add(item);
+    return isFetchAuthorized(url, userText, known);
+  }
+
+  private withinBudget(): boolean {
+    try { this.assertWithinBudget(); return true; } catch { return false; }
+  }
+
   private assertWithinBudget(): void {
     const cfg = this.getConfig();
     const usage = this.getRolledUsage();
@@ -398,34 +431,36 @@ export class WebSearchService {
       }
     }
 
+    // Exa /contents is the paid fallback when a direct fetch is blocked (anti-bot) or returns an empty JS shell.
+    // It counts against the same budget as searches.
+    let paidCost = 0;
+    const viaExa = async (): Promise<WebFetchResult | null> => {
+      const cfg = this.getConfig();
+      const exa = this.providers.get(cfg.provider);
+      const apiKey = this.resolveApiKey(cfg.provider).apiKey;
+      if (!exa?.fetchPage || !apiKey || !this.withinBudget()) return null;
+      const fetched = await exa.fetchPage({ ...request, url: safeUrl, maxChars }, apiKey).catch(() => null);
+      paidCost += EXA_CONTENTS_COST_USD;
+      return fetched;
+    };
+
     let result: WebFetchResult | null = null;
     try {
-      result = await fetchReadableWebPage({ ...request, url: safeUrl, maxChars }, fetchImpl);
+      result = await fetchReadableWebPage({ ...request, url: safeUrl, maxChars }, fetchImpl ?? this.fetchImpl, this.hostGuard);
     } catch (directError) {
-      // Fallback to Exa /contents when direct fetch is blocked by anti-bot or JS shell and Exa is configured
-      const cfg = this.getConfig();
-      const exa = this.providers.get(cfg.provider);
-      const apiKey = this.resolveApiKey(cfg.provider).apiKey;
-      if (exa?.fetchPage && apiKey) {
-        result = await exa.fetchPage({ ...request, url: safeUrl, maxChars }, apiKey).catch(() => null);
-      }
-      if (!result) throw directError;
-    }
-
-    // If HTML fetch returned almost no readable body (e.g. SPA), try Exa /contents fallback
-    if (result.content.length < 180) {
-      const cfg = this.getConfig();
-      const exa = this.providers.get(cfg.provider);
-      const apiKey = this.resolveApiKey(cfg.provider).apiKey;
-      if (exa?.fetchPage && apiKey) {
-        const enriched = await exa.fetchPage({ ...request, url: safeUrl, maxChars }, apiKey).catch(() => null);
-        if (enriched && enriched.content.length > result.content.length) {
-          result = enriched;
-        }
+      result = await viaExa();
+      if (!result) {
+        if (paidCost) this.recordUsage('fetch', paidCost);
+        throw directError;
       }
     }
 
-    this.recordUsage('fetch', 0);
+    if (result.content.length < 180 && result.citation.provider !== 'exa') {
+      const enriched = await viaExa();
+      if (enriched && enriched.content.length > result.content.length) result = enriched;
+    }
+
+    this.recordUsage('fetch', paidCost);
     if (this.fetchCache.size >= MAX_CACHE_ENTRIES) {
       const oldest = this.fetchCache.keys().next().value;
       if (oldest) this.fetchCache.delete(oldest);

@@ -1,40 +1,20 @@
+import { parse, type DefaultTreeAdapterTypes } from 'parse5';
 import { assertSafePublicUrl, extractDomain, safeFetchWithRedirects } from './safety';
 import type { WebFetchRequest, WebFetchResult } from './types';
 
 const MAX_RESPONSE_BYTES = 1_500_000;
 const DEFAULT_MAX_CHARS = 18_000;
 
-const HTML_ENTITIES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  nbsp: ' ',
-  mdash: '—',
-  ndash: '–',
-  hellip: '…',
-  copy: '©',
-  middot: '·',
-};
+type HtmlNode = DefaultTreeAdapterTypes.ChildNode | DefaultTreeAdapterTypes.Document;
+type HtmlElement = DefaultTreeAdapterTypes.Element;
 
-function decodeHtmlEntities(text: string): string {
-  return text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (match, code: string) => {
-    if (code.startsWith('#x') || code.startsWith('#X')) {
-      const cp = parseInt(code.slice(2), 16);
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
-    }
-    if (code.startsWith('#')) {
-      const cp = parseInt(code.slice(1), 10);
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
-    }
-    return HTML_ENTITIES[code.toLowerCase()] ?? match;
-  });
-}
+/** Subtrees that are never page content. */
+const SKIPPED_TAGS = new Set(['script', 'style', 'noscript', 'svg', 'iframe', 'canvas', 'template', 'nav', 'footer', 'aside', 'form', 'head']);
+const LINE_TAGS = new Set(['p', 'div', 'section', 'br', 'tr', 'blockquote', 'pre', 'hr', 'ul', 'ol', 'table', 'article', 'main', 'header', 'figure', 'dl', 'dt', 'dd']);
 
 function normalizeDateCandidate(raw?: string): string | undefined {
   if (!raw) return undefined;
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().slice(0, 64);
   if (!trimmed) return undefined;
   const isoMatch = trimmed.match(/\b(\d{4}-\d{2}-\d{2})(?:[T\s]\d{2}:\d{2})?/);
   if (isoMatch) return isoMatch[1];
@@ -45,37 +25,93 @@ function normalizeDateCandidate(raw?: string): string | undefined {
   return undefined;
 }
 
-function extractMetaContent(html: string, names: readonly string[]): string | undefined {
-  const metaTagRegex = /<meta\b[^>]*>/gi;
-  const targetSet = new Set(names.map((n) => n.toLowerCase()));
-  for (const match of html.matchAll(metaTagRegex)) {
-    const tag = match[0];
-    const nameMatch = tag.match(/\b(?:name|property|itemprop)\s*=\s*["']([^"']+)["']/i);
-    if (!nameMatch || !targetSet.has(nameMatch[1].toLowerCase())) continue;
-    const contentMatch = tag.match(/\bcontent\s*=\s*["']([^"']+)["']/i);
-    if (contentMatch?.[1]) return decodeHtmlEntities(contentMatch[1].trim());
+const isElement = (node: HtmlNode): node is HtmlElement => 'tagName' in node;
+const attr = (node: HtmlElement, name: string) => node.attrs.find((item) => item.name === name)?.value;
+const childrenOf = (node: HtmlNode): HtmlNode[] =>
+  isElement(node) && node.tagName === 'template' ? [] : 'childNodes' in node ? node.childNodes : [];
+
+/** Plain text of a subtree (iterative: an adversarial page can nest elements hundreds of thousands deep). */
+function textOf(root: HtmlNode, limit = 20_000): string {
+  let out = '';
+  const stack: HtmlNode[] = [root];
+  while (stack.length && out.length < limit) {
+    const node = stack.pop()!;
+    if (node.nodeName === '#text' && 'value' in node) out += node.value;
+    else stack.push(...childrenOf(node).slice().reverse());
   }
-  return undefined;
+  return out.slice(0, limit);
 }
 
-function extractJsonLdDates(html: string): { publishedDate?: string; updatedDate?: string } {
-  let publishedDate: string | undefined;
-  let updatedDate: string | undefined;
-  const scriptRegex = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  for (const match of html.matchAll(scriptRegex)) {
-    const raw = match[1]?.trim();
-    if (!raw) continue;
-    if (!publishedDate) {
-      const m = raw.match(/"datePublished"\s*:\s*"([^"]+)"/);
-      if (m?.[1]) publishedDate = normalizeDateCandidate(m[1]);
+/**
+ * Readable text of a subtree as light Markdown (headings, list items, table cells, line breaks).
+ * One iterative pass, linear in the size of the tree.
+ */
+function renderReadable(root: HtmlNode): string {
+  const parts: string[] = [];
+  const stack: Array<HtmlNode | string> = [root];
+  while (stack.length) {
+    const item = stack.pop()!;
+    if (typeof item === 'string') { parts.push(item); continue; }
+    if (item.nodeName === '#text' && 'value' in item) { parts.push(item.value); continue; }
+    if (item.nodeName === '#comment') continue;
+    if (isElement(item)) {
+      const tag = item.tagName;
+      if (SKIPPED_TAGS.has(tag)) { parts.push('\n'); continue; }
+      if (/^h[1-6]$/.test(tag)) {
+        parts.push('\n\n## ' + textOf(item, 600).replace(/\s+/g, ' ').trim() + '\n');
+        continue;
+      }
+      const children = childrenOf(item);
+      if (tag === 'li') parts.push('\n- ');
+      else if (tag === 'td' || tag === 'th') parts.push(' | ');
+      else if (LINE_TAGS.has(tag)) { parts.push('\n'); stack.push('\n'); }
+      for (let index = children.length - 1; index >= 0; index--) stack.push(children[index]);
+      continue;
     }
-    if (!updatedDate) {
-      const m = raw.match(/"dateModified"\s*:\s*"([^"]+)"/);
-      if (m?.[1]) updatedDate = normalizeDateCandidate(m[1]);
-    }
-    if (publishedDate && updatedDate) break;
+    for (const child of childrenOf(item).slice().reverse()) stack.push(child);
   }
-  return { publishedDate, updatedDate };
+  return parts.join('');
+}
+
+/** Head metadata and the main content candidates, collected in one iterative walk. */
+function scanDocument(document: DefaultTreeAdapterTypes.Document) {
+  const meta = new Map<string, string>();
+  let title = '';
+  let timeDate: string | undefined;
+  let article: HtmlElement | undefined;
+  let main: HtmlElement | undefined;
+  let body: HtmlElement | undefined;
+  const jsonLd: string[] = [];
+  const stack: HtmlNode[] = [document];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (isElement(node)) {
+      const tag = node.tagName;
+      if (tag === 'meta') {
+        const key = (attr(node, 'name') || attr(node, 'property') || attr(node, 'itemprop') || '').toLowerCase();
+        const content = attr(node, 'content');
+        if (key && content && !meta.has(key)) meta.set(key, content.trim());
+      } else if (tag === 'title' && !title) title = textOf(node, 1000);
+      else if (tag === 'time' && !timeDate) timeDate = attr(node, 'datetime');
+      else if (tag === 'script' && /application\/ld\+json/i.test(attr(node, 'type') || '') && jsonLd.length < 8) jsonLd.push(textOf(node, 50_000));
+      else if (tag === 'article' && !article) article = node;
+      else if (tag === 'main' && !main) main = node;
+      else if (tag === 'body' && !body) body = node;
+      if (tag === 'script' || tag === 'style' || tag === 'template') continue;
+    }
+    const children = childrenOf(node);
+    for (let index = children.length - 1; index >= 0; index--) stack.push(children[index]);
+  }
+  return { meta, title, timeDate, article, main, body, jsonLd };
+}
+
+function jsonLdDate(blocks: readonly string[], key: 'datePublished' | 'dateModified'): string | undefined {
+  const pattern = new RegExp(`"${key}"\\s*:\\s*"([^"]{1,64})"`);
+  for (const raw of blocks) {
+    const found = normalizeDateCandidate(raw.match(pattern)?.[1]);
+    if (found) return found;
+  }
+  return undefined;
 }
 
 export function extractReadableFromHtml(html: string, fallbackUrl: string): {
@@ -84,45 +120,24 @@ export function extractReadableFromHtml(html: string, fallbackUrl: string): {
   publishedDate?: string;
   updatedDate?: string;
 } {
-  const ogTitle = extractMetaContent(html, ['og:title', 'twitter:title']);
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = (ogTitle || (titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/\s+/g, ' ').trim()) : '') || extractDomain(fallbackUrl) || fallbackUrl).slice(0, 240);
+  // parse5 is a spec-compliant tokenizer: linear on any input, including unclosed tags and comments
+  // (the previous regex chain took over a minute on a 1.5 MB page of unclosed <nav> tags).
+  const document = parse(html);
+  const scan = scanDocument(document);
+  const metaOf = (...keys: string[]) => keys.map((key) => scan.meta.get(key)).find(Boolean);
+  const title = (metaOf('og:title', 'twitter:title') || scan.title.replace(/\s+/g, ' ').trim() || extractDomain(fallbackUrl) || fallbackUrl).slice(0, 240);
+  const publishedDate = jsonLdDate(scan.jsonLd, 'datePublished')
+    || normalizeDateCandidate(metaOf('article:published_time', 'og:published_time', 'pubdate', 'publishdate', 'date', 'dc.date.issued'))
+    || normalizeDateCandidate(scan.timeDate);
+  const updatedDate = jsonLdDate(scan.jsonLd, 'dateModified')
+    || normalizeDateCandidate(metaOf('article:modified_time', 'og:updated_time', 'last-modified', 'modified'));
 
-  const jsonLd = extractJsonLdDates(html);
-  const publishedDate =
-    jsonLd.publishedDate ||
-    normalizeDateCandidate(extractMetaContent(html, ['article:published_time', 'og:published_time', 'pubdate', 'publishdate', 'date', 'dc.date.issued'])) ||
-    normalizeDateCandidate(html.match(/<time\b[^>]*datetime\s*=\s*["']([^"']+)["']/i)?.[1]);
-
-  const updatedDate =
-    jsonLd.updatedDate ||
-    normalizeDateCandidate(extractMetaContent(html, ['article:modified_time', 'og:updated_time', 'last-modified', 'modified']));
-
-  // Prefer <article> or <main> if it has substantial content
-  let body = html;
-  const articleMatch = html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
-  const mainMatch = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
-  const candidate = articleMatch?.[1] || mainMatch?.[1];
-  if (candidate && candidate.length > 400) {
-    body = candidate;
-  } else {
-    const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-    if (bodyMatch?.[1]) body = bodyMatch[1];
-  }
-
-  // Strip non-content sections
-  let text = body
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|svg|iframe|canvas|template|nav|footer|aside|form)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
-    .replace(/<(h[1-6])\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, _tag, inner: string) => `\n\n## ${inner}\n`)
-    .replace(/<li\b[^>]*>/gi, '\n- ')
-    .replace(/<(?:p|div|section|br|tr|blockquote|pre|hr)\b[^>]*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|section|tr|blockquote|pre|ul|ol|table)>/gi, '\n')
-    .replace(/<(?:td|th)\b[^>]*>/gi, ' | ')
-    .replace(/<[^>]+>/g, '');
-
-  text = decodeHtmlEntities(text)
+  // Prefer <article> or <main> when it carries substantial text.
+  const candidate = scan.article || scan.main;
+  const root = candidate && textOf(candidate, 401).trim().length > 400 ? candidate : scan.body || document;
+  const text = renderReadable(root)
     .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n[ \t]+/g, '\n')
     .replace(/[ \t]{2,}/g, ' ')
@@ -168,6 +183,7 @@ async function readResponseTextBounded(response: Response, maxBytes: number): Pr
 export async function fetchReadableWebPage(
   request: WebFetchRequest,
   fetchImpl?: typeof fetch,
+  hostGuard?: (hostname: string) => Promise<void>,
 ): Promise<WebFetchResult> {
   const startedAt = Date.now();
   const normalizedUrl = assertSafePublicUrl(request.url).toString();
@@ -178,6 +194,7 @@ export async function fetchReadableWebPage(
     timeoutMs: 12_000,
     maxRedirects: 5,
     fetchImpl,
+    hostGuard,
   });
 
   if (!response.ok) {

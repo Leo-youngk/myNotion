@@ -81,7 +81,13 @@ export class PwaUpdateController {
       this.requested = true;
       if (this.changed) { this.reloadOnce(); return; }
       const waiting = this.registration?.waiting;
-      if (!waiting) throw new Error('新版尚未准备好，请稍后重试');
+      if (!waiting) {
+        // Still downloading: retry later. Otherwise the new worker already activated without this page
+        // seeing `controllerchange` (suspended PWA, another client), so a reload is the update.
+        if (this.registration?.installing) throw new Error('新版尚未准备好，请稍后重试');
+        this.reloadOnce();
+        return;
+      }
       this.activationTimer = setTimeout(() => {
         this.requested = false;
         this.publish({ busy: false, error: '更新未完成，请重试' });

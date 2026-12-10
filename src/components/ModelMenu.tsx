@@ -6,6 +6,7 @@ import { EFFORT_DESCRIPTIONS, EFFORT_LABELS, reasoningProfile } from '../lib/mod
 import { modelDisplayLabel, providerDisplayName } from '../lib/providerDisplay';
 import { ModelIcon } from './ModelIcon';
 import { ModelPickerList } from './ModelPickerList';
+import { readVisualViewport, subscribeVisualViewport } from '../lib/viewport';
 
 const RECENTS_KEY = 'mynotion:recent-models';
 function readRecents(): string[] {
@@ -35,29 +36,28 @@ export function ModelMenu({ anchor, providers, value, effort, onModel, onEffort,
     const focusWas = document.activeElement instanceof HTMLElement ? document.activeElement : anchor;
     const place = () => {
       const rect = anchor?.getBoundingClientRect();
-      const top = window.visualViewport?.offsetTop ?? 0;
-      const anchorTop = rect?.top ?? (top + (window.visualViewport?.height ?? window.innerHeight) - 80);
-      setPosition({ right: Math.max(12, window.innerWidth - (rect?.right ?? window.innerWidth - 12)), bottom: Math.max(12, window.innerHeight - anchorTop + 10), maxHeight: Math.max(120, Math.min(560, anchorTop - top - 24)) });
+      const vv = readVisualViewport();
+      const anchorTop = rect?.top ?? (vv.top + vv.height - 80);
+      setPosition({ right: Math.max(12, vv.layoutWidth - (rect?.right ?? vv.layoutWidth - 12)), bottom: Math.max(12, vv.layoutHeight - anchorTop + 10), maxHeight: Math.max(120, Math.min(560, anchorTop - vv.top - 24)) });
     };
     place();
     const outside = (event: PointerEvent) => { if (event.target instanceof Node && !menu.current?.contains(event.target) && !anchor?.contains(event.target)) close.current(); };
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close.current(); } };
     window.addEventListener('pointerdown', outside);
     window.addEventListener('keydown', escape, true);
-    window.addEventListener('resize', place);
-    window.visualViewport?.addEventListener('resize', place);
-    window.visualViewport?.addEventListener('scroll', place);
+    const stopFollowingViewport = subscribeVisualViewport(place);
     // Leave an active composer focused so opening the menu does not dismiss its keyboard.
     if (focusWas?.tagName !== 'TEXTAREA' && focusWas?.tagName !== 'INPUT') menu.current?.focus({ preventScroll: true });
     return () => {
       const restore = menu.current?.contains(document.activeElement);
-      window.removeEventListener('pointerdown', outside); window.removeEventListener('keydown', escape, true); window.removeEventListener('resize', place);
-      window.visualViewport?.removeEventListener('resize', place); window.visualViewport?.removeEventListener('scroll', place);
+      window.removeEventListener('pointerdown', outside); window.removeEventListener('keydown', escape, true);
+      stopFollowingViewport();
       if (restore && focusWas?.isConnected) focusWas.focus({ preventScroll: true });
     };
   }, [anchor]);
   return createPortal(
     <div ref={menu} role="dialog" aria-label="模型与思考强度" tabIndex={-1} data-model-menu
+      data-layout-fixed="popover anchored to the composer; placed from the visual viewport via viewport.ts"
       onMouseDown={(event) => { if (event.target instanceof Element && !event.target.closest('input, textarea, select')) event.preventDefault(); }}
       style={{ ...position, width: 'min(360px, calc(100vw - 24px))' }}
       className="notion-model-menu fixed z-[120] flex flex-col rounded-[24px] border border-black/[0.10] dark:border-white/[0.12] bg-white/95 dark:bg-[#252524]/95 backdrop-blur-xl shadow-[0_10px_45px_rgba(0,0,0,0.14)] outline-none overflow-hidden">

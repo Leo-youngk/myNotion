@@ -10,6 +10,7 @@ import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type {
   AiAvatarId,
+  AttachmentRecord,
   ReasoningEffort,
   BlockOperation,
   BootstrapPayload,
@@ -26,6 +27,7 @@ import { isAiAvatarId } from '../src/lib/aiAvatar';
 import { buildImportPreview } from '../src/lib/workspaceLogic';
 import { PageUnavailableError, RevisionConflictError, WorkspacePersistenceError, type WorkspaceStore } from './db/store';
 import type { WorkspaceDatabase } from './db/seed';
+import { createSeedDatabase } from './db/seed';
 import { RevisionBoundResponseCache, buildInlineCacheKey } from './ai/responseCache';
 import { stableHash } from './ai/contextLedger';
 import { enrichUsageWithCost, computeCostBreakdown, estimateTokens } from './ai/telemetry';
@@ -55,6 +57,8 @@ export interface BlobStorage {
 }
 
 export interface AppDeps {
+  /** Capture a cloud recovery checkpoint immediately before replacing live data. */
+  beforeBackupRestore?: () => Promise<void>;
   store: WorkspaceStore;
   orchestrator: AgentOrchestrator;
   blobs: BlobStorage;
@@ -141,8 +145,34 @@ function mergeReceipts(msgReceipts: ToolReceipt[] | undefined, runReceipts: Tool
   return order.map((id) => byOp.get(id)!);
 }
 
-function sessionToken(code: string): string {
+/** The pre-v2 cookie: an HMAC of the access code, the same on every device. Only accepted during the transition. */
+function legacySessionToken(code: string): string {
   return crypto.createHmac('sha256', code).update('mynotion-session-v1').digest('hex');
+}
+
+// High enough that the owner mistyping never locks themselves out; with rotating addresses an attacker still gets
+// at most ~2,900 guesses a day, which a long access code makes useless.
+const LOGIN_FAILURE_LIMIT = 30;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+
+/**
+ * If-None-Match uses weak comparison (RFC 9110 §13.1.2). Cloudflare turns a strong ETag into `W/"…"` whenever it
+ * compresses the response, so clients send the weak form back; an exact string comparison never matched in production.
+ */
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const opaque = etag.replace(/^W\//, '');
+  return header.split(',').some((candidate) => {
+    const value = candidate.trim();
+    return value === '*' || value.replace(/^W\//, '') === opaque;
+  });
+}
+
+function isLoopbackOrAllowedHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost')) return true;
+  const allowed = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.MYNOTION_ALLOWED_HOSTS;
+  return Boolean(allowed && allowed.split(',').map((item) => item.trim().toLowerCase()).includes(host));
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -152,6 +182,10 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 function clientIp(c: Context): string {
+  // On Node the forwarding headers are client-controlled (a random cf-connecting-ip per request would get
+  // unlimited login attempts); trust them only behind a proxy that sets them. Workers set cf-connecting-ip.
+  const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket;
+  if (socket && process.env.MYNOTION_TRUST_PROXY !== '1') return socket.remoteAddress || 'local';
   return c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
 }
 
@@ -171,6 +205,7 @@ function sseHeaders(): HeadersInit {
 export function createApiApp(deps: AppDeps): Hono {
   const { store, orchestrator, blobs, providers, attachments } = deps;
   const app = new Hono();
+  let restoringBackup = false;
   const loginAttempts = new Map<string, number[]>();
   const providerTestTimestamps = new Map<string, number[]>();
   const confirmingOps = new Set<string>();
@@ -232,8 +267,9 @@ export function createApiApp(deps: AppDeps): Hono {
   app.use('/api/*', async (c, next) => {
     const started = performance.now();
     c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-MyNotion-Release', '2.5.0');
-    c.header('X-MyNotion-Backend', '20261204.4');
+    c.header('X-MyNotion-Backend', '20261208.3');
     const origin = c.req.header('Origin');
     if (origin && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && !isSameOriginRequest(c, origin)) {
       return c.json({ error: '请求来源无效' }, 403);
@@ -241,6 +277,9 @@ export function createApiApp(deps: AppDeps): Hono {
     if (c.req.path !== '/api/health' && deps.requireAuthentication && !deps.accessCode()) {
       return c.json({ error: '工作区尚未配置访问认证', authRequired: true }, 503);
     }
+    // Without an access code (local Node use) only loopback hosts may call the API, so a DNS-rebinding page
+    // cannot read or change the workspace through the user's browser.
+    if (!deps.accessCode() && !isLoopbackOrAllowedHost(new URL(c.req.url).hostname)) return c.json({ error: '仅允许本机访问；请设置 ACCESS_CODE 后再从其他地址访问' }, 403);
     await next();
     c.header('Server-Timing', `app;dur=${Math.max(0, performance.now() - started).toFixed(1)}`);
   });
@@ -254,34 +293,66 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/health', (c) => c.json({ ok: true, status: 'healthy' }));
 
   // ---- Auth ----
+  // Each login gets a random session token (stored hashed, revocable, tied to the current access code).
+  const codeFingerprint = (code: string) => crypto.createHmac('sha256', code).update('mynotion-code-fingerprint-v1').digest('hex').slice(0, 32);
+  const issueSession = (c: Context, code: string, label: string) => {
+    const secure = isHttpsRequest(c);
+    const secureProxyPreview = secure && new URL(c.req.url).protocol === 'http:' && Boolean(c.req.header('X-Forwarded-Host'));
+    setCookie(c, SESSION_COOKIE, store.createSession(codeFingerprint(code), label), {
+      httpOnly: true,
+      secure,
+      sameSite: secureProxyPreview ? 'None' : 'Lax',
+      path: '/',
+      maxAge: 60 * 60 * 24 * 365,
+    });
+  };
+  /** True when the request carries a valid session; an accepted pre-v2 cookie is exchanged for a random session. */
+  const authenticated = (c: Context, code: string): boolean => {
+    const cookie = getCookie(c, SESSION_COOKIE) || '';
+    if (store.useSession(cookie, codeFingerprint(code))) return true;
+    if (cookie && safeEqual(cookie, legacySessionToken(code)) && store.acceptsLegacySession()) {
+      issueSession(c, code, 'upgraded');
+      return true;
+    }
+    return false;
+  };
+
   app.get('/api/auth/status', (c) => {
     const code = deps.accessCode();
-    const cookie = getCookie(c, SESSION_COOKIE) || '';
-    return c.json({ required: Boolean(code), authenticated: !code || safeEqual(cookie, sessionToken(code)) });
+    return c.json({ required: Boolean(code), authenticated: !code || authenticated(c, code) });
   });
 
   app.post('/api/auth/login', async (c) => {
     const code = deps.accessCode();
     if (!code) return c.json({ ok: true });
+    // Two limits: per address, and one for the whole workspace that survives restarts (addresses are cheap to rotate).
+    const now = Date.now();
+    const guard = store.loginGuard();
+    if (guard.lockedUntil > now) return c.json({ error: `尝试次数过多，请 ${Math.ceil((guard.lockedUntil - now) / 60_000)} 分钟后再试` }, 429);
     if (rateLimited(loginAttempts, clientIp(c), 8)) {
       return c.json({ error: '尝试次数过多，请一分钟后再试' }, 429);
     }
     const body = (await c.req.json().catch(() => ({}))) as { code?: string };
     if (typeof body.code !== 'string' || !safeEqual(body.code.trim(), code)) {
+      const failures = now - guard.since > LOGIN_WINDOW_MS ? 1 : guard.failures + 1;
+      store.setLoginGuard({ failures, since: failures === 1 ? now : guard.since, lockedUntil: failures >= LOGIN_FAILURE_LIMIT ? now + LOGIN_WINDOW_MS : 0 });
       return c.json({ error: '访问码不正确' }, 401);
     }
-    const secure = isHttpsRequest(c);
-    setCookie(c, SESSION_COOKIE, sessionToken(code), {
-      httpOnly: true,
-      secure,
-      sameSite: secure ? 'None' : 'Lax',
-      path: '/',
-      maxAge: 60 * 60 * 24 * 365,
-    });
+    if (guard.failures) store.setLoginGuard({ failures: 0, since: 0, lockedUntil: 0 });
+    issueSession(c, code, (c.req.header('User-Agent') || 'device').slice(0, 120));
     return c.json({ ok: true });
   });
 
   app.post('/api/auth/logout', (c) => {
+    store.revokeSession(getCookie(c, SESSION_COOKIE) || '');
+    deleteCookie(c, SESSION_COOKIE, { path: '/' });
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout-all', (c) => {
+    const code = deps.accessCode();
+    if (code && !authenticated(c, code)) return c.json({ error: '需要访问码', authRequired: true }, 401);
+    store.revokeAllSessions();
     deleteCookie(c, SESSION_COOKIE, { path: '/' });
     return c.json({ ok: true });
   });
@@ -289,10 +360,14 @@ export function createApiApp(deps: AppDeps): Hono {
   app.use('/api/*', async (c, next) => {
     const code = deps.accessCode();
     if (!code || c.req.path === '/api/health' || c.req.path.startsWith('/api/auth/')) return next();
-    const cookie = getCookie(c, SESSION_COOKIE) || '';
-    if (!safeEqual(cookie, sessionToken(code))) {
+    if (!authenticated(c, code)) {
       return c.json({ error: '需要访问码', authRequired: true }, 401);
     }
+    return next();
+  });
+
+  app.use('/api/*', async (c, next) => {
+    if (restoringBackup && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) return c.json({ error: '正在恢复云端备份，请稍后重试' }, 409);
     return next();
   });
 
@@ -300,8 +375,8 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/bootstrap', (c) => {
     const overrides = providers.read();
     const metadata = getProvidersMetadata(overrides);
-    const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'projects', 'rulePresets', 'outputStyles', 'theme', 'globalRules', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault', 'webSearchConfig', 'webSearchUsage')
-      + ':' + store.eventsSince(0).cursor + ':' + JSON.stringify(metadata);
+    const version = store.cacheVersion('pages', 'threads', 'recent', 'agents', 'projects', 'rulePresets', 'outputStyles', 'theme', 'globalRules', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'providerVault')
+      + ':' + store.eventCursor() + ':' + JSON.stringify(metadata);
     return cachedJson(c, 'bootstrap', version, (): BootstrapPayload => ({
       user: { initial: 'L', name: '个人工作区' },
       theme: store.getTheme(),
@@ -319,7 +394,8 @@ export function createApiApp(deps: AppDeps): Hono {
       defaultModelRef: pickEffectiveModelRef(store.getDefaultModelRef(), overrides),
       fastModelRef: store.getFastModelRef(),
       aiAvatar: store.getAiAvatar(),
-      eventCursor: store.eventsSince(0).cursor,
+      eventCursor: store.eventCursor(),
+      workspaceEpoch: store.workspaceEpoch(),
     }));
   });
 
@@ -360,13 +436,15 @@ export function createApiApp(deps: AppDeps): Hono {
   app.get('/api/pages/:id', (c) => {
     const page = store.getPageMeta(c.req.param('id'));
     if (!page) return c.json({ error: '页面不存在' }, 404);
-    const version = store.cacheVersion('pages', 'blocks');
-    const etag = `"page-${page.id}-r${page.revision}-v${version}-${supportsSymbolIcons(c) ? 'symbol-v1' : 'legacy'}"`;
+    // The validator is a digest of the response itself, so it survives restarts and can never vouch for
+    // stale children or backlinks (in-memory counters did both).
+    const body = jsonCache.get('page:' + page.id, store.cacheVersion('pages', 'blocks'), () => JSON.stringify(store.getPage(page.id)));
+    const etag = `"page-${crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27)}-${supportsSymbolIcons(c) ? 'symbol-v1' : 'legacy'}"`;
     c.header('ETag', etag);
-    if (c.req.header('If-None-Match') === etag) {
+    if (etagMatches(c.req.header('If-None-Match'), etag)) {
       return c.body(null, 304);
     }
-    return cachedJson(c, 'page:' + page.id, version, () => store.getPage(page.id));
+    return c.body(body, 200, { 'Content-Type': 'application/json; charset=UTF-8' });
   });
 
   app.post('/api/pages', async (c) => {
@@ -697,6 +775,33 @@ export function createApiApp(deps: AppDeps): Hono {
     }
   });
 
+  app.post('/api/projects/:id/knowledge', async (c) => {
+    try {
+      const { opId } = await c.req.json<{ opId?: unknown }>();
+      if (typeof opId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(opId)) return c.json({ error: '新建参考笔记参数无效' }, 400);
+      const { page } = store.createProjectKnowledgePage(c.req.param('id'), { title: '', opId: `project-note:${c.req.param('id')}:${opId}` });
+      return c.json(page, 201);
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '新建参考笔记失败') }, 400);
+    }
+  });
+
+  app.put('/api/projects/:id/knowledge', async (c) => {
+    try {
+      const body = await c.req.json<{ pageId?: unknown; selected?: unknown }>();
+      if (!body || typeof body.pageId !== 'string' || !body.pageId || typeof body.selected !== 'boolean') {
+        return c.json({ error: '参考笔记参数无效' }, 400);
+      }
+      const { pageId, selected } = body;
+      const project = store.atomic(() => store.setProjectKnowledgePage(c.req.param('id'), pageId, selected));
+      return c.json({ project });
+    } catch (err) {
+      if (err instanceof WorkspacePersistenceError) throw err;
+      return c.json({ error: errMessage(err, '更新参考笔记失败') }, 400);
+    }
+  });
+
   app.delete('/api/projects/:id', (c) => {
     try {
       store.deleteProject(c.req.param('id'));
@@ -704,27 +809,6 @@ export function createApiApp(deps: AppDeps): Hono {
     } catch (err) {
       if (err instanceof WorkspacePersistenceError) throw err;
       return c.json({ error: errMessage(err, '删除项目空间失败') }, 400);
-    }
-  });
-
-  app.post('/api/projects/:id/knowledge-pages', async (c) => {
-    try {
-      const body = (await c.req.json().catch(() => ({}))) as { title?: string; icon?: string | null; blocks?: import('../src/types/workspace').BlockInput[] };
-      const result = store.createProjectKnowledgePage(c.req.param('id'), {
-        title: typeof body.title === 'string' ? body.title : undefined,
-        icon: body.icon === null || typeof body.icon === 'string' ? body.icon : undefined,
-        blocks: Array.isArray(body.blocks) ? body.blocks : undefined,
-      });
-      return c.json({
-        page: result.page,
-        project: result.project,
-        projects: store.listProjects(),
-        pages: store.listActivePages(),
-      }, 201);
-    } catch (err) {
-      if (err instanceof WorkspacePersistenceError) throw err;
-      const msg = errMessage(err, '创建项目参考笔记失败');
-      return c.json({ error: msg }, msg.includes('不存在') ? 404 : 400);
     }
   });
 
@@ -770,7 +854,6 @@ export function createApiApp(deps: AppDeps): Hono {
 
   // ---- Agent runs (SSE) ----
   app.post('/api/ai/runs', async (c) => {
-    if (rateLimited(providerTestTimestamps, 'run:' + clientIp(c), 35)) return c.json({ error: '新任务发起过于频繁' }, 429);
     try {
       const body = await c.req.json<{
         requestId?: string; threadId?: string | null; prompt: string; modelRef?: string; agentId?: string;
@@ -779,6 +862,13 @@ export function createApiApp(deps: AppDeps): Hono {
         projectId?: string | null; styleId?: string | null; presetId?: string | null;
         webSearchMode?: WebSearchMode | null;
       }>();
+      // A retry of an accepted request must reach the requestId dedupe: rejecting it here (rate limit,
+      // compaction in progress) would make the client discard a run that is already executing.
+      const accepted = typeof body.requestId === 'string'
+        ? orchestrator.acceptedRequest({ requestId: body.requestId, threadId: body.threadId, prompt: body.prompt, regenerateOf: body.regenerateOf })
+        : undefined;
+      if (accepted) return c.json(accepted, 201);
+      if (rateLimited(providerTestTimestamps, 'run:' + clientIp(c), 35)) return c.json({ error: '新任务发起过于频繁' }, 429);
       if (body.reasoningEffort !== undefined && !isReasoningEffort(body.reasoningEffort)) return c.json({ error: '思考强度参数无效' }, 400);
       if (body.webSearchMode !== undefined && body.webSearchMode !== null && !isWebSearchMode(body.webSearchMode)) {
         return c.json({ error: '联网模式参数无效' }, 400);
@@ -1368,6 +1458,8 @@ export function createApiApp(deps: AppDeps): Hono {
   // ---- YouTube search & transcript import (used by YouTube-enabled agents like 深度解读) ----
   const youtube = deps.youtube ?? defaultYoutubeService;
 
+  app.get('/api/youtube/reader', (c) => c.json({ configured: youtube.isVideoReaderConfigured() }));
+
   app.get('/api/youtube/search', async (c) => {
     if (rateLimited(providerTestTimestamps, 'yt-search:' + clientIp(c), 30)) {
       return c.json({ error: 'YouTube 搜索过于频繁，请稍后再试' }, 429);
@@ -1382,7 +1474,9 @@ export function createApiApp(deps: AppDeps): Hono {
     } catch (error) {
       if (error instanceof YoutubeError) {
         const status = error.code === 'INVALID_INPUT' ? 400 : error.code === 'RATE_LIMITED' ? 429 : 502;
-        return c.json({ error: error.message }, status);
+        console.warn('youtube_error', JSON.stringify({ operation: 'search', code: error.code }));
+        if (error.retryAfterSeconds) c.header('Retry-After', String(error.retryAfterSeconds));
+        return c.json({ error: error.message, source: 'youtube', code: error.code, retryAfterSeconds: error.retryAfterSeconds }, status);
       }
       return c.json({ error: errMessage(error, 'YouTube 搜索失败') }, 502);
     }
@@ -1417,6 +1511,8 @@ export function createApiApp(deps: AppDeps): Hono {
         segmentCount: result.segments.length,
         elapsedMs: result.elapsedMs,
         cached: result.cached,
+        source: result.source ?? 'youtube_captions',
+        warning: result.warning,
       });
     } catch (error) {
       if (error instanceof WorkspacePersistenceError) throw error;
@@ -1424,12 +1520,14 @@ export function createApiApp(deps: AppDeps): Hono {
         const status =
           error.code === 'INVALID_INPUT'
             ? 400
-            : error.code === 'RATE_LIMITED'
+            : error.code === 'RATE_LIMITED' || error.code === 'READER_QUOTA'
               ? 429
               : error.code === 'UNAVAILABLE' || error.code === 'NO_CAPTIONS'
                 ? 422
                 : 502;
-        return c.json({ error: error.message }, status);
+        console.warn('youtube_error', JSON.stringify({ operation: 'transcript', code: error.code }));
+        if (error.retryAfterSeconds) c.header('Retry-After', String(error.retryAfterSeconds));
+        return c.json({ error: error.message, source: error.source, code: error.code, retryAfterSeconds: error.retryAfterSeconds }, status);
       }
       return c.json({ error: errMessage(error, '提取 YouTube 原文失败') }, 502);
     }
@@ -1455,15 +1553,69 @@ export function createApiApp(deps: AppDeps): Hono {
   });
 
   /** Full backup restore (the JSON produced by /api/export). Replaces the whole workspace. */
+  app.post('/api/restore-uploads', (c) => c.json({ id: store.backupUploads.start() }, 201));
+  app.post('/api/restore-uploads/:id/parts', async (c) => {
+    try {
+      const { parts } = await readJsonWithLimit<{ parts: import('../src/lib/backupStream').BackupPart[] }>(c, 2_000_000, '备份分块超过上传上限');
+      if (!Array.isArray(parts) || !parts.length || parts.length > 40 || parts.some((p) => typeof p.text !== 'string' || typeof p.final !== 'boolean')) throw new Error('备份分块参数无效');
+      store.atomic(() => { for (const p of parts) store.backupUploads.put(c.req.param('id'), p.n, p.part, p.field, p.text, p.final); });
+      return c.json({ ok: true });
+    } catch (error) {
+      if (error instanceof WorkspacePersistenceError) throw error;
+      return c.json({ error: errMessage(error, '备份分块上传失败') }, error instanceof PayloadTooLargeError ? 413 : 400);
+    }
+  });
+  app.delete('/api/restore-uploads/:id', (c) => { store.backupUploads.remove(c.req.param('id')); return c.json({ ok: true }); });
+  app.post('/api/restore-uploads/:id/commit', async (c) => {
+    const id = c.req.param('id');
+    const written: string[] = [];
+    let ownsRestoreLock = false;
+    try {
+      const { count } = await c.req.json<{ count: number }>();
+      if (restoringBackup) return c.json({ error: '正在恢复云端备份，请稍后重试' }, 409);
+      const completed = store.backupUploads.completed(id, count);
+      if (completed) return c.json({ ok: true, workspaceEpoch: completed, deduplicated: true });
+      if (store.listRuns().some((run) => run.state === 'running' || run.state === 'queued') || attachments.isBusy() || attachments.hasPending()) return c.json({ error: '请等待当前 AI 任务及附件解析完成后恢复备份' }, 409);
+      const source = store.backupUploads.source(id, count);
+      restoringBackup = true;
+      ownsRestoreLock = true;
+      await deps.beforeBackupRestore?.();
+      for (const { n, value: record } of store.backupUploads.records<AttachmentRecord>(id, 'attachments')) {
+        const original = store.getAttachment(record.id);
+        const blob = store.backupUploads.get<{ id: string; data: string }>(id, 'blobs', record.id);
+        const prepared = await attachments.prepareRestore({ data: { ...createSeedDatabase(), pages: [], blocks: [], attachments: [record] }, blobs: blob ? [blob] : [] });
+        const next = prepared.attachments[0];
+        if (next.storagePath !== original?.storagePath) written.push(next.storagePath);
+        store.backupUploads.replace(id, n, next);
+      }
+      store.atomic(() => {
+        store.replaceDatabaseFromBackup(source);
+        store.backupUploads.complete(id, count, store.workspaceEpoch());
+      });
+      written.length = 0; // Ownership of these originals has transferred to the committed cloud workspace.
+      await deps.scheduleWork();
+      return c.json({ ok: true, pages: store.listActivePages().length, workspaceEpoch: store.workspaceEpoch() });
+    } catch (error) {
+      await Promise.allSettled(written.map((path) => blobs.delete(path)));
+      if (error instanceof WorkspacePersistenceError) throw error;
+      return c.json({ error: errMessage(error, '恢复备份失败') }, 400);
+    } finally { if (ownsRestoreLock) restoringBackup = false; }
+  });
+
   app.post('/api/restore-backup', async (c) => {
+    let ownsRestoreLock = false;
     try {
       const body = await readJsonWithLimit<{ data?: WorkspaceDatabase; blobs?: { id: string; data: string }[] }>(
         c,
         35_000_000,
         '单次备份恢复上限为 35 MB',
       );
+      if (restoringBackup) return c.json({ error: '正在恢复云端备份，请稍后重试' }, 409);
       if (store.listRuns().some((run) => run.state === 'running' || run.state === 'queued')) return c.json({ error: '请在当前 AI 任务完成后恢复工作区备份' }, 409);
       if (attachments.isBusy() || attachments.hasPending()) return c.json({ error: '请等待附件解析完成后恢复工作区备份' }, 409);
+      restoringBackup = true;
+      ownsRestoreLock = true;
+      await deps.beforeBackupRestore?.();
       const prepared = await attachments.prepareRestore(body);
       store.replaceDatabase(prepared);
       await deps.scheduleWork();
@@ -1472,7 +1624,7 @@ export function createApiApp(deps: AppDeps): Hono {
       if (err instanceof WorkspacePersistenceError) throw err;
       if (err instanceof PayloadTooLargeError) return c.json({ error: err.message }, 413);
       return c.json({ error: errMessage(err, '恢复备份失败') }, 400);
-    }
+    } finally { if (ownsRestoreLock) restoringBackup = false; }
   });
 
   app.get('/api/export', async (c) => {

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { validateSafeExternalUrl } from '../../src/lib/workspaceLogic';
 import type { ProviderSetup } from '../db/seed';
 import type { WorkspaceStore } from '../db/store';
-import { isKnownProvider, type ProviderOverrides } from './providers';
+import { isKnownProvider, providerDefaultBase, type ProviderOverrides } from './providers';
 
 export class ProviderSettings {
   private cachedVault: Record<string, string> | undefined;
@@ -47,11 +47,21 @@ export class ProviderSettings {
     const models = input.modelSettings && typeof input.modelSettings === 'object' && !Array.isArray(input.modelSettings)
       ? Object.fromEntries(Object.entries(input.modelSettings).filter(([, item]) => item && typeof item === 'object').slice(0, 100).map(([name, item]) => [name, this.abilities(item as Record<string, unknown>)]))
       : previous?.modelSettings;
+    const nextEndpoint = checked && checked.normalized || undefined;
+    const suppliedKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim().slice(0, 4096) : undefined;
+    // A key belongs to the endpoint it was saved with. Pointing the provider at another host never carries the old key along
+    // (otherwise "PUT endpoint=https://attacker" followed by any request would send the stored key there); the user must re-enter it.
+    const sameHost = (a: string | undefined, b: string | undefined) => (a || providerDefaultBase(id)).replace(/\/+$/, '').toLowerCase() === (b || providerDefaultBase(id)).replace(/\/+$/, '').toLowerCase();
+    const keptKey = sameHost(previous?.endpoint, nextEndpoint) ? previous?.apiKey : undefined;
     const next: ProviderSetup = {
-      ...previous, ...abilities, endpoint: checked && checked.normalized || undefined,
+      ...previous, ...abilities, endpoint: nextEndpoint,
       models: modelList, modelSettings: models,
-      apiKey: typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim().slice(0, 4096) : previous?.apiKey,
+      apiKey: suppliedKey ?? keptKey,
     };
+    this.writeEncrypted(id, next, secret);
+  }
+
+  private writeEncrypted(id: string, next: unknown, secret: string): void {
     const nonce = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', this.key(secret), nonce);
     cipher.setAAD(Buffer.from(id));

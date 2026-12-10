@@ -169,6 +169,28 @@ export function targetsContentInsidePage(prompt: string): boolean {
 export function explicitlyRequestsMajorRewrite(prompt: string): boolean {
   return directClauses(prompt).some(clause => /重写|重新写|改写|浓缩|精简(?:成|为|到)|缩写|清空(?:正文|内容)|删除.{0,12}(?:段|句|正文)|删掉.{0,12}(?:段|句|正文)|\b(rewrite|condense|shorten)\b/i.test(clause));
 }
+export type PolicyChange = 'global_rules' | 'project' | 'thread_project' | 'permission';
+
+/**
+ * Global rules, project instructions/permissions/knowledge and project membership apply to every later
+ * conversation. A change needs the user's own words to point at that setting; otherwise it becomes a
+ * confirmation card, so text inside a page or attachment can never silently rewrite the rules.
+ */
+export function explicitlyRequestsPolicyChange(kind: PolicyChange, prompt: string): boolean {
+  const clauses = directClauses(prompt);
+  const has = (pattern: RegExp) => clauses.some((clause) => pattern.test(clause));
+  switch (kind) {
+    case 'global_rules':
+      return has(/偏好|全局|规则|习惯|记住|以后(?:都|每次|回答|请|要)|默认(?:用|使用|回答|都)|preferences?|global rules?|remember/i);
+    case 'project':
+      return has(/项目|空间|project/i) && has(/指令|规则|权限|只读|只新建|读写|参考|文件|知识|资料|目录|归档|保存到|设置|instructions?|rules?|permission|read.?only|knowledge|files?|folder/i);
+    case 'thread_project':
+      return has(/项目|空间|project/i) && has(/移|放|归|加入|挪|关联|绑定|\b(?:move|add|assign)\b/i);
+    case 'permission':
+      return has(/权限|读写|只读|只新建|正常|允许|可以改|permission|read.?only|\bwrite\b/i);
+  }
+}
+
 export function explicitlyChangesAgentInstructions(prompt: string): boolean {
   return directClauses(prompt).some(clause => /助手|代理|agent/i.test(clause) && /指令|提示词|instructions?|prompt/i.test(clause) && /修改|更新|改成|设置|换成|\b(change|update|set|edit)\b/i.test(clause));
 }

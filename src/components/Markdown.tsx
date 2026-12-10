@@ -1,18 +1,15 @@
-import React, { memo, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
-import remarkMath from 'remark-math';
-import rehypeHighlight from 'rehype-highlight';
-import rehypeKatex from 'rehype-katex';
-import 'katex/dist/katex.min.css';
 import {
   AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
+  ExternalLink,
   FileInput,
   Flame,
   Info,
@@ -23,6 +20,8 @@ import {
 } from 'lucide-react';
 import { sanitizeHref } from '../lib/workspaceLogic';
 import { UiStreamingContext } from '../lib/generatedUiContext';
+import { classifyImageSource } from '../lib/shellImagePolicy';
+import { createLazyModule, type LazyModule } from '../lib/shellLazyModule';
 import { ResponsiveTable } from './ResponsiveTable';
 const GeneratedUi = lazy(() => import('./GeneratedUi'));
 import { StreamingMarkdownBlocks } from '../lib/markdownBlocks';
@@ -33,7 +32,6 @@ import {
   selectMarkdownPluginTier,
   stabilizeStreamingMarkdown,
   type CalloutKind,
-  type MarkdownPluginTier,
 } from '../lib/markdownEnhance';
 import { NotionPageIcon } from './NotionIcons';
 
@@ -51,30 +49,41 @@ interface StreamingMarkdownProps extends MarkdownProps {
   streaming?: boolean;
 }
 
+type PluginList = React.ComponentProps<typeof ReactMarkdown>['rehypePlugins'];
+type RemarkList = React.ComponentProps<typeof ReactMarkdown>['remarkPlugins'];
+
 // Parse CJK quote/punctuation boundaries natively; do not rewrite or strip the source text.
-const REMARK_PLAIN = [remarkGfm, remarkCjkFriendly];
-const REMARK_MATH = [remarkGfm, remarkCjkFriendly, remarkMath];
-const REHYPE_PLAIN: readonly unknown[] = [];
-const REHYPE_CODE = [
-  // Disable highlightAuto (detect: false) to eliminate O(35 grammars) CPU spikes & language flicker on unlabeled blocks.
-  [rehypeHighlight, { detect: false, ignoreMissing: true }] as const,
-];
-const REHYPE_MATH = [[rehypeKatex, { strict: false, throwOnError: false }] as const];
-const REHYPE_FULL = [...REHYPE_CODE, ...REHYPE_MATH];
+const REMARK_PLAIN: RemarkList = [remarkGfm, remarkCjkFriendly];
+const NO_REHYPE: PluginList = [];
 
-const REMARK_BY_TIER: Record<MarkdownPluginTier, typeof REMARK_PLAIN | typeof REMARK_MATH> = {
-  plain: REMARK_PLAIN,
-  code: REMARK_PLAIN,
-  math: REMARK_MATH,
-  full: REMARK_MATH,
-};
+// KaTeX and highlight.js are 140 KB gzip together and most replies need neither: they load on first use.
+// Until a chunk arrives the block renders without it (formulas as source text, code unhighlighted).
+const mathPlugins: LazyModule<{ remark: RemarkList; rehype: PluginList }> = createLazyModule(
+  () => import('../lib/shellMathPlugins'),
+  (m) => ({ remark: [...(REMARK_PLAIN as unknown[]), m.remarkMath] as RemarkList, rehype: m.rehypeMath as unknown as PluginList }),
+);
+const codePlugins: LazyModule<{ rehype: PluginList }> = createLazyModule(
+  () => import('../lib/shellCodePlugins'),
+  (m) => ({ rehype: m.rehypeCode as unknown as PluginList }),
+);
 
-const REHYPE_BY_TIER: Record<MarkdownPluginTier, readonly unknown[]> = {
-  plain: REHYPE_PLAIN,
-  code: REHYPE_CODE,
-  math: REHYPE_MATH,
-  full: REHYPE_FULL,
-};
+/** Loads the math and code renderers ahead of need (idle warm-up), so the first formula renders formatted. */
+export function warmMarkdownPlugins(): Promise<unknown> {
+  return Promise.allSettled([mathPlugins.load(), codePlugins.load()]);
+}
+
+/** Returns the loaded module once available (re-rendering the caller when it arrives); starts the fetch when `needed`. */
+function useLazyPlugins<T>(module: LazyModule<T>, needed: boolean): T | null {
+  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  const value = module.get();
+  useEffect(() => {
+    if (!needed || value) return;
+    let alive = true;
+    module.load().then(() => { if (alive) rerender(); }, () => { /* keeps the plain rendering; the next mount retries */ });
+    return () => { alive = false; };
+  }, [module, needed, value]);
+  return needed ? value : null;
+}
 
 const COLLAPSE_LINE_THRESHOLD = 18;
 
@@ -442,6 +451,9 @@ const MarkdownBlockquote: React.FC<{ children: React.ReactNode }> = memo(functio
 const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function MarkdownImage({ src, alt }) {
   const [failed, setFailed] = useState(false);
   const [zoomed, setZoomed] = useState(false);
+  // Only the app's own images load by themselves; an image on another host is a request that can carry private
+  // text in its URL (see shellImagePolicy), so it shows as a labelled link instead.
+  const source = useMemo(() => classifyImageSource(src, typeof window === 'undefined' ? undefined : window.location.origin), [src]);
 
   useEffect(() => {
     setFailed(false);
@@ -456,7 +468,23 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
     return () => window.removeEventListener('keydown', onKey);
   }, [zoomed]);
 
-  if (!src || failed) {
+  if (source.kind === 'external') {
+    return (
+      <a
+        href={source.href}
+        target="_blank"
+        rel="noreferrer noopener"
+        data-external-image=""
+        aria-label={`外部图片，来自 ${source.host}，点按在浏览器中打开`}
+        className="my-2 inline-flex max-w-full items-center gap-2 px-3 py-2 rounded-[10px] border border-black/[0.08] dark:border-white/[0.09] bg-[#F7F6F3] dark:bg-white/[0.04] text-[13px] text-[#787774] dark:text-[#9B9A97] no-underline"
+      >
+        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+        <span className="min-w-0 truncate">外部图片 · {source.host}</span>
+      </a>
+    );
+  }
+
+  if (source.kind === 'blocked' || failed) {
     return (
       <span className="my-2 inline-flex items-center gap-2 px-3 py-2 rounded-[10px] border border-black/[0.08] dark:border-white/[0.09] bg-[#F7F6F3] dark:bg-white/[0.04] text-[13px] text-[#787774] dark:text-[#9B9A97]">
         <span>图片暂不可用{alt ? `：${alt}` : ''}</span>
@@ -464,6 +492,7 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
     );
   }
 
+  const imageSrc = source.src;
   const portalTarget = typeof document !== 'undefined' ? document.getElementById('root') || document.body : null;
 
   return (
@@ -475,7 +504,7 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
         className="block my-2.5 rounded-[10px] overflow-hidden border border-black/[0.07] dark:border-white/[0.08] cursor-zoom-in focus-visible:outline-2 focus-visible:outline-[#2383E2]"
       >
         <img
-          src={src}
+          src={imageSrc}
           alt={alt || '文档插图'}
           loading="lazy"
           referrerPolicy="no-referrer"
@@ -492,6 +521,7 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
             aria-modal="true"
             aria-label={alt || '图片预览'}
             onClick={() => setZoomed(false)}
+            data-layout-fixed="full-screen image preview"
             className="fixed inset-0 z-[260] bg-black/80 flex items-center justify-center p-4 animate-[notion-fade-in_160ms_ease-out]"
           >
             <button
@@ -503,11 +533,11 @@ const MarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(function Ma
               <X className="w-5 h-5" />
             </button>
             <img
-              src={src}
+              src={imageSrc}
               alt={alt || '文档插图'}
               referrerPolicy="no-referrer"
               onClick={(e) => e.stopPropagation()}
-              className="max-w-full max-h-[86dvh] rounded-xl object-contain shadow-2xl"
+              className="max-w-full max-h-[calc(var(--viewport-height)*0.86)] rounded-xl object-contain shadow-2xl"
             />
           </div>,
           portalTarget
@@ -603,11 +633,20 @@ const MarkdownFragment = memo(function MarkdownFragment({
   const components = useMarkdownComponents(onOpenPage, onInsert, defaultCodeExpanded);
   const processed = useMemo(() => preprocess(text), [text]);
   const tier = selectMarkdownPluginTier(processed);
+  const wantsMath = tier === 'math' || tier === 'full';
+  // The streaming tail defers highlighting (it would re-run every frame), math stays live.
+  const wantsCode = (tier === 'code' || tier === 'full') && !deferHighlight;
+  const math = useLazyPlugins(mathPlugins, wantsMath);
+  const code = useLazyPlugins(codePlugins, wantsCode);
+  const rehypePlugins = useMemo<PluginList>(
+    () => (code && math ? [...(code.rehype as unknown[]), ...(math.rehype as unknown[])] : code ? code.rehype : math ? math.rehype : NO_REHYPE) as PluginList,
+    [code, math],
+  );
   const content = (
     <UiStreamingContext.Provider value={deferHighlight}>
     <ReactMarkdown
-      remarkPlugins={REMARK_BY_TIER[tier]}
-      rehypePlugins={(deferHighlight ? (tier === 'math' || tier === 'full' ? REHYPE_MATH : REHYPE_PLAIN) : REHYPE_BY_TIER[tier]) as unknown as React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']}
+      remarkPlugins={math ? math.remark : REMARK_PLAIN}
+      rehypePlugins={rehypePlugins}
       urlTransform={urlTransform}
       components={components}
     >

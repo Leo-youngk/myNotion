@@ -27,11 +27,20 @@ export const YoutubePickerSheet: React.FC<YoutubePickerSheetProps> = ({
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [extractingId, setExtractingId] = useState<string | null>(null);
+  const [extractSeconds, setExtractSeconds] = useState(0);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [searchedQuery, setSearchedQuery] = useState('');
   const searchAbortRef = useRef<AbortController | null>(null);
   const extractAbortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    setExtractSeconds(0);
+    if (!extractingId) return;
+    const started = Date.now();
+    const timer = window.setInterval(() => setExtractSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [extractingId]);
+  const extractLabel = `正在读取视频 · ${extractSeconds} 秒`;
 
   const trimmed = query.trim();
   const directVideoId = extractYoutubeVideoId(trimmed);
@@ -132,7 +141,7 @@ export const YoutubePickerSheet: React.FC<YoutubePickerSheetProps> = ({
     <ActionSheet
       open={open}
       title="YouTube 视频原文"
-      subtitle="搜索视频或粘贴链接，提取字幕原文与 AI 深度探讨"
+      subtitle="搜索视频或粘贴链接，读取视频的公开字幕"
       autoFocusInput
       onClose={onClose}
     >
@@ -195,7 +204,7 @@ export const YoutubePickerSheet: React.FC<YoutubePickerSheetProps> = ({
             </span>
             <div className="min-w-0 flex-1">
               <div className="text-[14.5px] font-medium text-[#191919] dark:text-[#EBEBEB]">
-                {extractingId === directVideoId ? '正在高速提取视频原文…' : '直接提取该 YouTube 视频原文'}
+                {extractingId === directVideoId ? extractLabel : '读取该 YouTube 视频'}
               </div>
               <div className="text-[12.5px] text-[#787774] dark:text-[#ABA9A4] truncate">
                 视频 ID：{directVideoId}
@@ -226,7 +235,7 @@ export const YoutubePickerSheet: React.FC<YoutubePickerSheetProps> = ({
         )}
 
         {!isDirectLink && !searching && !searchError && videos.length > 0 && (
-          <div className="space-y-1.5 max-h-[52vh] overflow-y-auto pr-0.5">
+          <div className="space-y-1.5 max-h-[calc(var(--viewport-height)*0.52)] overflow-y-auto pr-0.5">
             {videos.map((video) => {
               const isBusy = extractingId === video.videoId;
               const alreadyAttached = attachedVideoIds.has(video.videoId);
@@ -267,7 +276,7 @@ export const YoutubePickerSheet: React.FC<YoutubePickerSheetProps> = ({
                       </div>
                     )}
                     {isBusy && (
-                      <div className="text-[11.5px] text-[#2383E2]">正在提取字幕原文…</div>
+                      <div className="text-[11.5px] text-[#2383E2]">{extractLabel}</div>
                     )}
                   </div>
                   {alreadyAttached && !isBusy && (

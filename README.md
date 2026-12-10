@@ -29,7 +29,7 @@ npm run dev            # http://localhost:3000
 npm test && npm run lint
 ```
 
-数据保存在 `.data/workspace.json`（附件在 `.data/attachments/`）。
+数据保存在 `.data/workspace.sqlite`（附件在 `.data/attachments/`）。旧版本的 `.data/workspace.json` 会在首次启动时自动导入并原样保留。
 
 ### 在界面里保存 API Key
 

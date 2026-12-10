@@ -98,11 +98,15 @@ test('confirmation or choice cards finish in one provider round and duplicate to
   }
 });
 
-test('explicit batches and rewrites execute without repeat confirmation while ambiguous batches ask once', async () => {
+test('explicit batches and rewrites execute without repeat confirmation while ambiguous batches ask once; a choice-card run executes reversible trash directly', async () => {
   const store = new WorkspaceStore();
   const pages = ['甲页', '乙页', '丙页', '丁页'].map(title => store.createPage({ title }));
-  const result = await executeWorkspaceTool(store, 'batch_trash_pages', { targets: pages.map(p => ({ page_id: p.id, base_revision: p.revision })) }, { runId: 'batch-direct', toolCallId: 'c', userInstruction: '删除甲页、乙页、丙页、丁页', forceConfirm: true });
-  assert.equal(result.receipt.status, 'success'); assert.equal(result.receipt.reversible, true);
+  const choicePages = ['戊页', '己页', '庚页', '辛页'].map(title => store.createPage({ title }));
+  const result = await executeWorkspaceTool(store, 'batch_trash_pages', { targets: choicePages.map(p => ({ page_id: p.id, base_revision: p.revision })) }, { runId: 'batch-direct', toolCallId: 'c', userInstruction: '删除戊页、己页、庚页、辛页', forceConfirm: true });
+  assert.equal(result.receipt.status, 'success', 'forceConfirm (run started from a choice card) does not ask again for reversible trash; the button shows the text it sends');
+  assert.equal(result.receipt.reversible, true);
+  const direct = await executeWorkspaceTool(store, 'batch_trash_pages', { targets: pages.map(p => ({ page_id: p.id, base_revision: p.revision })) }, { runId: 'batch-direct-2', toolCallId: 'c', userInstruction: '删除甲页、乙页、丙页、丁页' });
+  assert.equal(direct.receipt.status, 'success'); assert.equal(direct.receipt.reversible, true);
   const page = store.createPage({ title: '文章', blocks: Array.from({ length: 6 }, (_, i) => ({ type: 'paragraph' as const, content: '第' + i + '段内容', parentBlockId: null, props: {} })) });
   const rewrite = await executeWorkspaceTool(store, 'patch_blocks', { page_id: page.id, base_revision: page.revision, operations: [...page.blocks.map(b => ({ type: 'delete', block_id: b.id })), { type: 'insert', blocks: [{ type: 'paragraph', content: '简洁的新稿' }] }] }, { runId: 'rewrite-direct', toolCallId: 'c', userInstruction: '把文章重写成简洁的新稿' });
   assert.equal(rewrite.receipt.status, 'success', rewrite.receipt.summary);

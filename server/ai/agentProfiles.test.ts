@@ -14,6 +14,7 @@ import { executeWorkspaceTool, getToolSchemasForProfile } from './tools';
 import { authorizeTool, hasExplicitWriteProhibition, shouldOfferConfirmation } from './toolAuthorization';
 import { createSeedDatabase } from '../db/seed';
 import { WorkspaceStore } from '../db/store';
+import { sqlWithDatabase, storeFromDatabase } from '../db/testing';
 
 test('agent capability profiles resolve and scope tool allowlists accurately', () => {
   const adminAgent = BUILT_IN_AGENTS.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID)!;
@@ -232,16 +233,11 @@ test('WorkspaceStore migration upgrades legacy DB to include both built-in agent
     },
   ];
 
-  let savedFields: string[] = [];
-  const store = new WorkspaceStore({
-    load: () => legacyDb,
-    save: (_db, fields) => {
-      savedFields = Array.from(fields);
-    },
-  });
+  const sql = sqlWithDatabase(legacyDb);
+  const store = new WorkspaceStore(sql);
   const agents = store.listAgents();
 
-  assert.ok(savedFields.includes('agents'), 'migration should persist updated agents list');
+  assert.deepEqual(new WorkspaceStore(sql).listAgents(), agents, 'migration should persist the updated agents list');
 
   const admin = agents.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID);
   const deepChat = agents.find((a) => a.id === DEEP_CHAT_AGENT_ID);
@@ -285,7 +281,7 @@ test('migration renames production built-ins (个人 AI / 深度对话) and leav
     structuredClone(typesetter),
     structuredClone(reader),
   ];
-  const store = new WorkspaceStore({ load: () => db, save: () => {} });
+  const store = storeFromDatabase(db);
   const agents = store.listAgents();
   const admin = agents.find((a) => a.id === DEFAULT_ADMIN_AGENT_ID)!;
   assert.equal(admin.name, '笔记助手');
@@ -299,5 +295,5 @@ test('migration renames production built-ins (个人 AI / 深度对话) and leav
   // A built-in the user renamed keeps its custom name.
   const renamed = createSeedDatabase();
   renamed.agents[0] = { ...renamed.agents[0], name: '我的总管' };
-  assert.equal(new WorkspaceStore({ load: () => renamed, save: () => {} }).listAgents()[0].name, '我的总管');
+  assert.equal(storeFromDatabase(renamed).listAgents()[0].name, '我的总管');
 });

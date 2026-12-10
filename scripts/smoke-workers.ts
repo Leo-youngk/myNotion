@@ -12,7 +12,7 @@ const fixtureModel = `let requests=0;export default {async fetch(request) {
   return new Response('data: '+JSON.stringify({choices:[{delta:{content:'用户要求保留金额42，禁止删除；已核对原始条件，继续比较。'},finish_reason:'stop'}],usage:{prompt_tokens:4000,completion_tokens:40}})+'\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
  }
  if(body.messages?.some(m=>m.role==='user'&&m.content?.includes('checkpoint-switch-runtime'))){
-  if(!body.messages[0].content.includes('保留金额42，禁止删除')||body.messages.some(m=>m.role==='user'&&m.content?.includes('context-original-0')))return new Response('checkpoint replay mismatch',{status:400});
+  const text=(m)=>JSON.stringify(m.content??'');if(!body.messages.some(m=>m.role==='user'&&text(m).includes('保留金额42，禁止删除'))||text(body.messages[0]).includes('保留金额42')||body.messages.some(m=>m.role==='user'&&text(m).includes('context-original-0')))return new Response('checkpoint replay mismatch',{status:400});
   return new Response('data: '+JSON.stringify({choices:[{delta:{content:'已复用摘要'},finish_reason:'stop'}]})+'\\n\\n',{headers:{'Content-Type':'text/event-stream'}});
  }
  if(body.messages?.some(m=>m.role==='user'&&typeof m.content==='string'&&m.content.includes('ui-runtime'))){

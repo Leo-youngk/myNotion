@@ -1,35 +1,35 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkspaceDatabase } from './seed';
-import type { StorePersistence } from './store';
+import { nodeSql, openNodeDatabase, type SqlDriver } from './sql';
+import { ensureSchema, getMeta, importDatabase, setMeta, storageState, SCHEMA_VERSION } from './schema';
 
-/** Node: atomic write of the whole workspace JSON (tmp file + rename). */
-export class FilePersistence implements StorePersistence {
-  private seq = 0;
-  constructor(private readonly filePath: string) {}
-
-  load(): WorkspaceDatabase | null {
-    if (!fs.existsSync(this.filePath)) return null;
-    return JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as WorkspaceDatabase;
-  }
-
-  save(db: WorkspaceDatabase): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    this.seq += 1;
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${this.seq}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(db), { encoding: 'utf-8', flush: true });
-      fs.renameSync(tmp, this.filePath);
-    } finally {
-      if (fs.existsSync(tmp)) {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
+/**
+ * Node: the workspace lives in `<dataDir>/workspace.sqlite` with the same v2 schema as the Durable Object.
+ * A v1 `workspace.json` is imported and left in place. If it changes later (a rolled-back release kept working on
+ * it), the next start imports it again, after saving the current SQLite state as `workspace.sqlite.<time>.bak`.
+ */
+export function openWorkspaceDatabase(dataDir: string): SqlDriver {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const file = path.join(dataDir, 'workspace.sqlite');
+  const sql = nodeSql(openNodeDatabase(file));
+  ensureSchema(sql);
+  const legacyJson = path.join(dataDir, 'workspace.json');
+  if (!fs.existsSync(legacyJson)) return sql;
+  const text = fs.readFileSync(legacyJson, 'utf-8');
+  const hash = crypto.createHash('sha256').update(text).digest('hex');
+  const imported = getMeta(sql, 'imported_json_sha256');
+  const empty = storageState(sql) === 'empty';
+  if (imported === hash || (!empty && !imported)) return sql;
+  if (!empty) sql.run('VACUUM INTO ?', `${file}.${new Date().toISOString().replace(/[:.]/g, '-')}.bak`);
+  const legacy = JSON.parse(text) as WorkspaceDatabase;
+  sql.transaction(() => {
+    importDatabase(sql, legacy);
+    setMeta(sql, 'schema_version', String(SCHEMA_VERSION));
+    setMeta(sql, 'imported_json_sha256', hash);
+  });
+  return sql;
 }
 
 /** Node: attachment blobs on disk under .data/attachments. */

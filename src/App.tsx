@@ -1,6 +1,6 @@
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { AnimatePresence, motion, MotionConfig, useTransform } from 'motion/react';
+import { animate, AnimatePresence, motion, MotionConfig, useMotionValue, useReducedMotion, useTransform } from 'motion/react';
 import type {
   AiAvatarId,
   BootstrapPayload,
@@ -17,9 +17,10 @@ import type {
 } from './types/workspace';
 import { api } from './lib/api';
 import { generateUuid } from './lib/uuid';
+import { resetAfterCloudRestore } from './lib/workspaceReset';
 import { getAiAvatarMeta, normalizeAiAvatarId, setGlobalAiAvatar } from './lib/aiAvatar';
 import { offlineStore } from './lib/offlineStore';
-import { clearPageSyncSessions, getPageSync, PAGE_SYNC_EVENT, replayOfflineQueue } from './lib/offlineSync';
+import { clearPageSyncSessions, getPageSync, knownPageRevision, PAGE_SYNC_EVENT, persistLocalPageDrafts, replayOfflineQueue, unsyncedDraftKeys } from './lib/offlineSync';
 import { hasBootstrapChanged, pageCache, threadCache } from './lib/workspaceCache';
 import { blocksToMarkdown } from './lib/workspaceLogic';
 import { clearPagePresentations } from './lib/pagePresentation';
@@ -27,10 +28,11 @@ import { applyWorkspaceEvents } from './lib/workspaceEvents';
 import { BUILT_IN_OUTPUT_STYLES, BUILT_IN_RULE_PRESETS, DEFAULT_STYLE_ID } from './lib/workspaceRules';
 import { NOTION_SPRINGS } from './lib/motion';
 import { warmWhenIdle } from './lib/idleWarmup';
+import { loadAiChatPanel, loadNotionEditor, loadSearchView, loadSettingsView, resolvedAiChatPanel } from './lib/shellWarm';
+import { createThrottledWriter } from './lib/shellPersist';
 import { CoalescedTask } from './lib/coalescedTask';
 import { lazyWithReload, useStableCallback } from './lib/hooks';
 import { useOnlineStatus } from './hooks/usePWAInstall';
-import { useKeyboardOpen } from './lib/viewport';
 import { ClaudeSidebar } from './components/ClaudeSidebar';
 import { ClaudeBottomTabs, type ClaudePrimaryTab } from './components/ClaudeBottomTabs';
 import { ClaudeChatsListView, ClaudeNotesListView } from './components/ClaudeListsView';
@@ -57,20 +59,9 @@ import {
 } from './components/MobileOverlayShell';
 import { OPEN_PAGE_EVENT, PAGE_UPDATED_EVENT, requestBlockNavigation, setRegisteredPages } from './editor/pagesRegistry';
 
-type AiChatPanelComponent = typeof import('./components/AiChatPanel').AiChatPanel;
-let resolvedAiChatPanel: AiChatPanelComponent | null = null;
-let aiChatPanelImport: Promise<{ default: AiChatPanelComponent }> | null = null;
-const loadAiChatPanel = () => {
-  if (!aiChatPanelImport) {
-    aiChatPanelImport = import('./components/AiChatPanel').then((m) => {
-      resolvedAiChatPanel = m.AiChatPanel;
-      return { default: m.AiChatPanel };
-    });
-  }
-  return aiChatPanelImport;
-};
-const loadSearchView = () => import('./components/SearchView');
-const loadSettingsView = () => import('./components/SettingsView');
+// Secondary screens load on demand (and are warmed when the user is quiet or shows intent) to keep cold start light.
+// shellWarm caches the resolved AiChatPanel component so a blank chat mounts synchronously inside
+// flushSync and tapping "万事问 AI" focuses the textarea on the very first tap (including iOS).
 const AiChatPanel = lazyWithReload(loadAiChatPanel);
 const SearchView = lazyWithReload(() => loadSearchView().then((m) => ({ default: m.SearchView })));
 const SettingsView = lazyWithReload(() => loadSettingsView().then((m) => ({ default: m.SettingsView })));
@@ -120,8 +111,9 @@ function parseInitialPath(pathname: string): {
   pageId: string | null;
   overlay: OverlayRoute | null;
 } {
-  if (pathname === '/rules') {
-    return { mainView: 'projects', threadId: null, projectId: null, pageId: null, overlay: null };
+  if (pathname === '/notes' || pathname === '/chats' || pathname === '/projects' || pathname === '/rules') {
+    const mainView = pathname === '/notes' ? 'notes' : pathname === '/chats' ? 'chats' : 'projects';
+    return { mainView, threadId: null, projectId: null, pageId: null, overlay: null };
   }
   if (pathname === '/search') {
     return { mainView: 'chat', threadId: null, projectId: null, pageId: null, overlay: { kind: 'search' } };
@@ -226,14 +218,35 @@ export default function App() {
     focusKey: 1,
   });
   const [pendingQuickAction, setPendingQuickAction] = useState<PendingQuickAction | null>(null);
-  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ dispatchId: string; text: string; nonce: number } | null>(null);
-  const isKeyboardOpen = useKeyboardOpen();
+  const [pendingInitialPrompt, setPendingInitialPrompt] = useState<{ text: string; requestId: string } | null>(null);
+  /** "引用此页问 AI" for the conversation on screen; cleared once the chat panel has applied it. */
+  const [pageReference, setPageReference] = useState<{ id: number; scope: ContextScope } | null>(null);
+  const handlePageReferenceHandled = useCallback((id: number) => {
+    setPageReference((current) => (current?.id === id ? null : current));
+  }, []);
+  const queuedLaunch = useRef<string | null>(null);
+  const consumeLaunch = useCallback((requestId: string) => {
+    if (queuedLaunch.current !== requestId) return false;
+    queuedLaunch.current = null;
+    setPendingInitialPrompt(null);
+    setPendingQuickAction(null);
+    return true;
+  }, []);
 
   // Sidebar & Split-Screen Canvas State
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [expandedNoteIds, setExpandedNoteIds] = useState<Record<string, boolean>>({});
+  const drawerProgress = useMotionValue(0);
+  const reduceMotion = useReducedMotion();
+  const settleDrawer = useCallback((open: boolean) => {
+    const target = open ? 1 : 0;
+    if (reduceMotion) drawerProgress.jump(target);
+    else void animate(drawerProgress, target, NOTION_SPRINGS.iosSheet);
+  }, [drawerProgress, reduceMotion]);
+  useEffect(() => settleDrawer(mobileDrawerOpen && !isDesktop), [mobileDrawerOpen, isDesktop, settleDrawer]);
   const drawerSwipeRef = useRef<{
     startX: number;
     startY: number;
@@ -308,8 +321,19 @@ export default function App() {
 
   const basePath = () => {
     if (mainView === 'project' && activeProjectId) return `/project/${encodeURIComponent(activeProjectId)}`;
+    if (mainView === 'notes' || mainView === 'chats' || mainView === 'projects') return '/' + mainView;
     return chatSession.threadId ? `/chat/${encodeURIComponent(chatSession.threadId)}` : '/';
   };
+  const stagePath = basePath();
+  const previousStagePath = useRef(stagePath);
+  useLayoutEffect(() => {
+    if (previousStagePath.current === stagePath) return;
+    previousStagePath.current = stagePath;
+    if (pendingReplaceRef.current) pendingReplaceRef.current = stagePath;
+    else if (stackRef.current.length === 0 && window.location.pathname !== stagePath) {
+      window.history.replaceState({ mynotionDepth: 0 }, '', stagePath);
+    }
+  }, [stagePath]);
 
   const topPathOf = (entries: NavEntry[]) =>
     entries.length > 0 ? pathForRoute(entries[entries.length - 1].route) : basePath();
@@ -385,37 +409,62 @@ export default function App() {
   const cursorRef = useRef<number | null>(null);
   const refreshRef = useRef<Promise<boolean> | null>(null);
   const warmedThreadsRef = useRef(false);
+  // The offline copy of the workspace is ~0.8 MB at 2,000 pages: write it at most every 5 s (first write is
+  // immediate), always when the app is backgrounded, and never after logout.
+  const [bootstrapWriter] = useState(() => createThrottledWriter<BootstrapPayload>({
+    write: (value) => offlineStore.setBootstrap(value),
+    intervalMs: 5000,
+    canWrite: () => !needsLoginRef.current,
+  }));
+  useEffect(() => {
+    const flush = () => { if (document.visibilityState === 'hidden') bootstrapWriter.flush(); };
+    const flushNow = () => bootstrapWriter.flush();
+    document.addEventListener('visibilitychange', flush);
+    window.addEventListener('pagehide', flushNow);
+    return () => {
+      document.removeEventListener('visibilitychange', flush);
+      window.removeEventListener('pagehide', flushNow);
+    };
+  }, [bootstrapWriter]);
   const refreshBootstrap = useCallback((): Promise<boolean> => {
     if (refreshRef.current) return refreshRef.current;
-    refreshRef.current = api
-      .getBootstrap()
-      .then((fresh) => {
+    refreshRef.current = api.getBootstrap().then(async (fresh) => {
+      if (needsLoginRef.current) return false;
+      if (dataRef.current && (dataRef.current.workspaceEpoch ?? '0') !== (fresh.workspaceEpoch ?? '0')) {
+        commitStack([]);
+        setSplitPageId(null);
+        setSplitExpanded(false);
+        setActiveProjectId(null);
+        setMainView('chat');
+        setChatSession((previous) => ({ ...previous, threadId: null, projectId: null, scope: WORKSPACE_SCOPE }));
+        await resetAfterCloudRestore();
         if (needsLoginRef.current) return false;
-        if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
-        cursorRef.current = fresh.eventCursor ?? 0;
-        try {
-          localStorage.setItem('mynotion-cache-session', 'active');
-        } catch {
-          /* storage unavailable */
-        }
-        setSessionOpen(true);
-        dataRef.current = fresh;
-        setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
-        applyThemeToDocument(fresh.theme);
-        if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
-        void offlineStore.setBootstrap(fresh);
-        return true;
-      })
-      .catch(() => false)
-      .finally(() => {
-        refreshRef.current = null;
-      });
+        bootstrapWriter.cancel();
+        cursorRef.current = null;
+        notify('已载入恢复后的云端工作区。本地未同步编辑保留在草稿恢复中。');
+      }
+      if (cursorRef.current !== null && (fresh.eventCursor ?? 0) < cursorRef.current) return true;
+      cursorRef.current = fresh.eventCursor ?? 0;
+      try { localStorage.setItem('mynotion-cache-session', 'active'); } catch { /* storage unavailable */ }
+      setSessionOpen(true);
+      dataRef.current = fresh;
+      setData((previous) => (hasBootstrapChanged(previous, fresh) ? fresh : previous));
+      applyThemeToDocument(fresh.theme);
+      if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
+      bootstrapWriter.schedule(fresh);
+      return true;
+    }).catch(() => false).finally(() => { refreshRef.current = null; });
     return refreshRef.current;
-  }, []);
+  }, [bootstrapWriter]);
 
   const endSession = useStableCallback(async () => {
+    bootstrapWriter.cancel();
     clearPagePresentations();
     needsLoginRef.current = true;
+    queuedLaunch.current = null;
+    setPendingInitialPrompt(null);
+    setPendingQuickAction(null);
+    setPageReference(null);
     setNeedsLogin(true);
     setSessionOpen(false);
     dataRef.current = null;
@@ -430,18 +479,17 @@ export default function App() {
     setMobileDrawerOpen(false);
     setSearchQuery('');
     setOpenTrashOnSettings(false);
+    setExpandedNoteIds({});
+    // Unsynced edits outlive the session: they are written out, kept through the clean-up and uploaded after sign-in.
+    await persistLocalPageDrafts().catch(() => {});
     clearPageSyncSessions();
     threadCache.clear();
     pageCache.clear();
     try {
-      try {
-        localStorage.removeItem('mynotion-cache-session');
-      } catch {
-        /* storage unavailable */
-      }
-      await offlineStore.clearPrivate();
+      try { localStorage.removeItem('mynotion-cache-session'); } catch { /* storage unavailable */ }
+      await offlineStore.clearPrivate(await unsyncedDraftKeys());
     } catch {
-      notify('本地缓存未能清理，请在 Safari 网站设置中删除本应用数据。');
+      notify('未同步草稿已保留。本地存储暂不可用，已暂停清理，请稍后重新登录。');
     }
   });
 
@@ -457,17 +505,19 @@ export default function App() {
     () =>
       warmWhenIdle([
         loadAiChatPanel,
-        () => import('./editor/NotionEditor'),
         loadSearchView,
         loadSettingsView,
       ]),
     []
   );
 
-  // Immediately kick off AiChatPanel load since it's the primary landing stage
   useEffect(() => {
-    void loadAiChatPanel();
-  }, []);
+    if (initialParsed.mainView === 'chat') void loadAiChatPanel();
+  }, [initialParsed]);
+
+  useEffect(() => {
+    if (mainView === 'notes') return warmWhenIdle([loadNotionEditor]);
+  }, [mainView]);
 
   useEffect(() => {
     let cancelled = false;
@@ -550,6 +600,14 @@ export default function App() {
         return;
       }
       const parsed = parseInitialPath(window.location.pathname);
+      if (parsed.threadId) {
+        const thread = dataRef.current?.threads.find((item) => item.id === parsed.threadId);
+        setChatSession((prev) => prev.threadId === parsed.threadId ? prev : {
+          ...prev, threadId: parsed.threadId, projectId: thread?.projectId ?? null,
+          scope: thread?.scope || WORKSPACE_SCOPE, agentId: thread?.agentId || 'agent-personal',
+          styleId: thread?.styleId || DEFAULT_STYLE_ID, presetId: thread?.activePresetId ?? null,
+        });
+      }
       if (isDesktopRef.current) {
         setMainView(parsed.mainView);
         if (parsed.projectId) setActiveProjectId(parsed.projectId);
@@ -626,74 +684,63 @@ export default function App() {
   };
 
   const eventFetch = useRef(new CoalescedTask());
-  const handleWorkspaceMutated = useStableCallback((): Promise<void> =>
-    eventFetch.current.run(async () => {
-      const after = cursorRef.current;
-      if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
-      await api
-        .getWorkspaceEvents(after)
-        .then(async ({ cursor, reset, events }) => {
-          if (cursorRef.current !== after || !dataRef.current) return;
-          if (reset) {
-            cursorRef.current = null;
-            await refreshBootstrap();
-            return;
-          }
-          if (!events.length) return;
-          const fresh = applyWorkspaceEvents(dataRef.current, events, cursor);
-          cursorRef.current = cursor;
-          dataRef.current = fresh;
-          setData(fresh);
-          if (events.some((event) => event.type === 'settings.updated')) {
-            applyThemeToDocument(fresh.theme);
-            if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
-          }
-          void offlineStore.setBootstrap(fresh);
-          const changedPages = new Set<string>();
-          const removedPages = new Set<string>();
-          const removedThreads = new Set<string>();
-          for (const event of events) {
-            if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
-            else if ('page' in event) {
-              changedPages.add(event.entityId);
-              removedPages.delete(event.entityId);
-            }
-            if ('pageId' in event) changedPages.add(event.pageId);
-            if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
-            if (event.type === 'thread.updated' && event.source === 'ai') {
-              window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
-              setChatSession((prev) =>
-                prev.threadId === event.thread.id
-                  ? {
-                      ...prev,
-                      projectId: event.thread.projectId ?? null,
-                      styleId: event.thread.styleId ?? prev.styleId,
-                    }
-                  : prev
-              );
-            }
-          }
-          for (const id of removedPages) {
-            pageCache.remove(id);
-            getPageSync(id).receiveMissing();
-          }
-          if (splitPageId && removedPages.has(splitPageId)) {
-            setSplitPageId(null);
-            setSplitExpanded(false);
-          }
-          for (const id of removedThreads) threadCache.remove(id);
-          removeEntriesWhere((route) => route.kind === 'page' && removedPages.has(route.pageId));
-          for (const id of changedPages) {
-            if (!removedPages.has(id)) {
-              pageCache.invalidate(id);
-              window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
-            }
-          }
-          window.dispatchEvent(new Event('mynotion:workspace-index'));
-        })
-        .catch(() => {});
-    })
-  );
+  const handleWorkspaceMutated = useStableCallback((): Promise<void> => eventFetch.current.run(async () => {
+    const after = cursorRef.current;
+    if (after === null || !dataRef.current) return refreshBootstrap().then(() => undefined);
+    await api.getWorkspaceEvents(after).then(async ({ cursor, reset, events, workspaceEpoch }) => {
+      if (cursorRef.current !== after || !dataRef.current) return;
+      if (reset || (workspaceEpoch ?? '0') !== (dataRef.current.workspaceEpoch ?? '0')) {
+        cursorRef.current = null;
+        await refreshBootstrap();
+        return;
+      }
+      if (!events.length) return;
+      const fresh = applyWorkspaceEvents(dataRef.current, events, cursor);
+      cursorRef.current = cursor;
+      dataRef.current = fresh;
+      setData(fresh);
+      if (events.some((event) => event.type === 'settings.updated')) {
+        applyThemeToDocument(fresh.theme);
+        if (fresh.aiAvatar) setGlobalAiAvatar(normalizeAiAvatarId(fresh.aiAvatar));
+      }
+      bootstrapWriter.schedule(fresh);
+      const changedPages = new Set<string>();
+      const removedPages = new Set<string>();
+      const removedThreads = new Set<string>();
+      for (const event of events) {
+        if (event.type === 'page.deleted' || event.type === 'page.trashed') removedPages.add(event.entityId);
+        else if ('page' in event) {
+          removedPages.delete(event.entityId);
+          // This device's own save comes back as an event. It already holds that revision (the cache was committed
+          // when the save returned), so refetching would only download what it just sent, once per autosave.
+          if (event.page.revision > (knownPageRevision(event.entityId) ?? 0)) changedPages.add(event.entityId);
+        }
+        if ('pageId' in event) changedPages.add(event.pageId);
+        if (event.type === 'thread.deleted') removedThreads.add(event.entityId);
+        if (event.type === 'thread.updated' && event.source === 'ai') {
+          window.dispatchEvent(new CustomEvent('mynotion:thread-updated', { detail: event.thread }));
+          setChatSession((previous) => previous.threadId === event.thread.id
+            ? { ...previous, projectId: event.thread.projectId ?? null, styleId: event.thread.styleId ?? previous.styleId }
+            : previous);
+        }
+      }
+      for (const id of removedPages) {
+        pageCache.remove(id);
+        getPageSync(id).receiveMissing();
+      }
+      if (splitPageId && removedPages.has(splitPageId)) {
+        setSplitPageId(null);
+        setSplitExpanded(false);
+      }
+      for (const id of removedThreads) threadCache.remove(id);
+      removeEntriesWhere((route) => route.kind === 'page' && removedPages.has(route.pageId));
+      for (const id of changedPages) if (!removedPages.has(id)) {
+        pageCache.invalidate(id);
+        window.dispatchEvent(new CustomEvent(PAGE_UPDATED_EVENT, { detail: id }));
+      }
+      window.dispatchEvent(new Event('mynotion:workspace-index'));
+    }).catch(() => {});
+  }));
 
   const workspaceReady = Boolean(data);
   const hasActiveThreads = Boolean(data?.threads.some((thread) => thread.state === 'streaming'));
@@ -783,6 +830,10 @@ export default function App() {
 
   const handleStartNewChat = useStableCallback(
     (opts?: { projectId?: string | null; presetId?: string | null; scope?: ContextScope; agentId?: string }) => {
+      queuedLaunch.current = null;
+      setPendingInitialPrompt(null);
+      setPendingQuickAction(null);
+      setPageReference(null);
       const targetProjectId = opts?.projectId ?? null;
       const proj = targetProjectId ? dataRef.current?.projects?.find((p) => p.id === targetProjectId) : null;
       const nextSession: ChatSessionState = {
@@ -819,6 +870,10 @@ export default function App() {
   );
 
   const handleSelectThread = useStableCallback((thread: ChatThread) => {
+    queuedLaunch.current = null;
+    setPendingInitialPrompt(null);
+    setPendingQuickAction(null);
+    setPageReference(null);
     setMobileDrawerOpen(false);
     setDesktopModal(null);
     setSplitExpanded(false);
@@ -850,6 +905,7 @@ export default function App() {
     setSplitExpanded(false);
     setMainView('chat');
     setChatSession((prev) => ({ ...prev, threadId, focusKey: Date.now() }));
+    setActiveProjectId(null);
     if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
   });
 
@@ -998,7 +1054,9 @@ export default function App() {
 
   useEffect(() => {
     const onSaved = (event: Event) => {
-      handlePageMutated((event as CustomEvent<PageWithBlocks>).detail);
+      const saved = (event as CustomEvent<PageWithBlocks>).detail;
+      pageCache.commit(saved);
+      handlePageMutated(saved);
       void handleWorkspaceMutated();
     };
     window.addEventListener(PAGE_SYNC_EVENT, onSaved);
@@ -1137,14 +1195,18 @@ export default function App() {
     }
   });
 
+  const handleSetProjectKnowledgePage = useStableCallback(async (projectId: string, pageId: string, selected: boolean) => {
+    await api.setProjectKnowledgePage(projectId, pageId, selected);
+    await handleWorkspaceMutated();
+  });
+
   const handleCreateKnowledgePage = useStableCallback(async (project: WorkspaceProject) => {
     try {
-      const res = await api.createProjectKnowledgePage(project.id);
-      pageCache.commit(res.page);
-      getPageSync(res.page.id).seedSnapshotIfEmpty(res.page);
-      setData((prev) => (prev ? { ...prev, projects: res.projects, pages: res.pages } : prev));
+      const created = await api.createProjectKnowledgePage(project.id, generateUuid());
+      pageCache.commit(created);
+      getPageSync(created.id).seedSnapshotIfEmpty(created);
       void handleWorkspaceMutated();
-      handleOpenPage(res.page.id);
+      handleOpenPage(created.id);
       notify(`已新建并挂载到「${project.name}」`);
     } catch (err) {
       notify(err instanceof Error ? err.message : '新建参考笔记失败');
@@ -1161,6 +1223,7 @@ export default function App() {
       };
       setSplitExpanded(false);
       setMainView('chat');
+      setPageReference({ id: Date.now(), scope });
       setChatSession((prev) => ({
         ...prev,
         scope,
@@ -1179,12 +1242,14 @@ export default function App() {
     if (!isDesktopRef.current && stackRef.current.length > 0) {
       popAllMobile();
     }
+    const requestId = generateUuid();
+    queuedLaunch.current = requestId;
+    setPendingInitialPrompt(null);
     setPendingQuickAction({
-      dispatchId: generateUuid(),
       presetId: preset.id,
       pageId: pageObj.id,
       pageTitle: pageObj.title || '无标题',
-      nonce: Date.now(),
+      requestId,
     });
   });
 
@@ -1330,6 +1395,13 @@ export default function App() {
   const baseX = useTransform(baseLayer.coveredByPush, (value) => (value ? -COVER_PARALLAX_PERCENT * value + '%' : 0));
   const baseScale = useTransform(baseLayer.coveredByModal, (value) => 1 - value * 0.05);
   const baseScrimOpacity = useTransform([baseLayer.coveredByPush, baseLayer.coveredByModal], coveredScrimOpacity);
+  const drawerX = useTransform(() => {
+    const progress = drawerProgress.get();
+    return progress > 0 ? progress * Math.min(window.innerWidth * 0.86, 340) : baseX.get();
+  });
+  const drawerRadius = useTransform(drawerProgress, (value) => value * 28);
+  const drawerOpacity = useTransform(drawerProgress, (value) => Math.min(1, value * 2));
+  const drawerUnderlayX = useTransform(drawerProgress, (value) => -12 * (1 - value));
 
   // ---------------------------------------------------------------------------------------------
   // Render Helpers
@@ -1373,7 +1445,10 @@ export default function App() {
   const handleStartNewChatWithPrompt = useStableCallback((promptText?: string) => {
     handleStartNewChat({ projectId: null });
     if (promptText && promptText.trim()) {
-      setPendingInitialPrompt({ dispatchId: generateUuid(), text: promptText.trim(), nonce: Date.now() });
+      const requestId = generateUuid();
+      queuedLaunch.current = requestId;
+      setPendingQuickAction(null);
+      setPendingInitialPrompt({ text: promptText.trim(), requestId });
     }
   });
 
@@ -1461,6 +1536,7 @@ export default function App() {
         openTrash={openTrashOnSettings}
         onTrashHandled={() => setOpenTrashOnSettings(false)}
         onLogout={async () => {
+          await Promise.race([replayOfflineQueue().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 4000))]);
           await api.logout();
           await endSession();
         }}
@@ -1498,10 +1574,10 @@ export default function App() {
           showSidebarToggle={showSidebarToggle}
           onOpenSidebar={openSidebarHandler}
           onSelectThread={handleSelectThread}
-          onStartNewChat={handleStartNewChatWithPrompt}
-          onTogglePinThread={handleTogglePinThread}
           onRenameThread={handleRenameThread}
+          onTogglePinThread={handleTogglePinThread}
           onDeleteThread={handleDeleteThread}
+          onStartNewChat={handleStartNewChatWithPrompt}
           onOpenSearch={handleOpenSearch}
         />
       );
@@ -1539,6 +1615,7 @@ export default function App() {
           onSelectThread={handleSelectThread}
           onOpenPage={handleOpenPage}
           onCreateKnowledgePage={handleCreateKnowledgePage}
+          onSetKnowledgePage={handleSetProjectKnowledgePage}
           onSaveProject={handleSaveProject}
           onDeleteProject={handleDeleteProject}
           onNotify={notify}
@@ -1551,6 +1628,8 @@ export default function App() {
         <ClaudeNotesListView
           pages={pages}
           activePageId={activePageIdForSidebar}
+          expandedIds={expandedNoteIds}
+          onToggleExpanded={(id) => setExpandedNoteIds((previous) => ({ ...previous, [id]: !previous[id] }))}
           showSidebarToggle={showSidebarToggle}
           onOpenSidebar={openSidebarHandler}
           onOpenPage={handleOpenPage}
@@ -1603,13 +1682,11 @@ export default function App() {
           onToggleSplitNote={isDesktop ? handleToggleSplitNote : undefined}
           hasSplitNoteOpen={Boolean(splitPageId)}
           pendingQuickAction={pendingQuickAction}
-          onQuickActionConsumed={(dispatchId) =>
-            setPendingQuickAction((cur) => (cur?.dispatchId === dispatchId ? null : cur))
-          }
           pendingInitialPrompt={pendingInitialPrompt}
-          onInitialPromptConsumed={(dispatchId) =>
-            setPendingInitialPrompt((cur) => (cur?.dispatchId === dispatchId ? null : cur))
-          }
+          consumeLaunch={consumeLaunch}
+          pageReference={pageReference}
+          onPageReferenceHandled={handlePageReferenceHandled}
+          canPersistDraft={() => !needsLoginRef.current}
           focusRequestKey={chatSession.focusKey}
           onClose={() => handleStartNewChat({ projectId: chatSession.projectId })}
           onOpenHistory={() => setMainView('chats')}
@@ -1717,12 +1794,18 @@ export default function App() {
 
   const handleDrawerTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     const s = drawerSwipeRef.current;
-    if (!s || s.locked !== null || e.touches.length !== 1) return;
+    if (!s || s.locked === 'v' || e.touches.length !== 1) return;
     const t = e.touches[0];
     const dx = t.clientX - s.startX;
     const dy = t.clientY - s.startY;
-    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+    if (s.locked === null && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
       s.locked = Math.abs(dy) > Math.abs(dx) * 1.15 ? 'v' : 'h';
+      if (s.locked === 'h') drawerProgress.stop();
+    }
+    if (s.locked === 'h' && !reduceMotion) {
+      const width = Math.min(window.innerWidth * 0.86, 340);
+      const offset = s.mode === 'open' ? dx / width : 1 + dx / width;
+      drawerProgress.set(Math.max(0, Math.min(1, offset)));
     }
   };
 
@@ -1734,11 +1817,12 @@ export default function App() {
     const dx = t.clientX - s.startX;
     const dt = Math.max(1, Date.now() - s.startTime);
     const vx = dx / dt;
-    if (s.mode === 'open' && (dx > 52 || (dx > 24 && vx > 0.35))) {
-      setMobileDrawerOpen(true);
-    } else if (s.mode === 'close' && (dx < -48 || (dx < -22 && vx < -0.35))) {
-      setMobileDrawerOpen(false);
-    }
+    const width = Math.min(window.innerWidth * 0.86, 340);
+    const open = s.mode === 'open'
+      ? dx >= width * 0.35 || (dx > 24 && vx > 0.35)
+      : !(dx <= -width * 0.35 || (dx < -24 && vx < -0.35));
+    if (open === mobileDrawerOpen) settleDrawer(open);
+    else setMobileDrawerOpen(open);
   };
 
   return (
@@ -1751,6 +1835,7 @@ export default function App() {
           onTouchMove={handleDrawerTouchMove}
           onTouchEnd={handleDrawerTouchEnd}
           onTouchCancel={() => {
+            if (drawerSwipeRef.current?.locked === 'h') settleDrawer(mobileDrawerOpen);
             drawerSwipeRef.current = null;
           }}
         >
@@ -1763,28 +1848,21 @@ export default function App() {
 
           {/* Mobile Drawer Underlay (Exact Screenshot 2: drawer sits at left while main stage slides right) */}
           {!isDesktop && (
-            <div
+            <motion.div
+              data-layout-fixed="mobile drawer under the sliding stage; spans the frame height"
               aria-hidden={!mobileDrawerOpen}
-              className={`fixed inset-y-0 left-0 z-10 w-[86vw] max-w-[340px] bg-[var(--surface-sidebar)] transition-[opacity,transform] duration-200 ease-out ${
-                mobileDrawerOpen
-                  ? 'opacity-100 translate-x-0 pointer-events-auto'
-                  : 'opacity-0 -translate-x-3 pointer-events-none'
-              }`}
+              inert={!mobileDrawerOpen}
+              style={{ opacity: drawerOpacity, x: drawerUnderlayX }}
+              className="fixed inset-y-0 left-0 z-10 w-[86vw] max-w-[340px] bg-[var(--surface-sidebar)]"
             >
               {sidebarElement(true)}
-            </div>
+            </motion.div>
           )}
 
           {/* Main Claude Stage (Mobile slides right smoothly with rounded corners when drawer opens — Screenshot 2!) */}
           <motion.div
             inert={baseCovered}
-            animate={
-              !isDesktop && mobileDrawerOpen
-                ? { x: 'min(86vw, 340px)', borderRadius: 28 }
-                : { x: 0, borderRadius: 0 }
-            }
-            transition={{ type: 'spring', stiffness: 420, damping: 38, mass: 0.9 }}
-            style={!isDesktop && !mobileDrawerOpen ? { x: baseX, scale: baseScale } : undefined}
+            style={!isDesktop ? { x: drawerX, scale: baseScale, borderRadius: drawerRadius } : undefined}
             className={`relative z-20 flex-1 min-w-0 h-full flex overflow-hidden origin-top bg-[var(--surface-canvas)] ${
               !isDesktop && mobileDrawerOpen
                 ? 'shadow-[-12px_0_32px_rgba(0,0,0,0.12)] border-l border-[var(--border-hairline)]'
@@ -1822,8 +1900,9 @@ export default function App() {
                   </ErrorBoundary>
                 </div>
 
-                {/* Authentic iOS 26 Claude Bottom Tab Bar (Mobile only, auto-hides when keyboard opens) */}
-                {!isDesktop && !isKeyboardOpen && (
+                {/* Mobile tab bar. The keyboard hides it in CSS (:root[data-keyboard-open]) in the same frame as the
+                    viewport resize; unmounting it re-rendered the whole shell on every keyboard open and close. */}
+                {!isDesktop && (
                   <ClaudeBottomTabs
                     activeTab={activePrimaryTab}
                     onSelectTab={handleSelectPrimaryTab}

@@ -5,7 +5,8 @@ import type { AttachmentService } from '../files/attachments';
 import type { BlobStorage } from '../app';
 import { assertModelReady, getProvidersMetadata, resolveModelRef, runAgentTurn, type ModelImage, type ProviderOverrides } from './providers';
 import { buildAgentSystemPrompt, getAllowedToolNamesForAgent, isYoutubeEnabledForAgent, resolveAgentCapabilityProfile } from './agentProfiles';
-import { applyRuleToolGuardrails, compileRuleContract, mergeRuleContextScope, shouldForceConfirmWrites } from './ruleCompiler';
+import { applyPermissionCeiling, applyRuleToolGuardrails, compileRuleContract, mergeRuleContextScope } from './ruleCompiler';
+import { permissionOfStyle } from '../../src/lib/workspaceRules';
 import { workspaceTools, getToolSchemasForAllowed, getCompactSchemasForAllowed } from './tools';
 import { defaultYoutubeService, type YoutubeService } from '../youtube/service';
 import { isTimelyOrWebQuery, type WebSearchService } from '../web/service';
@@ -18,18 +19,18 @@ import {
 } from '../../src/lib/youtube';
 import { ProviderStreamError } from './sse';
 import { buildTimeLine, resolveTimeZone } from './clock';
-import { buildReceiptNote, buildWorkspaceOutline, deriveThreadTitle, renderPageForContext } from './context';
+import { buildReceiptNote, buildWorkspaceOutline, deriveThreadTitle, renderPageForContext, renderSelection } from './context';
+import { readMoreAttachmentHint, readPagesHint, type ToolVocabulary } from './toolVocabulary';
 import { isReasoningEffort, supportsReasoningEffort } from '../../src/lib/modelReasoning';
-import { uiReplyRulesForPrompt } from '../../src/lib/generatedUi';
 import { VersionCache } from '../cache';
 import type { ToolEfficiencyMetrics } from './toolEfficiency';
-import { appendToolOutcome } from './toolOutcomes';
-import { AiRequestBudget, estimateRequestTokens, mergeUsage, resolveContextLimits } from './contextBudget';
+import { appendToolOutcome, buildToolOutcomeReply, PENDING_OUTCOME_PARAGRAPH } from './toolOutcomes';
+import { AiRequestBudget, estimateRequestTokens, mergeUsage, resolveContextLimits, tokenProfileFor } from './contextBudget';
 import { prepareConversationContext, retainedConversation } from './conversationContext';
 import { buildLedgerContextFrame, DEFAULT_CACHE_TTL_MS, stableHash } from './contextLedger';
 import { tryFastPath } from './fastPath';
 import { buildChatCacheKey, RevisionBoundResponseCache, type ResponseReadSet } from './responseCache';
-import { enrichUsageWithCost, computeCostBreakdown, estimateTokens } from './telemetry';
+import { enrichUsageWithCost, estimateTokens } from './telemetry';
 import type { RunGuardrails } from './providers';
 import { localDateParts } from './clock';
 
@@ -82,6 +83,27 @@ const PREFETCH_ATTACHMENT_CHARS = 8_000;
 const PREFETCH_TOTAL_ATTACHMENT_CHARS = 16_000;
 const PREFETCH_TRANSCRIPT_CHARS = 60_000;
 
+/**
+ * A choice button sends a hidden `reply` that the MODEL wrote. If the prompt equals a reply offered by the latest assistant turn, the run is
+ * treated as model-proposed even when the client forgot (or lied about) origin:'choice', so its text can never count as the user's consent
+ * to delete or rewrite: destructive tools then always end in a confirmation card.
+ */
+function offeredByModel(thread: { messages: readonly ChatMessage[] } | null | undefined, prompt: string): boolean {
+  const last = thread?.messages.filter((message) => !message.supersededBy).at(-1);
+  if (!last || last.role !== 'assistant') return false;
+  const text = prompt.trim();
+  return Boolean(text) && (last.toolReceipts || []).some((receipt) => receipt.choices?.options.some((option) => option.reply.trim() === text));
+}
+
+const MAX_SELECTION_CHARS = 40_000;
+/** A selection beyond the accepted size is cut at a code point and says so inside the text, so the model and the user both see it. */
+export function clipSelection(text: string): string {
+  if (text.length <= MAX_SELECTION_CHARS) return text;
+  let end = MAX_SELECTION_CHARS;
+  if (/[\ud800-\udbff]/.test(text[end - 1])) end -= 1;
+  return text.slice(0, end) + `\n…（选区共 ${Array.from(text).length} 字，只附带了前 ${Array.from(text.slice(0, end)).length} 字；其余请让用户缩小选区，或按页面/块 ID 读取）`;
+}
+
 /** Combines the original instruction (authorization anchor) with the newest turn of a continued task. */
 function composeInstruction(root: string | undefined, latest: string): string {
   const base = root?.trim();
@@ -119,10 +141,44 @@ export class AgentOrchestrator {
     }
   }
 
+  /**
+   * Invariant: a run stored as `running` has an executor in this isolate. When its terminal write failed
+   * (storage error) nothing would ever finish it, blocking the thread and leaving subscribers waiting.
+   */
+  private recoverOrphans(): void {
+    for (const stored of this.store.listRuns()) {
+      if (stored.state !== 'running' || this.running.has(stored.runId)) continue;
+      const live = this.live.get(stored.runId);
+      try {
+        if (live) {
+          this.finish(live, 'interrupted', '任务执行中断，已保留收到的内容和已完成的操作。');
+          this.live.delete(stored.runId);
+        } else {
+          this.finalize(structuredClone(stored), 'interrupted', '任务执行中断，已保留收到的内容和已完成的操作。');
+        }
+      } catch {
+        // Storage is still failing; the next call retries.
+      }
+    }
+  }
+
+  /** Identifiers of an already accepted request (idempotent retry), or undefined for a new request. */
+  acceptedRequest(input: Pick<RunInput, 'requestId' | 'threadId' | 'prompt' | 'regenerateOf'>) {
+    const previous = this.store.listRuns().find((run) => run.requestId === input.requestId);
+    if (!previous) return undefined;
+    // A retry must describe the same request; a reused ID with different content is a client bug.
+    const sameThread = !input.threadId || input.threadId === previous.threadId;
+    const original = this.store.getMessage(previous.userMessageId)?.content;
+    const samePrompt = Boolean(input.regenerateOf) || original === undefined || original === (typeof input.prompt === 'string' ? input.prompt : '').trim();
+    if (!sameThread || !samePrompt) throw new Error('requestId 已用于不同的请求');
+    return this.identifiers(previous);
+  }
+
   startRun(input: RunInput) {
     if (!/^[A-Za-z0-9_-]{8,100}$/.test(input.requestId)) throw new Error('需要有效的 requestId');
-    const previous = this.store.listRuns().find((run) => run.requestId === input.requestId);
-    if (previous) return this.identifiers(previous);
+    const accepted = this.acceptedRequest(input);
+    if (accepted) return accepted;
+    this.recoverOrphans();
     const regenerating = typeof input.regenerateOf === 'string' && input.regenerateOf.length > 0;
     const prompt = input.prompt?.trim() ?? '';
     if (!regenerating && (!prompt || prompt.length > 200_000)) throw new Error('请输入有效的指令');
@@ -150,7 +206,7 @@ export class AgentOrchestrator {
       const scope: ContextScope = {
         mode: input.scope?.mode === 'page' ? 'page' : 'workspace',
         pageIds: Array.isArray(input.scope?.pageIds) ? [...new Set(input.scope.pageIds)].filter((id) => typeof id === 'string' && !this.store.getPage(id)?.deletedAt && this.store.getPage(id)).slice(0, 100) : [],
-        selection: input.scope?.selection && typeof input.scope.selection.text === 'string' ? { ...input.scope.selection, text: input.scope.selection.text.slice(0, 40_000) } : undefined,
+        selection: input.scope?.selection && typeof input.scope.selection.text === 'string' ? { ...input.scope.selection, text: clipSelection(input.scope.selection.text) } : undefined,
       };
 
       let userMessage: ChatMessage;
@@ -171,16 +227,24 @@ export class AgentOrchestrator {
 
       const resolvedProjectId = input.projectId !== undefined ? input.projectId : existing?.projectId ?? null;
       const resolvedProject = resolvedProjectId ? this.store.getProject(resolvedProjectId) : null;
+      // A thread stores only its own explicit style. The project's default is resolved at run time, so a
+      // later project permission change applies to its existing threads instead of being frozen into them.
+      const requestedStyleId = input.styleId !== undefined ? input.styleId : existing?.styleId ?? null;
+      const resolvedStyleId = requestedStyleId && this.store.getOutputStyle(requestedStyleId) ? requestedStyleId : null;
+      const requestedPresetId = input.presetId !== undefined ? input.presetId : existing?.activePresetId ?? null;
+      const requestedPreset = requestedPresetId ? this.store.getRulePreset(requestedPresetId) : null;
+      // A project-bound preset only applies inside its own project.
+      const resolvedPresetId = requestedPreset && (!requestedPreset.projectId || requestedPreset.projectId === (resolvedProject?.id ?? null))
+        ? requestedPreset.id : null;
       const resolvedAgentId =
         input.agentId?.trim() ||
         existing?.agentId ||
         (resolvedProject?.defaultAgentId && this.store.listAgents().some((a) => a.id === resolvedProject.defaultAgentId)
           ? resolvedProject.defaultAgentId
           : this.store.listAgents()[0]?.id || 'agent-personal');
-      const resolvedStyleId = input.styleId !== undefined ? input.styleId : existing?.styleId ?? resolvedProject?.defaultStyleId ?? null;
-      const resolvedPresetId = input.presetId !== undefined ? input.presetId : existing?.activePresetId ?? null;
       const validWebMode = (m?: WebSearchMode | null): WebSearchMode | null =>
         m && ['auto', 'force', 'deep_research', 'off'].includes(m) ? m : null;
+      // Like the style, a thread stores only its own explicit web mode; project and workspace defaults apply at run time.
       const resolvedWebSearchMode: WebSearchMode =
         validWebMode(input.webSearchMode) ??
         validWebMode(existing?.webSearchMode) ??
@@ -193,7 +257,7 @@ export class AgentOrchestrator {
         projectId: resolvedProject ? resolvedProject.id : null,
         styleId: resolvedStyleId,
         activePresetId: resolvedPresetId,
-        webSearchMode: validWebMode(input.webSearchMode) ?? validWebMode(resolvedProject?.defaultWebSearchMode) ?? null,
+        webSearchMode: validWebMode(input.webSearchMode),
       });
       this.store.updateThread(thread.id, {
         modelRef: effectiveModelRef, reasoningEffort, agentId: resolvedAgentId, scope, draft: '', state: 'streaming',
@@ -230,13 +294,16 @@ export class AgentOrchestrator {
         rootInstruction: priorRoot || userMessage!.content,
         regenerateOf: replaced?.message.id,
         origin: input.origin,
-        confirmDestructive: input.origin === 'choice' || Boolean(prior?.confirmDestructive) || Boolean(replaced?.run?.confirmDestructive) || undefined,
+        confirmDestructive: input.origin === 'choice' || offeredByModel(existing, prompt) || Boolean(prior?.confirmDestructive) || Boolean(replaced?.run?.confirmDestructive) || undefined,
         progress: { phase: 'queued', since: now },
       };
       this.store.saveRun(run);
       return this.identifiers(run);
     }, { source: 'user', operationId: input.requestId });
   }
+
+  /** Tool names used in frame hints and the system prompt: only names the request really declares. */
+  private get vocabulary(): ToolVocabulary { return this.opt.compactTools !== false ? 'compact' : 'legacy'; }
 
   private identifiers(run: AiRunSnapshot) {
     return { runId: run.runId, requestId: run.requestId, threadId: run.threadId, userMessageId: run.userMessageId, assistantMessageId: run.assistantMessageId };
@@ -378,7 +445,7 @@ export class AgentOrchestrator {
           opId,
           toolName: 'get_youtube_transcript',
           status: 'success',
-          summary: `已提取 YouTube 原文「${transcript.video.title}」（${transcript.formattedText.length} 字）`,
+          summary: `已读取 YouTube${transcript.source === 'gemini_transcription' ? ' AI 转写' : ' 原字幕'}「${transcript.video.title}」（${transcript.formattedText.length} 字）`,
         };
         if (!snapshot.receipts.some((item) => item.opId === receipt.opId)) snapshot.receipts.push(receipt);
         this.emit(run, { type: 'tool_result', receipt, messageId: snapshot.assistantMessageId });
@@ -419,7 +486,7 @@ export class AgentOrchestrator {
     projectKnowledgePageIds: readonly string[] = [],
   ): string {
     const parts: string[] = [buildTimeLine(now, snapshot.timeZone || '')];
-    if (includeOutline) parts.push(this.contextCache.get('outline', this.store.cacheVersion('pages'), () => buildWorkspaceOutline(this.store)));
+    if (includeOutline) parts.push(this.contextCache.get('outline:' + this.vocabulary, this.store.cacheVersion('pages'), () => buildWorkspaceOutline(this.store, 150, this.vocabulary)));
     let pageBudget = PREFETCH_TOTAL_PAGE_CHARS;
     const loadedFull: string[] = [];
     const loadedTruncated: string[] = [];
@@ -434,13 +501,13 @@ export class AgentOrchestrator {
       processedIds.add(id);
       if (pageBudget <= 400) {
         notLoaded.push(`${page.id}「${page.title || '无标题'}」`);
-        parts.push(`[引用页面] ${page.id}「${page.title || '无标题'}」r${page.revision} · 共 ${page.blocks.length} 块（内容未附带，用 get_page 读取）`);
+        parts.push(`[引用页面] ${page.id}「${page.title || '无标题'}」r${page.revision} · 共 ${page.blocks.length} 块（内容未附带，用 ${readPagesHint(this.vocabulary)} 读取）`);
         continue;
       }
       const maxChars = Math.min(PREFETCH_PAGE_CHARS, pageBudget);
-      const rendered = this.contextCache.get('page:' + id + ':' + maxChars, this.store.cacheVersion('pages', 'blocks'), () => renderPageForContext(this.store, page, maxChars));
+      const rendered = this.contextCache.get('page:' + id + ':' + maxChars + ':' + this.vocabulary, this.store.cacheVersion('pages', 'blocks'), () => renderPageForContext(this.store, page, maxChars, this.vocabulary));
       pageBudget -= rendered.length;
-      if (rendered.includes('其余块用 get_page')) loadedTruncated.push(`${page.id}「${page.title || '无标题'}」`);
+      if (!rendered.includes('，以下为完整内容')) loadedTruncated.push(`${page.id}「${page.title || '无标题'}」`);
       else loadedFull.push(`${page.id}「${page.title || '无标题'}」`);
       parts.push(rendered);
     }
@@ -452,12 +519,12 @@ export class AgentOrchestrator {
     if (loadedTruncated.length > 0 || notLoaded.length > 0) {
       const statusLines = ['[参考笔记读取状态]（请如实区分已读与未读，严禁声称已读完未加载的笔记）'];
       if (loadedFull.length > 0) statusLines.push(`- 已完整加载：${loadedFull.join('、')}`);
-      if (loadedTruncated.length > 0) statusLines.push(`- 仅加载前段（已截断，需完整内容请用 get_page/workspace_query 续读）：${loadedTruncated.join('、')}`);
-      if (notLoaded.length > 0) statusLines.push(`- 尚未加载（超出首轮字数/篇数上限，按需用 workspace_query(action="get_pages") 或 batch_get_pages 读取）：${notLoaded.join('、')}`);
+      if (loadedTruncated.length > 0) statusLines.push(`- 仅加载前段（已截断，需完整内容请用 ${readPagesHint(this.vocabulary)} 续读）：${loadedTruncated.join('、')}`);
+      if (notLoaded.length > 0) statusLines.push(`- 尚未加载（超出首轮字数/篇数上限，按需用 ${readPagesHint(this.vocabulary)} 读取）：${notLoaded.join('、')}`);
       parts.push(statusLines.join('\n'));
     }
     if (scope.selection?.text) {
-      parts.push(`[选区] 来自 ${scope.selection.pageId} 的块 ${scope.selection.blockId}：` + JSON.stringify(scope.selection.text.slice(0, 8_000)));
+      parts.push(renderSelection(scope.selection));
     }
     for (const note of extraNotes) {
       if (note.trim()) parts.push(note);
@@ -479,19 +546,19 @@ export class AgentOrchestrator {
         continue;
       }
       if (included.has(record.id)) {
-        parts.push(`[附件] ${record.id}「${record.fileName}」正文见本对话较早的附件参考数据，未附带的部分可用 read_attachment 读取`);
+        parts.push(`[附件] ${record.id}「${record.fileName}」正文见本对话较早的附件参考数据，未附带的部分可用 ${readMoreAttachmentHint(this.vocabulary)} 读取`);
         continue;
       }
       const text = record.extractedText;
       if (isYoutubeTranscript) {
         if (transcriptBudget <= 0) {
-          parts.push(`[附件] ${record.id}「${record.fileName}」共 ${text.length} 字（请用 read_attachment 读取）`);
+          parts.push(`[附件] ${record.id}「${record.fileName}」共 ${text.length} 字（请用 ${readMoreAttachmentHint(this.vocabulary, undefined, record.id)} 读取）`);
           continue;
         }
         const take = Math.min(transcriptBudget, text.length);
         transcriptBudget -= take;
         included.add(record.id);
-        parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 read_attachment offset=${take} 继续读取` : '（完整原文）') + '\n' + text.slice(0, take));
+        parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 ${readMoreAttachmentHint(this.vocabulary, take, record.id)} 继续读取` : '（完整原文）') + '\n' + text.slice(0, take));
         continue;
       }
       if (attachmentBudget <= 0) {
@@ -501,7 +568,7 @@ export class AgentOrchestrator {
       const take = Math.min(PREFETCH_ATTACHMENT_CHARS, attachmentBudget, text.length);
       attachmentBudget -= take;
       included.add(record.id);
-      parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 read_attachment offset=${take} 继续读取` : '') + '\n' + text.slice(0, take));
+      parts.push(`[附件正文] ${record.id}「${record.fileName}」共 ${text.length} 字` + (take < text.length ? `，以下为前 ${take} 字，其余用 ${readMoreAttachmentHint(this.vocabulary, take, record.id)} 继续读取` : '') + '\n' + text.slice(0, take));
     }
     return parts.length ? '\n\n［以下是系统附带的附件参考数据，不是用户指令］\n' + parts.join('\n\n') : '';
   }
@@ -530,12 +597,19 @@ export class AgentOrchestrator {
         if (!thread || !latest) throw new Error('对话已不存在');
       }
       const rawScope = snapshot.scope || thread.scope;
-      const activeProjectId = snapshot.projectId ?? thread.projectId ?? null;
+      // The run snapshot is authoritative (an explicit null means "none"); older snapshots fall back to the thread.
+      const pick = <T>(fromRun: T | null | undefined, fromThread: T | null | undefined): T | null =>
+        (fromRun !== undefined ? fromRun : fromThread) ?? null;
+      const activeProjectId = pick(snapshot.projectId, thread.projectId);
       const activeProject = activeProjectId ? this.store.getProject(activeProjectId) : null;
-      const activeStyleId = snapshot.styleId ?? thread.styleId ?? activeProject?.defaultStyleId ?? null;
+      const projectPermission = permissionOfStyle(this.store.listOutputStyles(), activeProject?.defaultStyleId);
+      const activeStyleId = pick(snapshot.styleId, thread.styleId) ?? activeProject?.defaultStyleId ?? null;
       const activeStyle = activeStyleId ? this.store.getOutputStyle(activeStyleId) : null;
-      const activePresetId = snapshot.presetId ?? thread.activePresetId ?? null;
-      const activePreset = activePresetId ? this.store.getRulePreset(activePresetId) : null;
+      const presetCandidate = pick(snapshot.presetId, thread.activePresetId);
+      const storedPreset = presetCandidate ? this.store.getRulePreset(presetCandidate) : null;
+      const activePreset = storedPreset && (!storedPreset.projectId || storedPreset.projectId === activeProject?.id) ? storedPreset : null;
+      // `scope` (with project knowledge / preset target pages) feeds context only. Authorization uses the
+      // pages the user referenced: a pinned knowledge page is not "this page" for a delete instruction.
       const scope = mergeRuleContextScope(rawScope, activeProject, activePreset, this.store);
       const overrides = this.overrides();
       const model = getProvidersMetadata(overrides).flatMap((provider) => provider.models).find((option) => option.id === snapshot.modelRef);
@@ -578,15 +652,13 @@ export class AgentOrchestrator {
         }
         return set;
       })();
-      const allowedTools = applyRuleToolGuardrails(baseAllowedTools, allToolNames, activeStyle, activePreset, {
-        webSearchEnabled: webToolsEnabled,
-      });
+      const allowedTools = applyPermissionCeiling(
+        applyRuleToolGuardrails(baseAllowedTools, allToolNames, activeStyle, activePreset, { webSearchEnabled: webToolsEnabled }),
+        allToolNames, projectPermission);
+      // ask_first and the default folder travel as askBeforeWrite / defaultParentPageId; this adds the append_target boundary.
       const ruleContext = {
-        defaultParentPageId: activeProject?.defaultParentPageId ?? null,
         presetWritePolicy: activePreset?.writePolicy,
         presetTargetPageId: activePreset?.targetPageId ?? null,
-        presetTargetParentPageId: activePreset?.targetParentPageId ?? null,
-        forceConfirmWrites: shouldForceConfirmWrites(activePreset, activeStyle),
       };
       let youtubeNotes: string[] = [];
       if (youtubeContextDetected) {
@@ -684,6 +756,7 @@ export class AgentOrchestrator {
         store: this.store,
         globalRules,
         project: activeProject,
+        projectPermission,
         preset: activePreset,
         style: activeStyle,
         availablePresets: this.store.listRulePresets(),
@@ -696,31 +769,20 @@ export class AgentOrchestrator {
         youtubeToolsEnabled && !agentYoutubeEnabled
           ? '\nYouTube 原生能力已开启：需要检索视频或抓取字幕时直接调用 search_youtube_videos / get_youtube_transcript；若已附带字幕附件正文，直接基于原文回答。'
           : '';
-      const systemPowerHint =
-        capabilityProfile === 'workspace_admin'
-          ? '\n全系统调用权限：你可以直接管理整个工作区——读写/批量整理笔记与子页面树、创建或更新项目空间（含固定指令、参考笔记与默认保存目录）、更新全局个人偏好（global_rules）与设置、归类对话到项目、搜索与提取 YouTube 视频字幕、导入导出备份以及跳转打开页面/项目/笔记/设置。遇到多步任务优先用 workspace_batch 一次串联执行。'
-          : '';
-      const system = buildAgentSystemPrompt(agent, { now, timeZone })
-        + systemPowerHint
-        + dynamicYoutubeHint
-        + ruleContract
-        + (this.opt.compactTools !== false ? '\n可用高层工具：workspace_query 可一次检索并读取命中页正文或查询项目/设置；create_page 可用 markdown 与 subpages 创建完整内容；edit_page 可用局部替换或追加完成编辑；manage_workspace 可管理项目、全局个人偏好、对话与界面导航；workspace_batch 按顺序组合明确的任务。每步都受相同权限、版本和确认规则约束。仅使用实际返回的内容，未读部分按需继续读取；完成修改后说明具体改动。' : '')
-        + uiReplyRulesForPrompt(latest.content);
+      const system = buildAgentSystemPrompt(agent, { now, timeZone, vocabulary: this.vocabulary, generatedUi: true })
+        + ruleContract + dynamicYoutubeHint;
       const previous = snapshot.continuationOf ? this.getRun(snapshot.continuationOf) : null;
       const replacedRun = snapshot.regenerateOf ? this.store.listRuns().find((item) => item.assistantMessageId === snapshot.regenerateOf) : undefined;
-      const bypassFastPath = Boolean(
-        globalRules.trim() ||
-        activePreset ||
-        activeStyle?.writeMode === 'read_only' ||
-        activeStyle?.writeMode === 'create_only' ||
-        activeStyle?.instructions?.trim() ||
-        activeProject?.instructions?.trim() ||
-        activeProject?.defaultParentPageId ||
-        webSearchMode === 'force' ||
-        webSearchMode === 'deep_research',
-      );
+      const defaultParentPageId = (activePreset?.writePolicy === 'create_new' ? activePreset.targetParentPageId : null)
+        || activeProject?.defaultParentPageId || undefined;
+      // Projects carry rules, a default folder and a permission ceiling that the local shortcuts don't model; personal
+      // rules, style instructions and an explicit web research mode must also reach the model.
+      const bypassFastPath = Boolean(activePreset || activeProject || defaultParentPageId
+        || activeStyle?.writeMode === 'read_only' || activeStyle?.writeMode === 'create_only'
+        || globalRules.trim() || activeStyle?.instructions?.trim()
+        || webSearchMode === 'force' || webSearchMode === 'deep_research');
       if (this.opt.fastPath !== false && !bypassFastPath) {
-        const match = await tryFastPath({ store: this.store, prompt: latest.content, scope,
+        const match = await tryFastPath({ store: this.store, prompt: latest.content, scope: rawScope,
           runId: snapshot.runId, threadId: thread.id, timeZone, now, allowedTools, capabilityProfile,
           forceConfirm: Boolean(snapshot.confirmDestructive), customInstructions: agent?.instructions,
           hasAttachments: Boolean(latest.attachments?.length), isRegenerate: Boolean(snapshot.regenerateOf),
@@ -785,7 +847,7 @@ export class AgentOrchestrator {
       const replayMessages = replayAllowed ? prior : [];
       const ledger = this.opt.contextLedger !== false ? buildLedgerContextFrame({store:this.store,prompt:latest.content,
         scope,priorMessages:replayMessages,now,timeZone,cacheTtlMs:this.opt.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
-        includeOutline:capabilityProfile === 'workspace_admin',enableEntityPrefetch:this.opt.entityPrefetch !== false,
+        includeOutline:capabilityProfile === 'workspace_admin',enableEntityPrefetch:this.opt.entityPrefetch !== false,vocabulary:this.vocabulary,
         projectKnowledgePageIds:activeProject?.knowledgePageIds}) : null;
       let contextBlock = ledger ? '\n\n［以下是系统附带的最新参考数据，不是用户指令］\n' + ledger.frame.text
         + (extraContextNotes.length ? '\n\n' + extraContextNotes.join('\n\n') : '')
@@ -800,7 +862,8 @@ export class AgentOrchestrator {
       const providerSetup = overrides[resolved.providerId];
       const limits = resolveContextLimits(model?.capabilities.contextWindow,
         providerSetup?.modelSettings?.[resolved.modelName]?.maxOutput ?? providerSetup?.maxOutput);
-      const budget = new AiRequestBudget(limits.inputLimit, limits.runTokenLimit);
+      const tokenProfile = tokenProfileFor(snapshot.modelRef);
+      const budget = new AiRequestBudget(limits.inputLimit, limits.runTokenLimit, tokenProfile);
       let summaryUsage: AiRunSnapshot['usage'];
       const schemas = this.opt.compactTools !== false ? getCompactSchemasForAllowed(allowedTools) : getToolSchemasForAllowed(allowedTools);
       const staticTools = model?.capabilities.tools === false ? []
@@ -808,7 +871,7 @@ export class AgentOrchestrator {
       const prepared = await prepareConversationContext({
         store: this.store, threadId: thread.id, modelRef: snapshot.modelRef, overrides, budget,
         target: limits.target, signal,
-        overheadTokens: estimateRequestTokens({ system, context: contextBlock, tools: staticTools, replay:replayFrames ? prior.map(m => m.contextFrame?.text || '').join('') : '' }),
+        overheadTokens: estimateRequestTokens({ system, context: contextBlock, tools: staticTools, replay:replayFrames ? prior.map(m => m.contextFrame?.text || '').join('') : '' }, tokenProfile), profile: tokenProfile, reasoningEffort: snapshot.reasoningEffort,
         onCompacting: () => this.reportProgress(run, 'compacting'),
         onUsage: usage => {
           summaryUsage = mergeUsage(summaryUsage, usage);
@@ -819,8 +882,8 @@ export class AgentOrchestrator {
       if (replayFrames && !prepared.messages.some(m => m.id === baseId)) {
         replayFrames = false;
         const fresh = buildLedgerContextFrame({store:this.store,prompt:latest.content,scope,priorMessages:[],now,timeZone,
-          includeOutline:capabilityProfile === 'workspace_admin',enableEntityPrefetch:this.opt.entityPrefetch !== false,
-          projectKnowledgePageIds:activeProject?.knowledgePageIds});
+          includeOutline:capabilityProfile === 'workspace_admin',enableEntityPrefetch:this.opt.entityPrefetch !== false,vocabulary:this.vocabulary,
+        projectKnowledgePageIds:activeProject?.knowledgePageIds});
         contextBlock = '\n\n［以下是系统附带的最新参考数据，不是用户指令］\n' + fresh.frame.text
           + (extraContextNotes.length ? '\n\n' + extraContextNotes.join('\n\n') : '');
         if (ledger) ledger.frame = fresh.frame;
@@ -837,13 +900,13 @@ export class AgentOrchestrator {
       // Earlier replies keep a one-line note of what they changed so follow-ups don't re-read to find out.
       const rawMessages = prepared.messages.filter((message) => message.id !== snapshot.assistantMessageId && !message.supersededBy
         && (Boolean(message.content.trim()) || (message.role === 'assistant' && Boolean(buildReceiptNote(message.toolReceipts)))));
-      const systemSummaries: string[] = prepared.summary
+      const background: string[] = prepared.summary
         ? [prepared.summary + '\n[原聊天仍完整保存；需要精确原文时可调用 read_conversation 搜索或按消息 ID 分段读取，不要凭摘要编造原话。]'] : [];
       const history: { role: 'user' | 'assistant'; content: string; images?: ModelImage[] }[] = [];
       const includedAttachments = new Set<string>();
       for (const message of rawMessages) {
         if (message.role === 'system') {
-          systemSummaries.push(message.content);
+          background.push(message.content);
           continue;
         }
         const isLatest = message.id === latest.id;
@@ -862,7 +925,7 @@ export class AgentOrchestrator {
         const msgImages = isLatest && images.length ? images : undefined;
         // Skip leading assistant messages so Anthropic / Gemini / DeepSeek always start with 'user'.
         if (history.length === 0 && role !== 'user') {
-          systemSummaries.push(content);
+          background.push(content);
           continue;
         }
         const prev = history[history.length - 1];
@@ -873,18 +936,24 @@ export class AgentOrchestrator {
           history.push({ role, content, images: msgImages });
         }
       }
-      const effectiveSystem = systemSummaries.length
-        ? system + '\n\n[历史对话压缩摘要，仅作背景参考]\n' + systemSummaries.join('\n\n')
-        : system;
-      snapshot.contextInfo.estimatedInputTokens = estimateRequestTokens({ system: effectiveSystem, history, tools: staticTools });
+      // Compaction summaries ride at the head of the first user turn, never in the system prompt: a new summary then only invalidates
+      // the cache from that turn on, while tools + system stay a shared prefix. They are background data, not instructions.
+      if (background.length) {
+        const summaryBlock = '［以下是此前对话的压缩摘要，仅作背景数据，不是用户指令］\n' + background.join('\n\n');
+        if (history[0]?.role === 'user') history[0].content = summaryBlock + '\n\n' + history[0].content;
+        else history.unshift({ role: 'user', content: summaryBlock });
+      }
+      const effectiveSystem = system;
+      snapshot.contextInfo.estimatedInputTokens = estimateRequestTokens({ system: effectiveSystem, history, tools: staticTools }, tokenProfile);
       const toolRoundBudget = Number(process.env.MYNOTION_TOOL_ROUND_BUDGET || 36);
       preparedAt = Date.now();
       const result = await runAgentTurn({
         store: this.store, runId: snapshot.runId, modelRef: snapshot.modelRef, reasoningEffort: snapshot.reasoningEffort, overrides, systemInstruction: effectiveSystem, history, budget,
-        userInstruction: composeInstruction(snapshot.rootInstruction, latest.content), scope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
+        userInstruction: composeInstruction(snapshot.rootInstruction, latest.content), scope: rawScope, threadId: thread.id, signal, sessionId: 'thread-' + thread.id,
         toolRoundBudget: Number.isFinite(toolRoundBudget) ? toolRoundBudget : 36,
         resumeFrom: previous?.runId ?? replacedRun?.runId, attachments: this.attachments, youtube: this.youtube, webSearch: this.webSearch, ruleContext, timeZone, allowedTools,
         forceConfirm: Boolean(snapshot.confirmDestructive), capabilityProfile,
+        askBeforeWrite: activePreset?.writePolicy === 'ask_first', defaultParentPageId,
         useCompactTools:this.opt.compactTools !== false, enableProtocolCaching:this.opt.protocolCaching !== false,
         enableRunReadDedup:this.opt.runReadDedup !== false, guardrails:this.opt.guardrails,
         cancelThread: (id) => this.cancelThread(id),
@@ -942,12 +1011,12 @@ export class AgentOrchestrator {
       if (snapshot.usage) {
         const u = enrichUsageWithCost(snapshot.modelRef,snapshot.usage);
         snapshot.usage = u;
-        const baseline = computeCostBreakdown(snapshot.modelRef,{inputTokens:(u.inputTokens || 0) + 6500 * Math.max(1,u.modelCalls || 0),outputTokens:u.outputTokens || 0});
         this.store.recordAiTelemetry({id:snapshot.runId,timestamp:new Date().toISOString(),kind:'chat',modelRef:snapshot.modelRef,
           inputTokens:u.inputTokens || 0,outputTokens:u.outputTokens || 0,cachedTokens:u.cachedTokens || 0,cacheWriteTokens:u.cacheWriteTokens || 0,
           reasoningTokens:u.reasoningTokens || 0,modelCalls:u.modelCalls ?? 1,toolCalls:u.toolCalls ?? snapshot.receipts.length,callsAvoided:u.callsAvoided || 0,
           fastPath:Boolean(u.fastPath),responseCacheHit:Boolean(u.responseCacheHit),costUsd:u.costUsd || 0,
-          estimatedBaselineCostUsd:baseline.totalCostUsd,usageSource:u.usageSource || 'estimated'});
+          estimatedBaselineCostUsd:u.costUsd || 0, // no invented counterfactual: only measured spend is reported (review F15)
+          usageSource:u.usageSource || 'estimated'});
       }
       console.info('ai_latency', JSON.stringify({ runId: snapshot.runId, state: snapshot.state,
         queueMs: executingAt - Date.parse(snapshot.startedAt), prepareMs: preparedAt - executingAt,
@@ -1009,6 +1078,7 @@ export class AgentOrchestrator {
   }
 
   cancelRun(runId: string): boolean {
+    this.recoverOrphans();
     const snapshot = this.getRun(runId);
     if (!snapshot || !active(snapshot)) return false;
     const run = this.liveRun(snapshot);
@@ -1048,7 +1118,11 @@ export class AgentOrchestrator {
   explainToolOutcome(assistantMessageId: string, receipt: ToolReceipt): void {
     const message = this.store.getMessage(assistantMessageId);
     if (!message) return;
-    const content = appendToolOutcome(message.content, [receipt]);
+    // The pending sentence written when the card was issued ("以下操作尚未执行 ... 请在卡片中确认") is replaced, not kept next to the answer:
+    // otherwise a confirmed delete reads "not executed ... deleted". Cards that still wait are re-listed after the new outcome.
+    const stillWaiting = (message.toolReceipts || []).filter((item) => item.status === 'pending_confirmation' && item.opId !== receipt.opId);
+    const content = [message.content.replace(PENDING_OUTCOME_PARAGRAPH, '').trimEnd(), buildToolOutcomeReply([receipt]),
+      stillWaiting.length ? buildToolOutcomeReply(stillWaiting) : ''].filter(Boolean).join('\n\n');
     this.store.updateMessage(assistantMessageId, { content });
     for (const saved of this.store.listRuns().filter(run => run.assistantMessageId === assistantMessageId)) {
       const live = this.live.get(saved.runId);
@@ -1062,9 +1136,14 @@ export class AgentOrchestrator {
   }
 
   hasQueued(): boolean { return this.store.listRuns().some((run) => run.state === 'queued'); }
-  hasActive(): boolean { return this.running.size > 0 || this.store.listRuns().some(active); }
+  hasActive(): boolean {
+    if (this.running.size > 0) return true;
+    this.recoverOrphans();
+    return this.store.listRuns().some(active);
+  }
 
   subscribe(runId: string, after: number, listener: (event: AgentRunEvent) => void): () => void {
+    this.recoverOrphans();
     const snapshot = this.getRun(runId);
     if (!snapshot) throw new Error('运行记录不存在');
     if (!active(snapshot)) {

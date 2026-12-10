@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUp,
@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { ChatThread, Page } from '../types/workspace';
 import { NOTION_SPRINGS } from '../lib/motion';
+import { usePersistedScroll } from '../lib/hooks';
 import { wouldCreateCycle } from '../lib/workspaceLogic';
 import { ActionSheet } from './ActionSheet';
 import { ViewportSheet } from './ViewportSheet';
@@ -66,10 +67,20 @@ export function ClaudeChatsListView({
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [quickPrompt, setQuickPrompt] = useState('');
   const [menuThread, setMenuThread] = useState<ChatThread | null>(null);
+  const [confirmDeleteThread, setConfirmDeleteThread] = useState<ChatThread | null>(null);
   const [renamingThread, setRenamingThread] = useState<ChatThread | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [savingRename, setSavingRename] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const hasThreadActions = Boolean(onTogglePinThread || onRenameThread || onDeleteThread);
+  const touch = useRef<{ timer: number; x: number; y: number } | null>(null);
+  const longPressed = useRef(false);
+  const cancelHold = () => {
+    if (touch.current) window.clearTimeout(touch.current.timer);
+    touch.current = null;
+  };
+  useEffect(() => cancelHold, []);
+  const scroll = usePersistedScroll<HTMLDivElement>('mynotion_scroll_chat_list');
 
   const visibleThreads = useMemo(() => {
     return pinnedOnly ? threads.filter((t) => t.pinned) : threads;
@@ -142,7 +153,7 @@ export function ClaudeChatsListView({
       </header>
 
       {/* Scrollable Clean Chat List */}
-      <div className="flex-1 overflow-y-auto px-5 sm:px-8 pt-2 pb-4">
+      <div {...scroll} className="flex-1 overflow-y-auto px-5 sm:px-8 pt-2 pb-4">
         <div className="max-w-[680px] mx-auto">
           <div className="flex items-center justify-between mb-3">
             <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
@@ -169,12 +180,38 @@ export function ClaudeChatsListView({
               {visibleThreads.map((thread) => (
                 <div
                   key={thread.id}
-                  className="group flex items-center gap-1 py-2.5 px-2.5 -mx-2.5 rounded-xl hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors"
+                  className="group flex items-center gap-1 py-2.5 px-2.5 -mx-2.5 rounded-xl hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors [content-visibility:auto] [contain-intrinsic-block-size:48px]"
                 >
                   <button
                     type="button"
-                    onClick={() => onSelectThread(thread)}
-                    className="flex-1 min-w-0 py-1 flex items-center justify-between gap-4 text-left"
+                    onPointerDown={(event) => {
+                      // Long press on touch opens the same menu as the ··· button (release iOS behaviour).
+                      cancelHold();
+                      longPressed.current = false;
+                      if (event.pointerType !== 'touch' || !hasThreadActions) return;
+                      const timer = window.setTimeout(() => {
+                        longPressed.current = true;
+                        setMenuThread(thread);
+                      }, 480);
+                      touch.current = { timer, x: event.clientX, y: event.clientY };
+                    }}
+                    onPointerMove={(event) => {
+                      const hold = touch.current;
+                      if (hold && Math.hypot(hold.x - event.clientX, hold.y - event.clientY) > 10) cancelHold();
+                    }}
+                    onPointerUp={cancelHold}
+                    onPointerCancel={cancelHold}
+                    onContextMenu={(event) => {
+                      if (!hasThreadActions) return;
+                      event.preventDefault();
+                      cancelHold();
+                      setMenuThread(thread);
+                    }}
+                    onClick={(event) => {
+                      if (!longPressed.current || event.detail === 0) onSelectThread(thread);
+                      longPressed.current = false;
+                    }}
+                    className="flex-1 min-w-0 min-h-11 py-1 flex items-center justify-between gap-4 text-left"
                   >
                     <span className="flex items-center gap-2 min-w-0">
                       <span className="text-[15.5px] text-[var(--text-primary)] truncate">
@@ -188,12 +225,12 @@ export function ClaudeChatsListView({
                       {formatClaudeRelativeDate(thread.updatedAt)}
                     </span>
                   </button>
-                  {(onTogglePinThread || onRenameThread || onDeleteThread) && (
+                  {hasThreadActions && (
                     <button
                       type="button"
                       onClick={() => setMenuThread(thread)}
                       aria-label={`管理对话「${thread.title || '新对话'}」`}
-                      className="shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-pressed)] sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                      className="shrink-0 w-11 h-11 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-pressed)] sm:w-8 sm:h-8 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
                     >
                       <MoreHorizontal className="w-4 h-4" />
                     </button>
@@ -279,9 +316,9 @@ export function ClaudeChatsListView({
                 <button
                   type="button"
                   onClick={() => {
-                    const id = menuThread.id;
+                    const target = menuThread;
                     setMenuThread(null);
-                    void onDeleteThread(id);
+                    setConfirmDeleteThread(target);
                   }}
                   className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] text-red-500 hover:bg-red-500/8"
                 >
@@ -290,6 +327,33 @@ export function ClaudeChatsListView({
                 </button>
               </>
             )}
+          </div>
+        )}
+      </ActionSheet>
+
+      {/* Deleting a conversation cannot be undone, so it always takes a second, explicit tap. */}
+      <ActionSheet
+        open={Boolean(confirmDeleteThread)}
+        title="删除对话？"
+        subtitle={confirmDeleteThread ? `「${confirmDeleteThread.title || '新对话'}」及其消息会被永久删除，无法撤销。` : undefined}
+        onClose={() => setConfirmDeleteThread(null)}
+      >
+        {confirmDeleteThread && onDeleteThread && (
+          <div className="flex justify-end gap-2 px-1 pb-1">
+            <button type="button" className="min-h-11 px-4 rounded-xl hover:bg-[var(--surface-hover)]" onClick={() => setConfirmDeleteThread(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="min-h-11 px-4 rounded-xl text-red-500 hover:bg-red-500/8"
+              onClick={() => {
+                const id = confirmDeleteThread.id;
+                setConfirmDeleteThread(null);
+                void onDeleteThread(id);
+              }}
+            >
+              确认删除
+            </button>
           </div>
         )}
       </ActionSheet>
@@ -347,6 +411,9 @@ export function ClaudeChatsListView({
 interface ClaudeNotesListViewProps {
   pages: Page[];
   activePageId?: string | null;
+  /** Expanded tree rows, owned by App so they survive switching tabs (release iOS behaviour). */
+  expandedIds?: Record<string, boolean>;
+  onToggleExpanded?: (id: string) => void;
   showSidebarToggle?: boolean;
   onOpenSidebar?: () => void;
   onOpenPage: (pageId: string) => void;
@@ -363,6 +430,8 @@ interface ClaudeNotesListViewProps {
 export function ClaudeNotesListView({
   pages,
   activePageId,
+  expandedIds: controlledExpandedIds,
+  onToggleExpanded,
   showSidebarToggle,
   onOpenSidebar,
   onOpenPage,
@@ -375,7 +444,13 @@ export function ClaudeNotesListView({
   onOpenSearch,
 }: ClaudeNotesListViewProps) {
   const [favoritesOnly, setFavoritesOnly] = useState(false);
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [localExpandedIds, setLocalExpandedIds] = useState<Record<string, boolean>>({});
+  const expandedIds = controlledExpandedIds ?? localExpandedIds;
+  const toggleExpanded = (id: string) => {
+    if (onToggleExpanded) onToggleExpanded(id);
+    else setLocalExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+  const scroll = usePersistedScroll<HTMLDivElement>('mynotion_scroll_notes');
   const [menuPage, setMenuPage] = useState<Page | null>(null);
   const [renamingPage, setRenamingPage] = useState<Page | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -451,7 +526,7 @@ export function ClaudeNotesListView({
           {hasChildren ? (
             <button
               type="button"
-              onClick={() => setExpandedIds((prev) => ({ ...prev, [page.id]: !prev[page.id] }))}
+              onClick={() => toggleExpanded(page.id)}
               aria-label={isExpanded ? '折叠子页面' : '展开子页面'}
               className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--surface-pressed)] shrink-0 transition-colors"
             >
@@ -487,7 +562,7 @@ export function ClaudeNotesListView({
               type="button"
               onClick={() => setMenuPage(page)}
               aria-label={`管理笔记「${page.title || '无标题'}」`}
-              className="shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-pressed)] sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+              className="shrink-0 w-11 h-11 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-pressed)] sm:w-8 sm:h-8 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
             >
               <MoreHorizontal className="w-4 h-4" />
             </button>
@@ -556,7 +631,7 @@ export function ClaudeNotesListView({
       </header>
 
       {/* Scrollable Clean Notes List */}
-      <div className="flex-1 overflow-y-auto px-5 sm:px-8 pt-2 pb-24">
+      <div {...scroll} className="flex-1 overflow-y-auto px-5 sm:px-8 pt-2 pb-24">
         <div className="max-w-[680px] mx-auto">
           <div className="flex items-center justify-between mb-3">
             <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">

@@ -1,3 +1,11 @@
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: same-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Strict-Transport-Security: max-age=31536000
+
 /
   Cache-Control: no-cache, no-store, must-revalidate
 
@@ -26,6 +34,9 @@
   Cache-Control: no-cache, no-store, must-revalidate
 
 /pwa-update-policy.js
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/theme-boot.js
   Cache-Control: no-cache, no-store, must-revalidate
 
 /manifest.webmanifest

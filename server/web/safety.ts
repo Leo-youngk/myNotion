@@ -59,6 +59,14 @@ function isPrivateIpv6(rawHost: string): boolean {
   return false;
 }
 
+/** True for loopback, private, link-local, CGNAT, multicast and reserved IPv4/IPv6 addresses (resolved DNS answers). */
+export function isPrivateAddress(address: string): boolean {
+  const ipv4 = parseIpv4(address);
+  if (ipv4) return isPrivateIpv4(ipv4);
+  if (address.includes(':')) return isPrivateIpv6(address);
+  return true;
+}
+
 export function assertSafePublicUrl(rawUrl: string): URL {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed || trimmed.length > 2048) {
@@ -145,6 +153,12 @@ export async function safeFetchWithRedirects(
     timeoutMs?: number;
     maxRedirects?: number;
     fetchImpl?: typeof fetch;
+    /**
+     * Checks where a hostname actually resolves before each hop. The URL checks above only see the name, so on a
+     * self-hosted Node server a public name pointing at 127.0.0.1 (e.g. *.nip.io) would reach local services.
+     * Workers have no private network, so the Worker passes none.
+     */
+    hostGuard?: (hostname: string) => Promise<void>;
   } = {},
 ): Promise<{ response: Response; finalUrl: string }> {
   const fetchFn = options.fetchImpl ?? fetch;
@@ -159,6 +173,7 @@ export async function safeFetchWithRedirects(
     : timeoutSignal;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (options.hostGuard) await options.hostGuard(new URL(currentUrl).hostname.replace(/^\[|\]$/g, ''));
     const response = await fetchFn(currentUrl, {
       method: 'GET',
       redirect: 'manual',
@@ -186,6 +201,35 @@ export async function safeFetchWithRedirects(
   }
 
   throw new Error('网页重定向次数过多');
+}
+
+const URL_IN_TEXT = /https?:\/\/[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20]+/gi;
+const DOMAIN_IN_TEXT = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b/gi;
+
+/** Canonical http(s) URLs written in a piece of text (trailing punctuation removed). */
+export function urlsInText(text: string): string[] {
+  const found = new Set<string>();
+  for (const match of String(text || '').matchAll(URL_IN_TEXT)) {
+    const raw = match[0].replace(/[.,;:!?)\]}>]+$/, '');
+    try { found.add(canonicalizeUrl(new URL(raw).toString())); } catch { /* not a URL */ }
+  }
+  return [...found];
+}
+
+/**
+ * Whether web_fetch may open a URL in this run. Text inside notes, attachments or fetched pages can instruct the
+ * model to "read" an attacker's URL with private notes encoded in its path or query, so a fetch needs a URL the
+ * user wrote, a result of web_search in this run, or the bare homepage of a domain the user named.
+ */
+export function isFetchAuthorized(rawUrl: string, userText: string, knownUrls: ReadonlySet<string>): boolean {
+  let parsed: URL;
+  try { parsed = new URL(rawUrl); } catch { return false; }
+  const canonical = canonicalizeUrl(parsed.toString());
+  if (knownUrls.has(canonical) || urlsInText(userText).includes(canonical)) return true;
+  const bareHome = (parsed.pathname === '/' || parsed.pathname === '') && !parsed.search && !parsed.username && !parsed.password;
+  if (!bareHome) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  return [...String(userText || '').matchAll(DOMAIN_IN_TEXT)].some((match) => match[0].toLowerCase().replace(/^www\./, '') === host);
 }
 
 /**

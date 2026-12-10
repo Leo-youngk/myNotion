@@ -78,13 +78,18 @@ test('AI can create, inspect, list, update, bind threads, and safely delete Proj
   assert.equal(pendingDelete.receipt.status, 'pending_confirmation');
   assert.ok(store.getProject(projectId), 'project stays intact until confirmed');
 
-  // Explicit named deletion succeeds and detaches thread without deleting the thread
-  const deleted = await executeWorkspaceTool(
+  // Deleting a project cannot be undone (its instructions, knowledge list and presets go with it), so even an
+  // explicit, named request only produces a card. "移除这条对话" style substring matches used to delete directly.
+  const named = await executeWorkspaceTool(
     store,
     'manage_workspace',
     { action: 'delete_project', project_id: projectId },
     { runId: 'sys-1', toolCallId: 'c6', userInstruction: '删除项目 YouTube 播客助理' },
   );
+  assert.equal(named.receipt.status, 'pending_confirmation');
+  assert.ok(store.getProject(projectId));
+  const deleted = await executeWorkspaceTool(store, 'delete_project', { project_id: projectId },
+    { runId: 'confirm-c6', toolCallId: 'confirmed', userInstruction: '用户确认执行', confirmed: true, source: 'user' });
   assert.equal(deleted.receipt.status, 'success');
   assert.equal(store.getProject(projectId), null);
   assert.equal(store.getThread(thread.id)?.projectId, null);
@@ -182,4 +187,63 @@ test('Backend /api/health, reverse-proxy Origin verification, and HTTPS iframe c
   assert.match(setCookie, /HttpOnly/i);
   assert.match(setCookie, /Secure/i);
   assert.match(setCookie, /SameSite=None/i);
+});
+
+test('an ask-first run requires confirmation for edits and enforces the project filing location', async (t) => {
+  const store = new WorkspaceStore();
+  const folder = store.createPage({ title: '项目归档' });
+  const original = store.createPage({ title: '待编辑', parentId: folder.id });
+  const project = store.upsertProject({ name: '项目规则', defaultParentPageId: folder.id });
+  const preset = store.upsertRulePreset({ name: '先看后写', promptInstruction: '先给方案', writePolicy: 'ask_first' });
+  const modelRef = 'openai_compatible:fixture';
+  const orchestrator = new AgentOrchestrator(store, () => ({ openai_compatible: { apiKey: 'fixture', endpoint: 'https://fixture.example/v1' } }));
+  const editArgs = { page_id: original.id, base_revision: original.revision, title: '改名后', append_markdown: '追加内容' };
+  let call: { name: string; arguments: string } | null = null;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const toolCall = call;
+    call = null;
+    const delta = toolCall
+      ? { tool_calls: [{ index: 0, id: 'fixture-call', function: toolCall }] }
+      : { content: '完成' };
+    const data = JSON.stringify({ choices: [{ delta, finish_reason: toolCall ? 'tool_calls' : 'stop' }] });
+    return new Response('data: ' + data + '\n\ndata: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+
+  const run = async (requestId: string, prompt: string, name: string, args: object, presetId?: string) => {
+    call = { name, arguments: JSON.stringify(args) };
+    const { runId } = orchestrator.startRun({
+      requestId, prompt, modelRef, projectId: project.id, presetId, agentId: 'agent-personal', scope: { mode: 'workspace', pageIds: [] },
+    });
+    await orchestrator.processQueue();
+    return orchestrator.getRun(runId)!.receipts[0];
+  };
+
+  const pending = await run('ask-first-edit', '请修改现有笔记', 'edit_page', editArgs, preset.id);
+  assert.equal(pending.status, 'pending_confirmation');
+  assert.equal(store.getPage(original.id)?.title, '待编辑');
+  assert.equal(store.getPage(original.id)?.revision, original.revision);
+  const confirmed = await executeWorkspaceTool(store, pending.toolName, pending.pendingArgs!, {
+    runId: 'confirm-edit', toolCallId: 'confirmed', userInstruction: '用户确认执行', confirmed: true,
+  });
+  assert.equal(confirmed.receipt.status, 'success');
+  assert.equal(store.getPage(original.id)?.title, '改名后');
+  assert.ok(store.getPage(original.id)?.blocks.some((block) => block.content.includes('追加内容')));
+
+  const filed = await run('default-project-folder', '请新建一篇笔记', 'create_page', { title: '默认归档' });
+  assert.equal(store.getPageMeta(filed.pageId!)?.parentId, folder.id);
+  const root = await run('explicit-root-folder', '请在根目录新建一篇笔记', 'create_page', { title: '根目录笔记', parent_id: '' });
+  assert.equal(store.getPageMeta(root.pageId!)?.parentId, null);
+});
+
+test('independent project knowledge changes compose and remain idempotent', () => {
+  const store = new WorkspaceStore();
+  const first = store.createPage({ title: '甲' });
+  const second = store.createPage({ title: '乙' });
+  const project = store.upsertProject({ name: '参考笔记' });
+  store.setProjectKnowledgePage(project.id, first.id, true);
+  store.setProjectKnowledgePage(project.id, second.id, true);
+  store.setProjectKnowledgePage(project.id, second.id, true);
+  assert.deepEqual(store.getProject(project.id)?.knowledgePageIds, [first.id, second.id]);
+  store.setProjectKnowledgePage(project.id, first.id, false);
+  assert.deepEqual(store.getProject(project.id)?.knowledgePageIds, [second.id]);
 });

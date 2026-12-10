@@ -251,13 +251,13 @@ test('stream completion preserves code DOM, expansion and user wrap choice', asy
   // Bundle CSS as empty for a DOM lifecycle test; the production Vite build verifies its real styles.
   const { build } = await import('esbuild');
   const { mkdir, writeFile, unlink } = await import('node:fs/promises');
-  const { pathToFileURL } = await import('node:url');
+  const { fileURLToPath } = await import('node:url');
   const directory = new URL('../../node_modules/.cache/mynotion-tests/', import.meta.url);
   await mkdir(directory, { recursive: true });
   const target = new URL(`markdown-${process.pid}.mjs`, directory);
-  const result = await build({ entryPoints: [new URL('../components/Markdown.tsx', import.meta.url).pathname], bundle: true, write: false, format: 'esm', platform: 'node', target: 'node22', loader: { '.css': 'empty' }, external: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'lucide-react', 'motion/react'], mainFields: ['module', 'main'], logLevel: 'silent' });
+  const result = await build({ entryPoints: [fileURLToPath(new URL('../components/Markdown.tsx', import.meta.url))], bundle: true, write: false, format: 'esm', platform: 'node', target: 'node22', loader: { '.css': 'empty' }, external: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'lucide-react', 'motion/react'], mainFields: ['module', 'main'], logLevel: 'silent' });
   await writeFile(target, result.outputFiles[0].contents);
-  const { StreamingMarkdown, Markdown } = await import(pathToFileURL(target.pathname).href);
+  const { StreamingMarkdown, Markdown } = await import(target.href);
   const text = '```ts\n' + Array.from({ length: 30 }, (_, i) => `const value${i} = ${i};`).join('\n') + '\n```';
   const fixture = await renderSheets(React.createElement(StreamingMarkdown, { text, streaming: true }));
   try {
