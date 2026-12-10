@@ -1,6 +1,6 @@
-import React, { useEffect, useId, useState } from 'react';
-import { AiActivityIndicator } from './AiActivityIndicator';
+import React, { memo, useEffect, useId, useState } from 'react';
 import { PageIcon } from './PageIcon';
+import { AgentAvatarBadge, type NotionAiMood } from './AiAvatars';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
@@ -12,6 +12,7 @@ import type { ToolReceipt } from '../types/workspace';
 import { NOTION_SPRINGS } from '../lib/motion';
 import type { AiRunProgress } from '../types/workspace';
 import { describeRunProgress, type RunConnection } from '../lib/aiProgress';
+import { buildFlowSteps, type FlowStep, type LiveToolCall } from '../lib/aiFlow';
 
 /**
  * The text a choice button will send as the user's next message. The reply behind a button is written by the model, and a run started from
@@ -29,6 +30,12 @@ interface AiThinkingActivityProps {
   activeToolName: string | null;
   /** What the running tool works on (search query, site), from the tool_start event. */
   activeToolDetail?: string | null;
+  /** Calls that started (tool_start with an id) and have no receipt yet. */
+  liveTools?: readonly LiveToolCall[];
+  /** The agent's icon (`notion-ai`, `avatar:<id>` or an emoji); the waiting mark is that avatar, unchanged. */
+  avatarIcon?: string | null;
+  /** How the reply ended, once it has. */
+  outcome?: 'complete' | 'error' | 'interrupted';
   receipts: ToolReceipt[];
   elapsedMs?: number;
   hasBoundPages: boolean;
@@ -131,10 +138,105 @@ const WRITE_TOOL_NAMES = new Set([
   'workspace_batch',
 ]);
 
-function formatElapsedZh(ms: number): string {
-  const sec = Math.max(1, Math.round(ms / 1000));
-  return `耗时 ${sec} 秒`;
+const stepTitle = (toolName: string) => (TOOL_STATUS_LABELS[toolName] || '正在处理工作区任务').replace(/^正在/, '');
+
+/** Steps shown while a task runs on its own; the rest stay one tap away. */
+const LIVE_STEP_WINDOW = 5;
+
+/** The user's AI avatar as the waiting mark: the existing artwork and colours, with a slow tilt while work is running. */
+const FlowMark = memo(function FlowMark({ icon, mood, live }: { icon?: string | null; mood: NotionAiMood; live: boolean }) {
+  return (
+    <span className="ai-flow-mark" data-live={live ? '' : undefined} data-still={live ? undefined : ''} aria-hidden="true">
+      <AgentAvatarBadge icon={icon || 'notion-ai'} size={22} mood={mood} />
+    </span>
+  );
+});
+
+/** Three breathing dots after the stage label; a fixed footprint so the row never shifts. */
+function BreathingDots({ label }: { label: string }) {
+  return (
+    <span role="status" aria-label={label} data-ai-activity="" className="ai-flow-dots">
+      <span aria-hidden="true" /><span aria-hidden="true" /><span aria-hidden="true" />
+    </span>
+  );
 }
+
+/** Real elapsed time since the run started. Owns its one-second timer, so only this text node re-renders. */
+const ElapsedTicker = memo(function ElapsedTicker({ startedAt }: { startedAt?: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = () => { if (document.visibilityState !== 'hidden') setNow(Date.now()); };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
+  }, []);
+  const started = Date.parse(startedAt || '');
+  const seconds = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 1000)) : 0;
+  return <span className="ai-flow-elapsed" data-ai-elapsed="">{seconds >= 1 ? `${seconds}s` : ''}</span>;
+});
+
+/**
+ * A clock that only advances at the given seconds after start (8 s: mention it continues in the background; 30 s: say
+ * the reply is slow). The label never needs a per-second render.
+ */
+function useStageClock(startedAt: string | undefined, active: boolean, marks: readonly number[]) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!active) return;
+    const start = Date.parse(startedAt || '');
+    if (!Number.isFinite(start)) return;
+    const next = marks.map((s) => start + s * 1000).find((at) => at > Date.now());
+    if (next === undefined) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), next - Date.now() + 25);
+    return () => window.clearTimeout(timer);
+  }, [startedAt, active, marks, now]);
+  return active ? Math.max(now, Date.now()) : now;
+}
+const STAGE_MARKS = [8, 30] as const;
+
+const sameStep = (a: FlowStep, b: FlowStep) => a.key === b.key && a.state === b.state && a.title === b.title && a.detail === b.detail
+  && a.count === b.count && a.moreChips === b.moreChips && a.chips.length === b.chips.length
+  && a.chips.every((chip, i) => chip.key === b.chips[i].key && chip.label === b.chips[i].label && chip.icon === b.chips[i].icon);
+
+/** Steps are rebuilt from events on every render; a row re-renders only when its own content changed. */
+const FlowStepRow = memo(function FlowStepRow({ step, reduceMotion, onOpenPage }: { step: FlowStep; reduceMotion: boolean; onOpenPage: (pageId: string) => void }) {
+  return (
+    <motion.li
+      className="ai-flow-step"
+      data-state={step.state}
+      data-ai-step=""
+      initial={reduceMotion ? false : { opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={reduceMotion ? undefined : { opacity: 0, transition: { duration: 0.18 } }}
+      transition={{ duration: 0.24, ease: [0, 0, 0.2, 1] }}
+    >
+      <span className="ai-flow-node" aria-hidden="true" />
+      <div className="ai-flow-step-row">
+        <span className="ai-flow-step-title">{step.title}{step.count > 1 ? <span className="ai-flow-step-count"> ×{step.count}</span> : null}</span>
+        <span className="ai-flow-step-status">
+          {step.state === 'active' ? <span className="ai-flow-spinner" role="img" aria-label="进行中" />
+            : step.state === 'error' ? <span>未完成</span>
+              : <Check className="w-3 h-3" aria-label="已完成" />}
+        </span>
+      </div>
+      {step.detail && <div className="ai-flow-step-detail">{step.detail}</div>}
+      {step.chips.length > 0 && (
+        <div className="ai-flow-chips">
+          {step.chips.map((chip) => chip.pageId ? (
+            <button key={chip.key} type="button" className="ai-flow-chip" onClick={() => onOpenPage(chip.pageId!)}>
+              {chip.icon && <PageIcon icon={chip.icon} />}
+              <span>{chip.label}</span>
+            </button>
+          ) : (
+            <span key={chip.key} className="ai-flow-chip">{chip.label}</span>
+          ))}
+          {step.moreChips > 0 && <span className="ai-flow-chip ai-flow-chip-more">+{step.moreChips}</span>}
+        </div>
+      )}
+    </motion.li>
+  );
+}, (prev, next) => prev.reduceMotion === next.reduceMotion && prev.onOpenPage === next.onOpenPage && sameStep(prev.step, next.step));
 
 /**
  * Native Notion AI Minimalist Thinking & Agent Step Timeline (Video 00:14, 00:33-01:02).
@@ -147,6 +249,9 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   hasContent,
   activeToolName,
   activeToolDetail,
+  liveTools = [],
+  avatarIcon,
+  outcome = 'complete',
   receipts,
   elapsedMs,
   hasBoundPages,
@@ -160,21 +265,13 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   confirmationsExpired = false,
   section = 'all',
 }) => {
-  const [traceExpanded, setTraceExpanded] = useState(false);
+  /** The user's own open/closed choice; until they make one, the timeline opens while a task runs and folds when the answer starts. */
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const [traceSeen, setTraceSeen] = useState(isStreaming || receipts.length > 0 || (elapsedMs ?? 0) >= 900);
   const traceId = useId();
   const [pickedChoices, setPickedChoices] = useState<Record<string, string>>({});
   const [confirmBusyOpId, setConfirmBusyOpId] = useState<string | null>(null);
-  const [clock, setClock] = useState(Date.now);
-
-  useEffect(() => {
-    if (!isStreaming || section === 'cards') return;
-    const tick = () => { if (document.visibilityState !== 'hidden') setClock(Date.now()); };
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    document.addEventListener('visibilitychange', tick);
-    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
-  }, [isStreaming, section]);
+  const clock = useStageClock(runStartedAt, isStreaming && section !== 'cards', STAGE_MARKS);
 
   useEffect(() => {
     if (isStreaming || receipts.length > 0 || (elapsedMs ?? 0) >= 900) setTraceSeen(true);
@@ -220,13 +317,25 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
       });
   };
 
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = Boolean(useReducedMotion());
+  const steps = buildFlowSteps({
+    receipts, live: isStreaming ? liveTools : [], titleOf: stepTitle,
+    pendingToolName: isStreaming ? activeToolName : null, pendingDetail: isStreaming ? activeToolDetail : null,
+  });
+  const hasSteps = steps.length > 0;
+  const autoOpen = isStreaming && !hasContent && hasSteps;
+  const open = hasSteps && (userOpen ?? autoOpen);
   const liveProgress = describeRunProgress({ progress, connection, startedAt: runStartedAt, now: clock,
-    activeToolLabel: activeToolName ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务' : undefined,
+    // With the timeline open, the running step names the tool; the header names the stage.
+    activeToolLabel: activeToolName && !open ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务' : undefined,
     activeToolName, activeToolDetail, lastReceipt: receipts[receipts.length - 1],
     completedSteps: receipts.filter(receipt => receipt.status === 'success').length,
-    hasContent, thinking: thinkingElapsedMs !== undefined });
+    hasContent, thinking: thinkingElapsedMs !== undefined, toolRunning: steps.some((step) => step.state === 'active') });
   const activeLabel = liveProgress.label;
+  const reconnecting = connection === 'reconnecting' || connection === 'paused';
+  // A quick wait is just the mark, the stage and the time (spec A). A line below appears only for something real:
+  // a lost connection, the sources a search found, or a wait long enough that leaving the page is worth knowing.
+  const showDetail = isStreaming && (reconnecting || (!hasContent && !open && (activeLabel.startsWith('已找到') || liveProgress.elapsedSeconds >= 8)));
 
   // Post-reply action cards: actual mutations, interactive choice prompts, pending/cancelled confirmations,
   // or UNRECOVERED failed WRITE operations. Read-only misses and transient retries that later succeeded
@@ -245,17 +354,14 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
     }
     return false;
   });
-  const traceSteps = receipts;
-
   const showLiveTrace = isStreaming;
   const showCompletedTrace =
-    !isStreaming && (traceSteps.length > 0 || (elapsedMs !== undefined && elapsedMs >= 900));
+    !isStreaming && (hasSteps || outcome !== 'complete' || (elapsedMs !== undefined && elapsedMs >= 900));
 
   const renderTrace = section === 'all' || section === 'trace';
   const renderCards = section === 'all' || section === 'cards';
 
   const hasTraceUi = renderTrace && (traceSeen || showLiveTrace || showCompletedTrace);
-  const hasDetails = traceSteps.length > 0 || Boolean(activeToolName);
   const hasCardsUi = renderCards && writeOrConfirmReceipts.length > 0;
 
   if (!hasTraceUi && !hasCardsUi) {
@@ -264,120 +370,72 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
 
   return (
     <div className="space-y-2">
-      {/* 1. Minimalist Live / Completed Thinking & Step Timeline (Video 00:14, 00:33-01:00) */}
-      {hasTraceUi && (
-        <div data-ai-trace="">
-          <button
-            type="button"
-            onClick={() => setTraceExpanded((v) => !v)}
-            aria-expanded={hasDetails ? traceExpanded : undefined}
-            aria-controls={hasDetails ? traceId : undefined}
-            disabled={!hasDetails}
-            className="h-6 max-w-full min-w-0 inline-flex items-center gap-1 text-[14px] leading-6 text-[#8F8E8A] dark:text-[#8E8C87] hover:text-[#191919] dark:hover:text-[#EBEBEB] transition-colors"
-          >
-            {showLiveTrace ? (
-              <>
-                <span role="status" aria-live="polite" className="min-w-0 inline-flex items-center gap-2">
-                  <AiActivityIndicator label={activeLabel} />
-                  <span className="relative min-w-0 overflow-hidden">
+      {/* 1. Waiting flow: avatar mark, stage, real elapsed time; a timeline of real tool events that folds into one line. */}
+      {hasTraceUi && (() => {
+        const seconds = elapsedMs !== undefined && elapsedMs >= 900 ? Math.max(1, Math.round(elapsedMs / 1000)) : 0;
+        const doneLabel = (outcome === 'error' ? '未完成' : outcome === 'interrupted' ? '已停止' : '已完成')
+          + (seconds ? ` · ${seconds} 秒` : hasSteps ? ` · ${steps.length} 个步骤` : '');
+        const mood: NotionAiMood = !showLiveTrace ? 'idle' : hasContent ? 'writing' : 'thinking';
+        const visibleSteps = userOpen === true || !isStreaming ? steps : steps.slice(-LIVE_STEP_WINDOW);
+        const hiddenSteps = steps.length - visibleSteps.length;
+        return (
+          <div data-ai-trace="" className="ai-flow" data-live={showLiveTrace ? '' : undefined}>
+            <button
+              type="button"
+              onClick={() => setUserOpen(!open)}
+              aria-expanded={hasSteps ? open : undefined}
+              aria-controls={hasSteps ? traceId : undefined}
+              disabled={!hasSteps}
+              className="ai-flow-head"
+            >
+              <FlowMark icon={avatarIcon} mood={mood} live={showLiveTrace} />
+              {showLiveTrace ? (
+                <>
+                  <span aria-live="polite" className="ai-flow-label-wrap">
                     <AnimatePresence initial={false} mode="popLayout">
                       <motion.span
                         key={activeLabel}
                         aria-hidden="true"
                         data-ai-progress-label=""
-                        className="block truncate notion-shimmer-text"
-                        initial={reduceMotion ? false : { opacity: 0, y: 4 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
-                        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+                        className="ai-flow-label"
+                        initial={reduceMotion ? false : { opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0, transition: { duration: 0.24, ease: [0, 0, 0.2, 1] } }}
+                        exit={reduceMotion ? undefined : { opacity: 0, y: -4, transition: { duration: 0.18 } }}
                       >
                         {activeLabel}
                       </motion.span>
                     </AnimatePresence>
+                    <BreathingDots label={activeLabel} />
                   </span>
-                </span>
-                {liveProgress.showElapsed && (
-                  <span aria-hidden="true" className="shrink-0 pl-1 text-[12px] tabular-nums text-[#A5A4A0]">{liveProgress.elapsedSeconds} 秒</span>
-                )}
-              </>
-            ) : (
-              <span className="truncate tabular-nums">
-                {elapsedMs !== undefined && elapsedMs >= 900
-                  ? traceSteps.length > 0
-                    ? `${formatElapsedZh(elapsedMs)} · ${traceSteps.length} 个步骤`
-                    : formatElapsedZh(elapsedMs)
-                  : traceSteps.length ? `已运行 ${traceSteps.length} 个步骤` : '已完成'}
-              </span>
+                  <ElapsedTicker startedAt={runStartedAt} />
+                </>
+              ) : (
+                <span className="ai-flow-label ai-flow-label-done tabular-nums">{doneLabel}</span>
+              )}
+              {hasSteps && <ChevronRight className="ai-flow-chevron" aria-hidden="true" />}
+            </button>
+
+            {showDetail && (
+              <div data-ai-wait-detail="" className="ai-flow-detail">{liveProgress.detail}</div>
             )}
-            {hasDetails && (
-              <ChevronRight
-                className={`w-3.5 h-3.5 text-[#A5A4A0] transition-transform duration-200 ease-out ${
-                  traceExpanded ? 'rotate-90' : 'rotate-0'
-                }`}
-              />
-            )}
-          </button>
 
-          {showLiveTrace && (
-            <div data-ai-wait-detail="" className="h-5 max-w-full truncate text-[12px] leading-5 text-[#A5A4A0] dark:text-[#8E8C87]">
-              {liveProgress.detail}
-            </div>
-          )}
-
-          <AnimatePresence initial={false}>
-            {traceExpanded && (traceSteps.length > 0 || activeToolName) && (
-              <motion.div
-                key="step-timeline"
-                id={traceId}
-                data-ai-trace-details=""
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={NOTION_SPRINGS.disclosure}
-                className="overflow-hidden"
-              >
-                <div className="mt-1.5 ml-1.5 pl-4 border-l border-black/[0.08] dark:border-white/[0.10] space-y-1.5 py-0.5">
-                  {traceSteps.map((rec) => (
-                    <div
-                      key={rec.opId}
-                      className="flex items-center gap-1.5 text-[13.5px] leading-[1.45] text-[#8F8E8A] dark:text-[#9B9A97]"
-                    >
-                      {rec.status === 'error' && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500/80 shrink-0" aria-hidden="true" />
-                      )}
-                      <span className="truncate">{rec.summary}</span>
-                      {rec.citations && rec.citations.length > 0 && (
-                        <span className="shrink-0 text-[12px] text-[#A5A4A0] tabular-nums">
-                          · {rec.citations.length} 个来源
-                        </span>
-                      )}
-                      {rec.pageId && rec.pageTitle && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenPage(rec.pageId!)}
-                          className="shrink-0 inline-flex items-center gap-1 text-[#37352F] dark:text-[#E3E3E0] underline decoration-black/25 dark:decoration-white/25 underline-offset-2 hover:text-[#191919]"
-                        >
-                          {rec.pageIcon && <PageIcon icon={rec.pageIcon} />}
-                          <span className="max-w-[160px] truncate">{rec.pageTitle}</span>
-                        </button>
-                      )}
-                    </div>
-                  ))}
-
-                  {showLiveTrace && activeToolName && (
-                    <div className="text-[13.5px] leading-[1.45]">
-                      <span className="notion-shimmer-text">
-                        {TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务'}
-                        {activeToolDetail ? `：${activeToolDetail}` : ''}
-                      </span>
-                    </div>
-                  )}
+            {(showLiveTrace || hasSteps) && (
+              <div id={traceId} className="ai-flow-panel" data-open={open ? '' : undefined} data-ai-trace-details={open ? '' : undefined}>
+                <div inert={!open} aria-hidden={!open}>
+                  <ol className="ai-flow-steps">
+                    {hiddenSteps > 0 && <li className="ai-flow-more">已完成更早的 {hiddenSteps} 个步骤</li>}
+                    <AnimatePresence initial={false}>
+                      {visibleSteps.map((step) => (
+                        <FlowStepRow key={step.key} step={step} reduceMotion={reduceMotion} onOpenPage={onOpenPage} />
+                      ))}
+                    </AnimatePresence>
+                  </ol>
                 </div>
-              </motion.div>
+              </div>
             )}
-          </AnimatePresence>
-        </div>
-      )}
+          </div>
+        );
+      })()}
 
       {/* 2. Native Notion Post-Reply Cards: Interactive Choices, Page Actions & Confirmations */}
       {hasCardsUi && (

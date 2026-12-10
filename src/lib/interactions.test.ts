@@ -191,23 +191,43 @@ const traceProps = {
   onOpenPage: () => {}, onUndoReceipt: () => {}, onConfirmTool: () => {}, section: 'trace' as const,
 };
 const receipt = (opId: string): import('../types/workspace').ToolReceipt => ({ opId, toolName: 'search_workspace', status: 'success', summary: '搜索完成' });
-test('task steps stay collapsed as receipts arrive, and a manual expansion survives first text and completion', async () => {
+test('a task timeline opens while the task runs, folds when the answer starts, and a manual choice survives first text and completion', async () => {
   const fixture = await renderSheets(React.createElement(AiThinkingActivity, traceProps));
   try {
     const trace = fixture.host.querySelector('[data-ai-trace]');
-    const props = { ...traceProps, receipts: [receipt('a'), receipt('b')] };
+    assert.equal(fixture.host.querySelectorAll('[data-ai-step]').length, 0, 'a plain wait has no timeline (spec A)');
+    const props = { ...traceProps, receipts: [receipt('a'), { ...receipt('b'), toolName: 'get_page', summary: '已读取「周会」' }] };
     await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, props)); });
     const toggle = fixture.host.querySelector<HTMLButtonElement>('[data-ai-trace] button')!;
-    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-    assert.equal(fixture.host.querySelector('[data-ai-trace-details]'), null);
-    await act(async () => toggle.click());
-    const details = fixture.host.querySelector('[data-ai-trace-details]');
-    assert.ok(details);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'real tool events open the timeline (spec C)');
+    const panel = fixture.host.querySelector('.ai-flow-panel');
+    assert.ok(fixture.host.querySelector('[data-ai-trace-details]'));
+    assert.deepEqual([...fixture.host.querySelectorAll('[data-ai-step] .ai-flow-step-title')].map((n) => n.textContent), ['搜索工作区', '读取页面']);
     await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...props, hasContent: true })); });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'the first text folds the record into one line');
+    assert.equal(fixture.host.querySelector('.ai-flow-panel'), panel, 'folding keeps the panel mounted (no remount, no replay)');
     assert.equal(fixture.host.querySelector('[data-ai-trace]'), trace);
-    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...props, hasContent: true, isStreaming: false, elapsedMs: 4200 })); });
+    await act(async () => toggle.click());
     assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    const details = fixture.host.querySelector('[data-ai-trace-details]');
+    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...props, hasContent: true, isStreaming: false, elapsedMs: 13200 })); });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'the user opened it: completion does not fold it');
     assert.equal(fixture.host.querySelector('[data-ai-trace-details]'), details);
+    assert.match(toggle.textContent || '', /已完成 · 13 秒/);
+  } finally { await fixture.close(); }
+});
+
+test('a timeline the user folded during a task stays folded as more steps arrive', async () => {
+  const props = { ...traceProps, receipts: [receipt('a')] };
+  const fixture = await renderSheets(React.createElement(AiThinkingActivity, props));
+  try {
+    const toggle = fixture.host.querySelector<HTMLButtonElement>('[data-ai-trace] button')!;
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    await act(async () => toggle.click());
+    await act(async () => { fixture.root.render(React.createElement(AiThinkingActivity, { ...props, receipts: [receipt('a'), { ...receipt('c'), toolName: 'get_page' }] })); });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    const panel = fixture.host.querySelector('.ai-flow-panel > div')!;
+    assert.equal(panel.getAttribute('aria-hidden'), 'true', 'a folded timeline is hidden from assistive tech');
   } finally { await fixture.close(); }
 });
 
@@ -328,14 +348,56 @@ test('waiting status shows a real stage beside the animation, keeps the trace co
     assert.equal(indicator.textContent, '');
     assert.equal(indicator.getAttribute('aria-label'), '已收到，马上开始');
     assert.equal(fixture.host.querySelector('[data-ai-progress-label]')?.textContent, '已收到，马上开始');
-    assert.ok(fixture.host.querySelector('[data-ai-wait-detail]'));
-    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, activeToolName: 'get_page', thinkingElapsedMs: 5000 })));
+    assert.equal(fixture.host.querySelector('[data-ai-wait-detail]'), null, 'a quick wait is the mark, the stage and the time only');
+    const mark = fixture.host.querySelector('.ai-flow-mark')!;
+    assert.ok(mark.hasAttribute('data-live'));
+    // A tool starts: the timeline shows it as the running step; the header names the stage.
+    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, activeToolName: 'get_page', progress: { phase: 'tools', since: new Date().toISOString() } })));
     assert.equal(fixture.host.querySelector('[data-ai-activity]'), indicator);
-    assert.equal(indicator.getAttribute('aria-label'), '正在读取页面');
+    assert.equal(indicator.getAttribute('aria-label'), '正在处理');
+    const step = fixture.host.querySelector('[data-ai-step][data-state="active"]')!;
+    assert.match(step.textContent || '', /读取页面/);
+    // A lost connection says so, and only then.
+    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, connection: 'reconnecting' as const })));
+    assert.equal(indicator.getAttribute('aria-label'), '正在恢复连接');
+    assert.ok(fixture.host.querySelector('[data-ai-wait-detail]'));
     await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, hasContent: true, isStreaming: false, elapsedMs: 5000 })));
     assert.equal(fixture.host.querySelector('[data-ai-trace]'), trace);
     assert.equal(fixture.host.querySelector('[data-ai-activity]'), null);
+    assert.equal(fixture.host.querySelector('.ai-flow-mark'), mark, 'the mark stays the same element and stops');
+    assert.ok(mark.hasAttribute('data-still'));
   } finally { await fixture.close(); }
+});
+
+test('the waiting mark is the conversation\'s own AI avatar, unchanged, and failures and stops end the flow honestly', async () => {
+  const fixture = await renderSheets(React.createElement(AiThinkingActivity, { ...traceProps, avatarIcon: 'avatar:cat' }));
+  try {
+    const avatar = fixture.host.querySelector('.ai-flow-mark svg[data-avatar]')!;
+    assert.equal(avatar.getAttribute('data-avatar'), 'cat');
+    assert.equal(avatar.getAttribute('data-mood'), 'thinking');
+    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, avatarIcon: 'avatar:cat', hasContent: true })));
+    assert.equal(fixture.host.querySelector('.ai-flow-mark svg[data-avatar]'), avatar, 'the avatar is not remounted when text starts');
+    assert.equal(avatar.getAttribute('data-mood'), 'writing');
+    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, avatarIcon: 'avatar:cat', isStreaming: false, hasContent: true, outcome: 'error' as const, elapsedMs: 4000 })));
+    assert.match(fixture.host.querySelector('[data-ai-trace] button')!.textContent || '', /未完成 · 4 秒/);
+    await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, avatarIcon: 'avatar:cat', isStreaming: false, hasContent: true, outcome: 'interrupted' as const, elapsedMs: 2000 })));
+    assert.match(fixture.host.querySelector('[data-ai-trace] button')!.textContent || '', /已停止 · 2 秒/);
+    assert.equal(fixture.host.querySelector('[data-ai-activity]'), null, 'no endless loading after a failure');
+  } finally { await fixture.close(); }
+});
+
+test('elapsed time is real, starts after one second and does not re-render the whole flow', async () => {
+  const startedAt = new Date(Date.now() - 5400).toISOString();
+  const fixture = await renderSheets(React.createElement(AiThinkingActivity, { ...traceProps, runStartedAt: startedAt }));
+  try {
+    assert.equal(fixture.host.querySelector('[data-ai-elapsed]')?.textContent, '5s');
+    const label = fixture.host.querySelector('[data-ai-progress-label]');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1100)); });
+    assert.equal(fixture.host.querySelector('[data-ai-elapsed]')?.textContent, '6s', 'the ticker advances on its own');
+    assert.equal(fixture.host.querySelector('[data-ai-progress-label]'), label, 'the stage label is not re-created by the clock');
+  } finally { await fixture.close(); }
+  const fresh = await renderSheets(React.createElement(AiThinkingActivity, { ...traceProps, runStartedAt: new Date().toISOString() }));
+  try { assert.equal(fresh.host.querySelector('[data-ai-elapsed]')?.textContent, '', 'no "0s" flash'); } finally { await fresh.close(); }
 });
 
 const { ResponsiveTable } = await import('../components/ResponsiveTable');
