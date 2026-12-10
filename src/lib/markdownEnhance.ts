@@ -171,9 +171,25 @@ export function stabilizeStreamingMarkdown(text: string): string {
   return head + stabilizeInlineTail(tail);
 }
 
-/** A half-received link shows only its text (no raw "](" and no tappable truncated URL); a half image is hidden. */
+/**
+ * A half-received link shows only its text (no raw "](" and no tappable truncated URL); a half image is hidden.
+ * A half-received workspace mention (`[[pageId|Tit`) shows only its label so raw IDs never flash, and a table
+ * separator row that is still arriving (`| --- |` shorter than its header) is held until the row completes.
+ */
 function repairHalfLink(tail: string): string {
-  return tail.replace(/!\[[^\]\n]*\]\([^)\s]*$/, '').replace(/\[([^\]\n]+)\]\([^)\s]*$/, '$1');
+  let out = tail.replace(/!\[[^\]\n]*\]\([^)\s]*$/, '').replace(/\[([^\]\n]+)\]\([^)\s]*$/, '$1');
+  out = out.replace(/\[\[[a-zA-Z0-9_-]*(?:\|([^\]\n]*))?$/, (_, label: string | undefined) => label ?? '');
+  const lines = out.split('\n');
+  if (lines.length >= 2) {
+    const last = lines[lines.length - 1];
+    const header = lines[lines.length - 2];
+    const pipes = (line: string) => (line.match(/\|/g) || []).length;
+    if (/^\s*\|.*\|/.test(header) && /^\s*\|[\s|:-]*$/.test(last) && (!/\|\s*$/.test(last) || pipes(last) < pipes(header))) {
+      lines.pop();
+      out = lines.join('\n');
+    }
+  }
+  return out;
 }
 
 /**

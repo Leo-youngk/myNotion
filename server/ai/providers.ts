@@ -31,7 +31,9 @@ import {
   executeWorkspaceTool,
   getToolSchemasForAllowed,
   workspaceTools,
+  type ToolRuleContext,
 } from './tools';
+import type { WebSearchService } from '../web/service';
 
 // Lazy: tools.ts and providers.ts import each other, so workspaceTools may not be initialized at module load.
 let knownToolNames: Set<string> | null = null;
@@ -666,6 +668,8 @@ export interface RunAgentTurnParams {
   resumeFrom?: string;
   attachments?: AttachmentService;
   youtube?: YoutubeService;
+  webSearch?: WebSearchService;
+  ruleContext?: ToolRuleContext;
   timeZone?: string;
   allowedTools?: ReadonlySet<string> | null;
   cancelThread?: (threadId: string) => void;
@@ -874,7 +878,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       if (index >= announced) params.callbacks.onToolStart(call.name);
       const invoke = () => executeWorkspaceTool(params.store, call.name, call.args, {
         runId: params.runId, toolCallId: round + ':' + call.id,
-        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, signal: params.signal, timeZone: params.timeZone,
+        userInstruction: params.userInstruction, scope: params.scope, threadId: params.threadId, resumeFrom: params.resumeFrom, attachments: params.attachments, youtube: params.youtube, webSearch: params.webSearch, ruleContext: params.ruleContext, signal: params.signal, timeZone: params.timeZone,
         allowedTools: params.allowedTools, cancelThread: params.cancelThread, forceConfirm: params.forceConfirm, capabilityProfile: params.capabilityProfile,
         askBeforeWrite: params.askBeforeWrite, defaultParentPageId: params.defaultParentPageId,
       });
@@ -884,12 +888,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<{ fullTe
       if (output.receipt.status === 'pending_confirmation' || output.receipt.choices?.options.length) interactiveSignatures.add(signature);
       return { call, output };
     };
+    const isParallelReadTool = (toolName: string) =>
+      CACHEABLE_READ_TOOLS.has(toolName) || toolName === 'workspace_query' || toolName === 'web_search' || toolName === 'web_fetch';
     for (let index = 0; index < result.calls.length;) {
       // Consecutive pure reads overlap; every write / card / unknown tool is an ordering barrier.
       let end = index + 1;
-      if (CACHEABLE_READ_TOOLS.has(result.calls[index].name) || result.calls[index].name === 'workspace_query') {
-        while (end < result.calls.length && end - index < PARALLEL_READ_LIMIT
-          && (CACHEABLE_READ_TOOLS.has(result.calls[end].name) || result.calls[end].name === 'workspace_query')) end++;
+      if (isParallelReadTool(result.calls[index].name)) {
+        while (end < result.calls.length && end - index < PARALLEL_READ_LIMIT && isParallelReadTool(result.calls[end].name)) end++;
       }
       if (end - index > 1) efficiency.parallelReadBatches++;
       const batch = await Promise.all(result.calls.slice(index, end).map((call, offset) => execute(call, index + offset)));

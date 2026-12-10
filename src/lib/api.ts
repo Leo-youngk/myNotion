@@ -27,6 +27,9 @@ import type {
   StyleWriteMode,
   ThemePreference,
   ToolReceipt,
+  WebSearchMode,
+  WebSearchProviderId,
+  WebSearchSettingsSummary,
   WorkspaceProject,
 } from '../types/workspace';
 import { PAGE_ICON_FORMAT_HEADER, PAGE_ICON_FORMAT } from './pageSymbols';
@@ -255,7 +258,7 @@ export const api = {
 
   updateThread: (
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'projectId' | 'styleId' | 'activePresetId' | 'linkedPageId'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'projectId' | 'styleId' | 'activePresetId' | 'linkedPageId' | 'webSearchMode'>>
   ) =>
     requestJson<ChatThread>(`/api/threads/${encodeURIComponent(threadId)}`, {
       method: 'PATCH',
@@ -305,6 +308,7 @@ export const api = {
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
     defaultModelRef?: string | null;
+    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }) =>
     requestJson<{ project: WorkspaceProject; projects: WorkspaceProject[] }>('/api/projects', {
@@ -393,6 +397,7 @@ export const api = {
     projectId?: string | null;
     styleId?: string | null;
     presetId?: string | null;
+    webSearchMode?: WebSearchMode | null;
     attachments?: MessageAttachment[];
     /** Replace this assistant reply ("重新生成"): the server reuses its user message and hides the old reply. */
     regenerateOf?: string;
@@ -466,6 +471,34 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ providerId, modelRef }),
       timeoutMs: 60_000,
+    }),
+
+  getWebSearchSettings: () => requestJson<WebSearchSettingsSummary>('/api/web-search/settings'),
+
+  saveWebSearchSettings: (payload: {
+    provider?: WebSearchProviderId;
+    apiKey?: string;
+    defaultMode?: WebSearchMode;
+    dailySearchBudget?: number;
+    monthlyBudgetUsd?: number;
+  }) =>
+    requestJson<WebSearchSettingsSummary>('/api/web-search/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+      timeoutMs: 25_000,
+    }),
+
+  removeWebSearchKey: (provider?: WebSearchProviderId) =>
+    requestJson<WebSearchSettingsSummary>(
+      provider ? `/api/web-search/settings?provider=${encodeURIComponent(provider)}` : '/api/web-search/settings',
+      { method: 'DELETE' },
+    ),
+
+  testWebSearch: (payload: { provider?: WebSearchProviderId; apiKey?: string } = {}) =>
+    requestJson<{ ok: boolean; provider: WebSearchProviderId; latencyMs: number; message: string }>('/api/web-search/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30_000,
     }),
 
   getAttachmentStatus: (id: string) => requestJson<AttachmentRecord>('/api/attachments/' + encodeURIComponent(id) + '/status'),

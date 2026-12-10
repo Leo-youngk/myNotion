@@ -17,6 +17,12 @@ export const YOUTUBE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'get_youtube_transcript',
 ]);
 
+/** Native internet search & webpage reading tools; read-only and independent of workspace write permissions. */
+export const WEB_SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'web_search',
+  'web_fetch',
+]);
+
 /**
  * Tools available to the chat-only assistant ("自由聊天"): read context and attachments, ask a choice
  * question, and save the conversation as a NEW note. It cannot patch, replace, move, rename or delete
@@ -31,6 +37,8 @@ export const DIALOGUE_NOTES_TOOL_NAMES: ReadonlySet<string> = new Set([
   'read_conversation',
   'create_page',
   'ask_user_choices',
+  'web_search',
+  'web_fetch',
 ]);
 
 export const BUILT_IN_AGENTS: readonly PersonalAgent[] = [

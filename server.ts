@@ -15,6 +15,9 @@ import { createApiApp } from './server/app';
 import { ProviderSettings } from './server/ai/providerSettings';
 import { AttachmentService } from './server/files/attachments';
 import { YoutubeService } from './server/youtube/service';
+import { WebSearchService } from './server/web/service';
+import { isPrivateAddress } from './server/web/safety';
+import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), process.env.MYNOTION_DATA_DIR || '.data');
@@ -33,16 +36,25 @@ const store = new WorkspaceStore(openWorkspaceDatabase(DATA_DIR));
 const blobs = new FileAttachmentBlobs(path.join(DATA_DIR, 'attachments'));
 const accessCode = () => process.env.ACCESS_CODE?.trim() || undefined;
 const providers = new ProviderSettings(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode());
+const webSearch = new WebSearchService(store, () => process.env.MYNOTION_CONFIG_KEY || accessCode(), () => process.env, {
+  // A public hostname can resolve to 127.0.0.1 or the LAN (e.g. *.nip.io); check the resolved addresses before each hop.
+  hostGuard: async (hostname) => {
+    const addresses = await lookup(hostname, { all: true, verbatim: true });
+    if (!addresses.length || addresses.some((entry) => isPrivateAddress(entry.address))) {
+      throw new Error('出于安全限制，不允许访问解析到本机或内网的地址');
+    }
+  },
+});
 const attachments = new AttachmentService(store, blobs, parseAttachment);
 const youtube = new YoutubeService({ videoReaderKey: () => process.env.APIFY_API_TOKEN?.trim(), cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
-const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments, youtube);
+const orchestrator = new AgentOrchestrator(store, providers.read, blobs, attachments, youtube, { webSearch });
 const scheduleWork = async () => {
   orchestrator.pumpQueued();
   setImmediate(() => {
     void Promise.all([attachments.process(), orchestrator.processQueue()]).catch((error) => console.error('Background task failed', error instanceof Error ? error.name : 'Error'));
   });
 };
-const api = createApiApp({ store, orchestrator, blobs, providers, attachments, accessCode, scheduleWork, youtube });
+const api = createApiApp({ store, orchestrator, blobs, providers, attachments, webSearch, accessCode, scheduleWork, youtube });
 void scheduleWork();
 if ((accessCode()?.length ?? Infinity) < 10) console.warn('ACCESS_CODE is shorter than 10 characters; anyone who can reach this server can guess it faster. Use a long random code.');
 

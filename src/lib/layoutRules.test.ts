@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 
 const root = join(import.meta.dirname, '..', '..');
 const sourceFiles = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
@@ -14,7 +14,8 @@ const sourceFiles = (dir: string): string[] => readdirSync(dir).flatMap((name) =
   // Tests and their DOM shims (editorTestDom.ts, chatTestDom.ts) stub the window; they are not UI.
   return /\.(tsx?|css)$/.test(name) && !/\.test\.tsx?$/.test(name) && !/TestDom\.ts$/.test(name) ? [path] : [];
 });
-const files = sourceFiles(join(root, 'src')).map((path) => ({ path: relative(root, path), lines: readFileSync(path, 'utf8').split('\n') }));
+// Paths are compared with '/' on every OS (the allow-lists below are written that way).
+const files = sourceFiles(join(root, 'src')).map((path) => ({ path: relative(root, path).split(sep).join('/'), lines: readFileSync(path, 'utf8').split('\n') }));
 const OWNERS = new Set(['src/lib/viewport.ts', 'src/index.css']);
 const DIAGNOSTICS = new Set(['src/lib/uiDiagnostics.ts', 'src/lib/performanceDiagnostics.ts']);
 

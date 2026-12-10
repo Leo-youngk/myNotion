@@ -62,6 +62,22 @@ export interface WorkspaceDatabase {
   providerVault?: Record<string, string>;
   pendingBlobDeletes?: string[];
   aiTelemetry?: import('../ai/telemetry').AiTelemetryState;
+  webSearchConfig?: {
+    provider: import('../../src/types/workspace').WebSearchProviderId;
+    defaultMode: import('../../src/types/workspace').WebSearchMode;
+    dailySearchBudget: number;
+    monthlyBudgetUsd: number;
+  };
+  webSearchUsage?: {
+    date: string;
+    month: string;
+    searchesToday: number;
+    fetchesToday: number;
+    totalSearches: number;
+    totalFetches: number;
+    estimatedCostTodayUsd: number;
+    estimatedCostMonthUsd: number;
+  };
 }
 
 export const WELCOME_PAGE_ID = 'page-welcome';

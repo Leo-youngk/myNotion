@@ -16,6 +16,7 @@ import { AgentOrchestrator } from '../server/ai/orchestrator';
 import { ProviderSettings } from '../server/ai/providerSettings';
 import { AttachmentService } from '../server/files/attachments';
 import { YoutubeService } from '../server/youtube/service';
+import { WebSearchService } from '../server/web/service';
 
 interface Env {
   WORKSPACE: DurableObjectNamespace<WorkspaceDO>;
@@ -24,6 +25,7 @@ interface Env {
   ACCESS_CODE?: string;
   APIFY_API_TOKEN?: string;
   MYNOTION_CONFIG_KEY?: string;
+  EXA_API_KEY?: string;
 }
 
 const BLOB_CHUNK_BYTES = 1_000_000;
@@ -150,11 +152,12 @@ export class WorkspaceDO extends DurableObject<Env> {
       return result.text;
     });
     const youtube = new YoutubeService({ videoReaderKey: () => this.env.APIFY_API_TOKEN?.trim(), cache: { get: (key) => store.getExternalCache(key), set: (key, value, ttl) => store.setExternalCache(key, value, ttl) } });
+    const webSearch = new WebSearchService(store, () => this.env.MYNOTION_CONFIG_KEY || accessCode(), () => ({ EXA_API_KEY: this.env.EXA_API_KEY }));
     const recovery = async (reason: string) => { store.recordCloudRecovery(await this.ctx.storage.getCurrentBookmark(), reason); await this.ctx.storage.sync(); };
-    this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments, youtube);
+    this.orchestrator = new AgentOrchestrator(store, providers.read, blobs, this.attachments, youtube, { webSearch });
     this.app = createApiApp({
       store, orchestrator: this.orchestrator, providers, attachments: this.attachments, blobs, accessCode,
-      youtube,
+      youtube, webSearch,
       beforeBackupRestore: () => recovery('before-restore'),
       requireAuthentication: true,
       scheduleWork: () => this.scheduleWork(),
