@@ -148,7 +148,7 @@ export function sanitizeSearchQuery(rawQuery: string): string {
     // ID card (18), bank card and any other 13+ digit run (glued to other digits or not), then phone numbers.
     // An ISBN-13 (978/979) is a public book lookup and stays.
     .replace(/\d(?:[ -]?\d){12,}[Xx]?/g, (run) => (/^97[89]\d{10}$/.test(run) ? run : ' '))
-    .replace(/(?:\+?86[ -]?)?(?<!\d)1[3-9]\d{9}(?!\d)/g, ' ')
+    .replace(/(?<!\d)(?:\+?86[ -]?)?1[3-9]\d{9}(?!\d)/g, ' ')
     .replace(/\+\d{1,3}[ -]?\(?\d{2,4}\)?[ -]?\d{3,4}[ -]?\d{3,4}/g, ' ')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')

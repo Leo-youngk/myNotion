@@ -685,6 +685,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   errorBannerRef.current = errorBanner;
   // FIFO: a second quick action while one is waiting must not replace the first.
   const [queuedDispatches, setQueuedDispatches] = useState<QueuedDispatch[]>([]);
+  /** A queued launch has waited over a second for the thread to load (slow network): say so instead of showing nothing. */
+  const [waitingForThread, setWaitingForThread] = useState(false);
 
   // Sheets & adaptive dual-state composer
   const [showAgentSheet, setShowAgentSheet] = useState(false);
@@ -1956,6 +1958,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   }, [queuedDispatches, isStreaming, threadSettled, scope.pageIds, activeThreadId, onNotify]);
 
   useEffect(() => {
+    if (!queuedDispatches.length || threadSettled) { setWaitingForThread(false); return; }
+    const timer = window.setTimeout(() => setWaitingForThread(true), 1000);
+    return () => window.clearTimeout(timer);
+  }, [queuedDispatches.length, threadSettled]);
+
+  useEffect(() => {
     if (!pendingInitialPrompt || !consumeLaunch?.(pendingInitialPrompt.requestId)) return;
     const text = pendingInitialPrompt.text.trim();
     if (!text) return;
@@ -2474,13 +2482,13 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </div>
           )}
 
-          {queuedDispatches.length > 0 && isStreaming && (
+          {queuedDispatches.length > 0 && (isStreaming || waitingForThread) && (
             <div
               role="status"
               className="pointer-events-auto mb-2 px-3.5 py-2 rounded-2xl bg-[var(--surface-composer)] border border-[var(--border-hairline)] text-[13px] text-[var(--text-secondary)] flex items-center justify-between gap-2 shadow-sm"
             >
               <span className="truncate" data-queued-dispatches={queuedDispatches.length}>
-                已排队 · 完成后自动发送「{queuedDispatches[0].label}」{queuedDispatches.length > 1 ? ` 等 ${queuedDispatches.length} 项` : ''}
+                {isStreaming ? '已排队 · 完成后自动发送' : '正在同步对话 · 同步后自动发送'}「{queuedDispatches[0].label}」{queuedDispatches.length > 1 ? ` 等 ${queuedDispatches.length} 项` : ''}
               </span>
               <button
                 type="button"
