@@ -49,7 +49,6 @@ import type {
   ProviderMetadata,
   RulePreset,
   ToolReceipt,
-  WebSearchSettingsSummary,
   WebSourceCitation,
   WorkspaceProject,
   YoutubeTranscriptImportResult,
@@ -486,10 +485,12 @@ type ComposerDraft = {
   request?: { fingerprint: string; id: string } | null;
 };
 
-/** A quick action that arrived while a reply was streaming; it is sent (with its launch requestId) once the reply ends. */
+/** A quick action that arrived while a reply was streaming; queued in order and sent (with its launch requestId) once the reply ends. */
 interface QueuedDispatch {
   label: string;
   prompt: string;
+  /** The page a quick action works on; merged into the thread's scope when the action is sent, not when it is queued. */
+  pageId?: string;
   scopeOverride?: ContextScope;
   presetIdOverride?: string | null;
   requestId?: string;
@@ -501,7 +502,6 @@ interface AiChatPanelProps {
   initialAgentId: string;
   initialModelRef?: string | null;
   defaultModelRef: string;
-  webSearchSettings?: WebSearchSettingsSummary;
   pages: Page[];
   agents: PersonalAgent[];
   providers: ProviderMetadata[];
@@ -584,7 +584,6 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   initialAgentId,
   initialModelRef = null,
   defaultModelRef,
-  webSearchSettings,
   pages,
   agents,
   providers,
@@ -642,6 +641,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     return next;
   }, []);
   const [loadingThread, setLoadingThread] = useState<boolean>(() => Boolean(threadId && !initialCachedThread));
+  /**
+   * The server copy of the thread (and its latest run) has been applied. Queued launches wait for it: a cached copy can
+   * still say "idle" while a background run is going (the send would be refused), and a late thread load would reset
+   * the rule and scope a quick action had just selected.
+   */
+  const [threadSettled, setThreadSettled] = useState<boolean>(() => !threadId);
+  /**
+   * Thread settings the user changed after opening the thread. The server copy that is still loading was read before
+   * the change (its PATCH may not have landed yet), so it must not put the old rule, style, model or scope back.
+   */
+  const touchedSettings = useRef(new Set<'agent' | 'model' | 'effort' | 'scope' | 'style' | 'preset'>());
   const [loadThreadError, setLoadThreadError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [visibleCount, setVisibleCount] = useState(28);
@@ -673,7 +683,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const errorBannerRef = useRef(errorBanner);
   errorBannerRef.current = errorBanner;
-  const [queuedDispatch, setQueuedDispatch] = useState<QueuedDispatch | null>(null);
+  // FIFO: a second quick action while one is waiting must not replace the first.
+  const [queuedDispatches, setQueuedDispatches] = useState<QueuedDispatch[]>([]);
 
   // Sheets & adaptive dual-state composer
   const [showAgentSheet, setShowAgentSheet] = useState(false);
@@ -969,6 +980,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     stickTimerRef.current = null;
     modalPullActiveRef.current = false;
     draftTouched.current = false;
+    touchedSettings.current.clear();
     referencedScope.current = null;
     setLatestRun(null);
     activeThreadIdRef.current = threadId;
@@ -986,6 +998,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     setLoadThreadError(null);
     setVisibleCount(28);
     setComposerFocused(!threadId);
+    setThreadSettled(!threadId);
 
     const defaults = initialDefaultsRef.current;
 
@@ -1045,12 +1058,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           if (cancelled) return;
           run = runRes.run;
         }
-        if (cancelled || !run) return;
-        applyRun(run, false);
-        if (isRunInProgress(run.state) && !subscription.isOpenFor(run.runId)) connectRun(run.runId);
+        if (cancelled) return;
+        if (run) {
+          applyRun(run, false);
+          if (isRunInProgress(run.state) && !subscription.isOpenFor(run.runId)) connectRun(run.runId);
+        }
+        setThreadSettled(true);
       } catch (err) {
         if (cancelled) return;
         setLoadingThread(false);
+        setThreadSettled(true);
         if (!hasLocal) {
           setLoadThreadError(err instanceof Error ? err.message : '加载对话记录失败，请检查网络连接');
         }
@@ -1065,14 +1082,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const applyLoadedThread = (t: ChatThreadWithMessages, reconcile: boolean) => {
     updateMessages((prev) => (reconcile && prev.length > 0 && prev[0]?.threadId === t.id ? mergeThreadMessages(prev, t.messages) : t.messages));
-    setAgentId(t.agentId || initialDefaultsRef.current.initialAgentId);
-    setModelRef(t.modelRef || initialDefaultsRef.current.defaultModelRef);
-    setReasoningEffort(t.reasoningEffort ?? 'auto');
+    const keep = touchedSettings.current;
+    if (!keep.has('agent')) setAgentId(t.agentId || initialDefaultsRef.current.initialAgentId);
+    if (!keep.has('model')) setModelRef(t.modelRef || initialDefaultsRef.current.defaultModelRef);
+    if (!keep.has('effort')) setReasoningEffort(t.reasoningEffort ?? 'auto');
     const loadedScope: ContextScope = t.scope || { mode: 'workspace', pageIds: [] };
-    setScope(referencedScope.current ? mergeReferencedScope(loadedScope, referencedScope.current) : loadedScope);
+    if (!keep.has('scope')) setScope(referencedScope.current ? mergeReferencedScope(loadedScope, referencedScope.current) : loadedScope);
     setProjectId(t.projectId ?? null);
-    setStyleId(t.styleId || DEFAULT_STYLE_ID);
-    setActivePresetId(t.activePresetId ?? null);
+    if (!keep.has('style')) setStyleId(t.styleId || DEFAULT_STYLE_ID);
+    if (!keep.has('preset')) setActivePresetId(t.activePresetId ?? null);
     if (!draftTouched.current) setInput((previous) => previous || t.draft || '');
   };
 
@@ -1856,6 +1874,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const toggleScopePage = (pid: string) => {
     draftTouched.current = true;
+    touchedSettings.current.add('scope');
     referencedScope.current = null; // The scope is edited by hand from here on.
     setScope((prev) => {
       const exists = prev.pageIds.includes(pid);
@@ -1870,10 +1889,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const handleSelectPreset = (nextPresetId: string | null) => {
     const prev = activePresetId;
+    touchedSettings.current.add('preset');
     setActivePresetId(nextPresetId);
     if (activeThreadId) {
       void api.updateThread(activeThreadId, { activePresetId: nextPresetId }).catch((err) => {
-        setActivePresetId(prev);
+        // Undo only this change: a newer selection made meanwhile stays.
+        setActivePresetId((current) => (current === nextPresetId ? prev : current));
         onNotify(err instanceof Error ? err.message : '保存固定规则失败');
       });
     }
@@ -1881,10 +1902,11 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const handleSelectStyle = (nextStyleId: string) => {
     const prev = styleId;
+    touchedSettings.current.add('style');
     setStyleId(nextStyleId);
     if (activeThreadId) {
       void api.updateThread(activeThreadId, { styleId: nextStyleId }).catch((err) => {
-        setStyleId(prev);
+        setStyleId((current) => (current === nextStyleId ? prev : current));
         onNotify(err instanceof Error ? err.message : '保存回复风格失败');
       });
     }
@@ -1896,52 +1918,42 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   useEffect(() => {
     if (!pendingQuickAction || !consumeLaunch?.(pendingQuickAction.requestId)) return;
     const preset = rulePresets.find((p) => p.id === pendingQuickAction.presetId);
-    if (!preset) return;
-    const nextScope: ContextScope = {
-      mode: 'page',
-      pageIds: scope.pageIds.includes(pendingQuickAction.pageId)
-        ? scope.pageIds
-        : [pendingQuickAction.pageId, ...scope.pageIds],
-    };
-    setScope(nextScope);
-    setActivePresetId(preset.id);
-    if (activeThreadId) {
-      void api.updateThread(activeThreadId, { activePresetId: preset.id, scope: nextScope }).catch((err) => {
-        onNotify(err instanceof Error ? err.message : '更新引用范围失败');
-      });
-    }
+    if (!preset) { onNotify('这个快捷指令已被删除或改名，请重新选择'); return; }
     const pageTitle = pendingQuickAction.pageTitle || pageMap.get(pendingQuickAction.pageId)?.title || '当前笔记';
-    const promptText = `请严格按照「${preset.name}」规则处理笔记《${pageTitle}》。`;
-    if (isStreaming || sendingRef.current) {
-      setQueuedDispatch({
-        label: `快捷指令：${preset.name}`,
-        prompt: promptText,
-        scopeOverride: nextScope,
-        presetIdOverride: preset.id,
-        requestId: pendingQuickAction.requestId,
-      });
-      onNotify(`「${preset.name}」已排队，当前回复完成后自动执行`);
-      return;
-    }
-    void handleSendRef.current(promptText, undefined, {
-      origin: 'composer',
-      scopeOverride: nextScope,
+    // Every launch goes through the queue, which sends only once the thread is known to be idle.
+    setQueuedDispatches((queue) => [...queue, {
+      label: `快捷指令：${preset.name}`,
+      prompt: `请严格按照「${preset.name}」规则处理笔记《${pageTitle}》。`,
+      pageId: pendingQuickAction.pageId,
       presetIdOverride: preset.id,
       requestId: pendingQuickAction.requestId,
-    });
-  }, [pendingQuickAction, rulePresets, scope.pageIds, activeThreadId, pageMap, consumeLaunch, isStreaming, onNotify]);
+    }]);
+    if (isStreaming || sendingRef.current) onNotify(`「${preset.name}」已排队，当前回复完成后自动执行`);
+  }, [pendingQuickAction, rulePresets, pageMap, consumeLaunch, isStreaming, onNotify]);
 
   useEffect(() => {
-    if (!queuedDispatch || isStreaming || sendingRef.current) return;
-    const next = queuedDispatch;
-    setQueuedDispatch(null);
+    if (!queuedDispatches.length || isStreaming || sendingRef.current || !threadSettled) return;
+    const [next, ...rest] = queuedDispatches;
+    setQueuedDispatches(rest);
+    let scopeOverride = next.scopeOverride;
+    if (next.pageId) {
+      scopeOverride = { mode: 'page', pageIds: scope.pageIds.includes(next.pageId) ? scope.pageIds : [next.pageId, ...scope.pageIds] };
+      setScope(scopeOverride);
+      touchedSettings.current.add('scope');
+      if (next.presetIdOverride) { touchedSettings.current.add('preset'); setActivePresetId(next.presetIdOverride); }
+      if (activeThreadId) {
+        void api.updateThread(activeThreadId, { activePresetId: next.presetIdOverride ?? null, scope: scopeOverride }).catch((err) => {
+          onNotify(err instanceof Error ? err.message : '更新引用范围失败');
+        });
+      }
+    }
     void handleSendRef.current(next.prompt, undefined, {
       origin: 'composer',
-      scopeOverride: next.scopeOverride,
+      scopeOverride,
       presetIdOverride: next.presetIdOverride,
       requestId: next.requestId,
     });
-  }, [queuedDispatch, isStreaming]);
+  }, [queuedDispatches, isStreaming, threadSettled, scope.pageIds, activeThreadId, onNotify]);
 
   useEffect(() => {
     if (!pendingInitialPrompt || !consumeLaunch?.(pendingInitialPrompt.requestId)) return;
@@ -2462,15 +2474,17 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </div>
           )}
 
-          {queuedDispatch && (
+          {queuedDispatches.length > 0 && isStreaming && (
             <div
               role="status"
               className="pointer-events-auto mb-2 px-3.5 py-2 rounded-2xl bg-[var(--surface-composer)] border border-[var(--border-hairline)] text-[13px] text-[var(--text-secondary)] flex items-center justify-between gap-2 shadow-sm"
             >
-              <span className="truncate">已排队 · 完成后自动发送「{queuedDispatch.label}」</span>
+              <span className="truncate" data-queued-dispatches={queuedDispatches.length}>
+                已排队 · 完成后自动发送「{queuedDispatches[0].label}」{queuedDispatches.length > 1 ? ` 等 ${queuedDispatches.length} 项` : ''}
+              </span>
               <button
                 type="button"
-                onClick={() => setQueuedDispatch(null)}
+                onClick={() => setQueuedDispatches([])}
                 className="shrink-0 text-[12.5px] font-medium text-[var(--accent-brand)] hover:underline"
               >
                 取消
@@ -2943,11 +2957,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                 type="button"
                 onClick={() => {
                   const prevAgentId = agentId;
+                  touchedSettings.current.add('agent');
                   setAgentId(ag.id);
                   setShowAgentSheet(false);
                   if (activeThreadId) {
                     void api.updateThread(activeThreadId, { agentId: ag.id }).catch((err) => {
-                      setAgentId(prevAgentId);
+                      setAgentId((current) => (current === ag.id ? prevAgentId : current));
                       onNotify(err instanceof Error ? err.message : '保存 AI 助手设置失败');
                     });
                   }
@@ -3130,10 +3145,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         onOpenSettings={onOpenSettings ? () => { setShowModelSheet(false); onOpenSettings(); } : undefined}
         onModel={(id) => {
           if (id !== modelRef && messages.length > 8) onNotify('已切换模型。已有摘要会继续复用，新模型的缓存和单价可能不同。');
+          touchedSettings.current.add('model'); touchedSettings.current.add('effort');
           setModelRef(id); setReasoningEffort('auto'); setShowModelSheet(false);
           if (activeThreadId) void api.updateThread(activeThreadId, { modelRef: id, reasoningEffort: 'auto' }).catch((error) => onNotify(error instanceof Error ? error.message : '模型设置未保存'));
         }}
         onEffort={(effort) => {
+          touchedSettings.current.add('effort');
           setReasoningEffort(effort);
           if (activeThreadId) void api.updateThread(activeThreadId, { reasoningEffort: effort }).catch((error) => onNotify(error instanceof Error ? error.message : '思考强度未保存'));
         }}

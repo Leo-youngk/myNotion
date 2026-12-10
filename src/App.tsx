@@ -1648,7 +1648,6 @@ export default function App() {
           initialAgentId={chatSession.agentId}
           initialModelRef={chatSession.modelRef}
           defaultModelRef={defaultModelRef}
-          webSearchSettings={data?.webSearch}
           pages={pages}
           agents={agents}
           providers={providers}
