@@ -2088,6 +2088,15 @@ button.ai-flow-chip:hover { color: var(--ai-flow-ink); }
   .ai-flow-dots > span { opacity: .7; }
 }
 
+/* Kept-alive chat pane (App): hidden, not unmounted. Layout and scroll positions survive; nothing is painted or
+   hit-tested (`inert` in the markup). Opacity only: a transform would re-anchor positioned descendants mid-switch. */
+.claude-stage-pane { position: absolute; inset: 0; display: flex; flex-direction: column; min-height: 0; }
+.claude-stage-pane:not([data-active]) { visibility: hidden; opacity: 0; pointer-events: none; }
+@keyframes claude-pane-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: no-preference) {
+  .claude-stage-pane[data-active] { animation: claude-pane-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+}
+
 .notion-generated-ui { container-type: inline-size; }
 .notion-plan-row { display: grid; grid-template-columns: minmax(0,1fr) 24px; gap: 6px; }
 .notion-plan-row > input { grid-column: 1; }
