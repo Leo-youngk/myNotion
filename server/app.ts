@@ -1145,10 +1145,12 @@ export function createApiApp(deps: AppDeps): Hono {
     const signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(3 * 60_000)]);
     const work = (async () => {
       const overrides = providers.read();
+      // Global rules apply to the editor AI as they do to chat; they are part of the cache key, so editing them invalidates cached edits.
+      const system = buildInlineSystemPrompt(parsed, store.getGlobalRules());
       const cacheable = !requestId && parsed.mode === 'edit' && !parsed.history?.length && body.regenerate !== true
         && !/现在|今天|最新|随机|重新|today|now|random|latest/i.test(parsed.instruction);
       const key = buildInlineCacheKey({modelRef,action:parsed.mode,text:parsed.selection || '',instruction:parsed.instruction,
-        requestFingerprint:stableHash(JSON.stringify([parsed,buildInlineSystemPrompt(parsed),overrides]))});
+        requestFingerprint:stableHash(JSON.stringify([parsed,system,overrides]))});
       const hit = cacheable ? inlineCache.getInline(key) : null;
       let usage: import('../src/types/workspace').AiUsage | undefined;
       try {
@@ -1156,7 +1158,7 @@ export function createApiApp(deps: AppDeps): Hono {
           toolCalls:0,callsAvoided:1,responseCacheHit:true,usageSource:'local'})} : await streamCompletionWithUsage({
           modelRef,
           overrides,
-          system: buildInlineSystemPrompt(parsed),
+          system,
           messages: buildInlineMessages(parsed),
           signal,
           fast: true,
@@ -1192,13 +1194,13 @@ export function createApiApp(deps: AppDeps): Hono {
         }
       } finally {
         if (job.state === 'done') {
-          const u = usage || enrichUsageWithCost(modelRef,{inputTokens:estimateTokens(buildInlineSystemPrompt(parsed)+JSON.stringify(buildInlineMessages(parsed))),
+          const u = usage || enrichUsageWithCost(modelRef,{inputTokens:estimateTokens(system+JSON.stringify(buildInlineMessages(parsed))),
             outputTokens:estimateTokens(job.text),modelCalls:1,toolCalls:0,usageSource:'estimated'});
           store.recordAiTelemetry({id:job.id,timestamp:new Date().toISOString(),kind:'inline',modelRef,
             inputTokens:u.inputTokens || 0,outputTokens:u.outputTokens || 0,cachedTokens:u.cachedTokens || 0,cacheWriteTokens:u.cacheWriteTokens || 0,
             reasoningTokens:u.reasoningTokens || 0,modelCalls:u.modelCalls ?? 1,toolCalls:0,callsAvoided:u.callsAvoided || 0,
             fastPath:false,responseCacheHit:Boolean(hit),costUsd:u.costUsd || 0,estimatedBaselineCostUsd:computeCostBreakdown(modelRef,{
-              inputTokens:estimateTokens(buildInlineSystemPrompt(parsed)+JSON.stringify(buildInlineMessages(parsed))),outputTokens:estimateTokens(job.text)}).totalCostUsd,
+              inputTokens:estimateTokens(system+JSON.stringify(buildInlineMessages(parsed))),outputTokens:estimateTokens(job.text)}).totalCostUsd,
             usageSource:u.usageSource || 'estimated'});
         }
         job.listeners.clear();

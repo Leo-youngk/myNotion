@@ -134,21 +134,22 @@ export function extractDomain(rawUrl: string): string {
 export function sanitizeSearchQuery(rawQuery: string): string {
   const cleaned = String(rawQuery || '')
     .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]/g, ' ')
+    // Keep a URL's host and path for site lookups, never its query string or fragment (first, before any rule
+    // below can split the URL and leave its query behind).
+    .replace(/(https?:\/\/[^\s?#]+)[?#]\S*/gi, '$1')
     .replace(/［[^］]{0,200}］/g, ' ')
     .replace(/\[(?:工作区目录|引用页面|附件正文|系统提示|参考笔记[^\]]*|联网[^\]]*)[^\]]*\]/g, ' ')
     // Workspace identifiers mean nothing to a search engine and reveal the workspace.
-    .replace(/\b(?:page|blk|block|thread|msg|att|proj|agent|run|preset|style)-[a-z0-9-]{6,}\b/gi, ' ')
+    .replace(/(?:page|blk|block|thread|msg|att|proj|agent|run|preset|style)-(?=[a-z0-9-]*\d)[a-z0-9-]{6,}/gi, ' ')
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, ' ')
     // Secrets: provider keys, bearer tokens, long hex/base64 runs.
-    .replace(/\b(?:sk|pk|rk|ghp|gho|xox[abp]|AKIA)[-_][A-Za-z0-9_-]{8,}\b/g, ' ')
+    .replace(/(?:sk|pk|rk|ghp|gho|xox[abp])[-_](?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}/g, ' ')
     .replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9])/g, ' ')
-    // ID card (18), bank card (13-19) and phone numbers.
-    .replace(/\b\d{17}[\dXx]\b/g, ' ')
-    .replace(/\b(?:\d[ -]?){13,19}\b/g, ' ')
-    .replace(/(?:\+?86[ -]?)?\b1[3-9]\d{9}\b/g, ' ')
+    // ID card (18), bank card and any other 13+ digit run (glued to other digits or not), then phone numbers.
+    // An ISBN-13 (978/979) is a public book lookup and stays.
+    .replace(/\d(?:[ -]?\d){12,}[Xx]?/g, (run) => (/^97[89]\d{10}$/.test(run) ? run : ' '))
+    .replace(/(?<!\d)(?:\+?86[ -]?)?1[3-9]\d{9}(?!\d)/g, ' ')
     .replace(/\+\d{1,3}[ -]?\(?\d{2,4}\)?[ -]?\d{3,4}[ -]?\d{3,4}/g, ' ')
-    // Keep a URL's host and path for site lookups, never its query string or fragment.
-    .replace(/(https?:\/\/[^\s?#]+)[?#]\S*/gi, '$1')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -171,10 +172,11 @@ export function containsPrivatePassage(query: string, privateText: string, windo
   const q = normalize(query);
   if (q.length < window || !privateText) return false;
   const haystack = normalize(privateText.slice(0, 400_000));
-  for (let start = 0; start + window <= q.length; start += 7) {
+  // Every alignment: a stride would miss a passage only a little longer than the window. Queries are at most 160 characters.
+  for (let start = 0; start + window <= q.length; start += 1) {
     if (haystack.includes(q.slice(start, start + window))) return true;
   }
-  return haystack.includes(q.slice(-window));
+  return false;
 }
 
 /**

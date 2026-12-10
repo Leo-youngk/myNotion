@@ -212,3 +212,28 @@ test('native Anthropic caching is opt-in without changing custom gateway contrac
   assert.equal(bodies[0].system[0].text, 'system');
   assert.equal(bodies[1].cache_control, undefined); assert.equal(bodies[1].system, 'system');
 });
+
+test('editor AI follows the same global rules as chat, and editing the rules invalidates cached edits', async (t) => {
+  const store = new WorkspaceStore(); const blobs = { put: async () => {}, get: async () => null, delete: async () => {} };
+  const app = createApiApp({ store, blobs, orchestrator: new AgentOrchestrator(store, () => compat), providers: { read: () => compat } as unknown as ProviderSettings,
+    attachments: new AttachmentService(store, blobs, parseAttachment), scheduleWork: async () => {}, accessCode: () => undefined });
+  const systems: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    systems.push(String(body.messages?.[0]?.role === 'system' ? body.messages[0].content : body.system ?? ''));
+    return textReply();
+  });
+  const edit = async () => (await app.request('/api/ai/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ modelRef: 'openai_compatible:fixture', mode: 'edit', instruction: '润色', selection: '原文' }) })).text();
+  store.setGlobalRules('始终使用繁体中文；不要使用 emoji。');
+  await edit();
+  assert.match(systems[0], /始终使用繁体中文/);
+  assert.match(systems[0], /以输出格式要求为准/, 'the editor output contract still wins');
+  assert.match(systems[0], /当前日期：[^\n]*$/, 'the date stays last (stable cache prefix)');
+  await edit();
+  assert.equal(systems.length, 1, 'same rules, same edit: served from the edit cache');
+  store.setGlobalRules('使用简体中文。');
+  await edit();
+  assert.equal(systems.length, 2, 'changed rules: a fresh model call');
+  assert.match(systems[1], /使用简体中文/);
+});

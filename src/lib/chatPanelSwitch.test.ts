@@ -232,3 +232,126 @@ test('F5 the page picker does not build one button per page while its sheet is c
     assert.ok(afterMount <= 2, `page list built ${afterMount} times while closed`);
   } finally { await act(async () => root.unmount()); host.remove(); }
 });
+
+test('Q1 quick actions that arrive during a reply queue in order; a second one never replaces the first', async () => {
+  FakeEventSource.instances = [];
+  const running = thread('thread-Q', 'Q 的问题', '部分', run('thread-Q', 'running', '部分', 2), 'streaming');
+  threadCache.replaceExact(running);
+  threadCache.fetchFresh = (async () => structuredClone(running)) as typeof threadCache.fetchFresh;
+  const runs = new Map<string, AiRunSnapshot>([['run-thread-Q', running.latestRun!]]);
+  api.getRun = (async (runId: string) => ({ run: runs.get(runId)! })) as typeof api.getRun;
+  api.updateThread = (async () => ({})) as never;
+  const sent: string[] = [];
+  api.startAiRun = (async (payload: { prompt: string; requestId: string }) => {
+    sent.push(payload.prompt);
+    const started = { runId: 'run-q-' + sent.length, threadId: 'thread-Q', userMessageId: 'msg-user-' + payload.requestId, assistantMessageId: 'msg-assistant-' + payload.requestId };
+    runs.set(started.runId, { ...run('thread-Q', 'running', '', 1), runId: started.runId, requestId: payload.requestId, userMessageId: started.userMessageId, assistantMessageId: started.assistantMessageId });
+    return started;
+  }) as never;
+  const finish = async (runId: string) => {
+    const stream = FakeEventSource.instances.findLast((socket) => socket.url.includes(encodeURIComponent(runId)) && !socket.closed)!;
+    assert.ok(stream, 'subscribed to ' + runId);
+    const done = { ...runs.get(runId)!, state: 'completed' as const, text: '完成', seq: 9 };
+    runs.set(runId, done);
+    await act(async () => { stream.emit({ type: 'snapshot', seq: 9, runId, threadId: 'thread-Q', messageId: done.assistantMessageId, timestamp: T0, state: 'completed', run: done }); await nextFrame(); await sleep(10); });
+  };
+  const preset = (id: string, name: string) => ({ id, name, icon: 'sparkles', description: '', promptInstruction: name, writePolicy: 'chat_only' as const, updatedAt: T0 });
+  const launches = new Set(['launch-a', 'launch-b']);
+  const props = {
+    ...baseProps, threadId: 'thread-Q', rulePresets: [preset('preset-a', '提炼要点'), preset('preset-b', '生成待办')] as never,
+    pages: [{ id: 'page-1', title: '周会', icon: null, parentId: null, favorite: false, revision: 1, orderKey: '0001', createdAt: T0, updatedAt: T0 }] as never,
+    consumeLaunch: (id: string) => launches.delete(id),
+  };
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const show = async (pendingQuickAction: { presetId: string; pageId: string; requestId: string }) => {
+    await act(async () => { root.render(React.createElement(AiChatPanel, { ...props, pendingQuickAction })); });
+    await act(async () => { await nextFrame(); await sleep(10); });
+  };
+  try {
+    await show({ presetId: 'preset-a', pageId: 'page-1', requestId: 'launch-a' });
+    await show({ presetId: 'preset-b', pageId: 'page-1', requestId: 'launch-b' });
+    assert.equal(sent.length, 0, 'nothing is sent while the reply is still running');
+    assert.equal(host.querySelector('[data-queued-dispatches]')?.getAttribute('data-queued-dispatches'), '2', 'both quick actions are queued');
+    await finish('run-thread-Q');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /提炼要点/, 'the first queued action runs first');
+    await finish('run-q-1');
+    assert.equal(sent.length, 2);
+    assert.match(sent[1], /生成待办/);
+    assert.equal(host.querySelector('[data-queued-dispatches]'), null, 'the queue is empty');
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});
+
+test('Q2 a quick action launched while the cached thread still looks idle waits for the server copy before sending', async () => {
+  FakeEventSource.instances = [];
+  const stale = thread('thread-S', 'S 的问题', 'S 的回答', null);
+  const live = thread('thread-S', 'S 的问题', '后台还在写…', run('thread-S', 'running', '后台还在写…', 4), 'streaming');
+  threadCache.replaceExact(stale);
+  let releaseFetch!: () => void;
+  threadCache.fetchFresh = (() => new Promise((resolve) => { releaseFetch = () => resolve(structuredClone(live)); })) as typeof threadCache.fetchFresh;
+  api.getRun = (async () => ({ run: live.latestRun! })) as typeof api.getRun;
+  api.updateThread = (async () => ({})) as never;
+  const sent: string[] = [];
+  api.startAiRun = (async (payload: { prompt: string; requestId: string }) => {
+    sent.push(payload.prompt);
+    return { runId: 'run-s-1', threadId: 'thread-S', userMessageId: 'msg-user-' + payload.requestId, assistantMessageId: 'msg-assistant-' + payload.requestId };
+  }) as never;
+  const launches = new Set(['launch-s']);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      root.render(React.createElement(AiChatPanel, {
+        ...baseProps, threadId: 'thread-S', consumeLaunch: (id: string) => launches.delete(id),
+        rulePresets: [{ id: 'preset-s', name: '整理纪要', icon: 'sparkles', description: '', promptInstruction: '整理', writePolicy: 'chat_only' as const, updatedAt: T0 }] as never,
+        pages: [{ id: 'page-1', title: '周会', icon: null, parentId: null, favorite: false, revision: 1, orderKey: '0001', createdAt: T0, updatedAt: T0 }] as never,
+        pendingQuickAction: { presetId: 'preset-s', pageId: 'page-1', requestId: 'launch-s' },
+      }));
+    });
+    await act(async () => { await nextFrame(); await sleep(10); });
+    assert.equal(sent.length, 0, 'not sent on the stale cached state');
+    await act(async () => { releaseFetch(); await nextFrame(); await sleep(10); });
+    assert.equal(sent.length, 0, 'the server copy shows a running reply: the action waits for it');
+    const stream = FakeEventSource.instances.findLast((socket) => !socket.closed)!;
+    const done = { ...live.latestRun!, state: 'completed' as const, text: '后台写完了', seq: 9 };
+    await act(async () => { stream.emit({ type: 'snapshot', seq: 9, runId: done.runId, threadId: 'thread-S', messageId: done.assistantMessageId, timestamp: T0, state: 'completed', run: done }); await nextFrame(); await sleep(10); });
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /整理纪要/);
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});
+
+test('R1 a setting changed while the thread is still loading survives the late server copy', async () => {
+  FakeEventSource.instances = [];
+  const cached = thread('thread-R1', 'R 的问题', 'R 的回答', null);
+  threadCache.replaceExact(cached);
+  let releaseFetch!: () => void;
+  // The server copy was read before the user's change landed: it still names the old model.
+  threadCache.fetchFresh = (() => new Promise((resolve) => { releaseFetch = () => resolve(structuredClone(cached)); })) as typeof threadCache.fetchFresh;
+  const patches: unknown[] = [];
+  api.updateThread = (async (_id: string, patch: unknown) => { patches.push(patch); return {}; }) as never;
+  const model = (name: string) => ({ id: 'openai_compatible:' + name, providerId: 'openai_compatible', protocol: 'openai_compatible', modelName: name, label: name,
+    reasoning: { levels: [] }, capabilities: { streaming: true, tools: true, structuredOutput: true, vision: false, contextWindow: 64000 } });
+  const providers = [{ id: 'openai_compatible', name: '兼容接口', protocol: 'openai_compatible', configured: true, baseUrlDisplay: 'https://x', envVarHint: '',
+    models: [model('fixture'), model('second-model')] }];
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const modelButton = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.getAttribute('aria-label')?.startsWith('切换模型') || button.textContent?.startsWith('切换模型'))!;
+  try {
+    await act(async () => { root.render(React.createElement(AiChatPanel, { ...baseProps, threadId: 'thread-R1', providers: providers as never })); });
+    await act(async () => { await nextFrame(); await sleep(10); });
+    await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="添加文件、引用或规则"]')!.click(); await sleep(5); });
+    await act(async () => { [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) => (button.getAttribute('aria-label') || button.textContent || '').startsWith('切换模型'))!.click(); await sleep(10); });
+    const option = [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.includes('second-model'));
+    assert.ok(option, 'model option listed');
+    await act(async () => { option!.click(); await sleep(5); });
+    assert.deepEqual(patches.at(-1), { modelRef: 'openai_compatible:second-model', reasoningEffort: 'auto' });
+    await act(async () => { releaseFetch(); await nextFrame(); await sleep(10); });
+    await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="添加文件、引用或规则"]')!.click(); await sleep(5); });
+    const shown = [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) => (button.getAttribute('aria-label') || button.textContent || '').startsWith('切换模型'))!;
+    assert.match(shown.textContent || '', /second-model/, 'the stale server copy did not put the old model back');
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});

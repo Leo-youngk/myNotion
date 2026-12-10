@@ -34,7 +34,7 @@ function clip(text: string | undefined, max: number, fromEnd: boolean): string {
   return fromEnd ? `…${text.slice(text.length - max)}` : `${text.slice(0, max)}…`;
 }
 
-export function buildInlineSystemPrompt(req: InlineAiRequest): string {
+export function buildInlineSystemPrompt(req: InlineAiRequest, globalRules = ''): string {
   const rules = [
     '你是内嵌在 Notion 风格笔记编辑器中的写作助手。你的输出会被原样插入到用户文档中。',
     '只输出最终内容本身：不要寒暄、不要解释你做了什么、不要加“以下是…”之类的前缀，不要用 ``` 包裹整段输出。',
@@ -51,6 +51,12 @@ export function buildInlineSystemPrompt(req: InlineAiRequest): string {
     }
   } else {
     rules.push('用户的光标位于文档中的某个位置，请根据要求在此处生成新内容，与上下文自然衔接，不要重复上下文已有的内容。');
+  }
+  // The same global rules the chat AI follows (language, tone, terms, forbidden content). The output format above
+  // wins: a global rule like "先确认再回答" cannot turn an in-document edit into a conversation.
+  const sharedRules = globalRules.trim().slice(0, 4000);
+  if (sharedRules) {
+    rules.push(`［用户的全局固定规则 · 与对话 AI 相同］\n${sharedRules}\n（与上面的输出格式要求冲突时，以输出格式要求为准。）`);
   }
   // Day-level date last, so the rules above stay a stable cache prefix.
   rules.push(buildDateLine(req.now ?? new Date(), req.timeZone ?? DEFAULT_TIME_ZONE));
