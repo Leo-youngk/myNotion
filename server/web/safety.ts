@@ -127,18 +127,54 @@ export function extractDomain(rawUrl: string): string {
 }
 
 /**
- * Strips any workspace/system delimiters and caps length so search APIs only receive
- * the minimal search query and never private workspace dumps or conversation logs.
+ * Turns a model- or planner-written query into what may leave the server: short keywords, never private data.
+ * Removes workspace delimiters and IDs, e-mail addresses, phone and ID/card numbers, secrets, and URL query strings,
+ * then caps the length (a paragraph is not a search query). Throws when nothing searchable is left.
  */
 export function sanitizeSearchQuery(rawQuery: string): string {
   const cleaned = String(rawQuery || '')
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]/g, ' ')
     .replace(/［[^］]{0,200}］/g, ' ')
-    .replace(/\[(?:工作区目录|引用页面|附件正文|系统提示)[^\]]*\]/g, ' ')
+    .replace(/\[(?:工作区目录|引用页面|附件正文|系统提示|参考笔记[^\]]*|联网[^\]]*)[^\]]*\]/g, ' ')
+    // Workspace identifiers mean nothing to a search engine and reveal the workspace.
+    .replace(/\b(?:page|blk|block|thread|msg|att|proj|agent|run|preset|style)-[a-z0-9-]{6,}\b/gi, ' ')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, ' ')
+    // Secrets: provider keys, bearer tokens, long hex/base64 runs.
+    .replace(/\b(?:sk|pk|rk|ghp|gho|xox[abp]|AKIA)[-_][A-Za-z0-9_-]{8,}\b/g, ' ')
+    .replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9])/g, ' ')
+    // ID card (18), bank card (13-19) and phone numbers.
+    .replace(/\b\d{17}[\dXx]\b/g, ' ')
+    .replace(/\b(?:\d[ -]?){13,19}\b/g, ' ')
+    .replace(/(?:\+?86[ -]?)?\b1[3-9]\d{9}\b/g, ' ')
+    .replace(/\+\d{1,3}[ -]?\(?\d{2,4}\)?[ -]?\d{3,4}[ -]?\d{3,4}/g, ' ')
+    // Keep a URL's host and path for site lookups, never its query string or fragment.
+    .replace(/(https?:\/\/[^\s?#]+)[?#]\S*/gi, '$1')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) throw new Error('搜索关键词不能为空');
-  return Array.from(cleaned).slice(0, 300).join('');
+  if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) throw new Error('搜索关键词不能为空');
+  const chars = Array.from(cleaned);
+  if (chars.length <= 160) return cleaned;
+  // Cut at a word boundary where there is one.
+  const cut = chars.slice(0, 160).join('');
+  const space = cut.lastIndexOf(' ');
+  return (space > 80 ? cut.slice(0, space) : cut).trim();
+}
+
+/**
+ * Whether a query carries a verbatim passage (28+ characters, spaces ignored) of private material: the referenced notes or
+ * attachments of this turn. Short phrases are fine (people search for a term they wrote down); a pasted passage
+ * is a leak, so the tool refuses it and asks for keywords.
+ */
+export function containsPrivatePassage(query: string, privateText: string, window = 28): boolean {
+  const normalize = (text: string) => text.replace(/\s+/g, '');
+  const q = normalize(query);
+  if (q.length < window || !privateText) return false;
+  const haystack = normalize(privateText.slice(0, 400_000));
+  for (let start = 0; start + window <= q.length; start += 7) {
+    if (haystack.includes(q.slice(start, start + window))) return true;
+  }
+  return haystack.includes(q.slice(-window));
 }
 
 /**

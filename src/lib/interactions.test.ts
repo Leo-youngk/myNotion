@@ -326,8 +326,8 @@ test('waiting status shows a real stage beside the animation, keeps the trace co
     const indicator = fixture.host.querySelector('[data-ai-activity]')!;
     assert.ok(indicator);
     assert.equal(indicator.textContent, '');
-    assert.equal(indicator.getAttribute('aria-label'), '任务已收到，等待开始');
-    assert.equal(fixture.host.querySelector('[data-ai-progress-label]')?.textContent, '任务已收到，等待开始');
+    assert.equal(indicator.getAttribute('aria-label'), '已收到，马上开始');
+    assert.equal(fixture.host.querySelector('[data-ai-progress-label]')?.textContent, '已收到，马上开始');
     assert.ok(fixture.host.querySelector('[data-ai-wait-detail]'));
     await act(async () => fixture.root.render(React.createElement(AiThinkingActivity, { ...traceProps, activeToolName: 'get_page', thinkingElapsedMs: 5000 })));
     assert.equal(fixture.host.querySelector('[data-ai-activity]'), indicator);

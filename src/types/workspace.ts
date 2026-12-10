@@ -133,6 +133,8 @@ export interface WebSourceCitation {
   accessedAt: string;
   provider?: string;
   readFull?: boolean;
+  /** The answer links to this source. */
+  cited?: boolean;
 }
 
 export interface WebSearchProviderInfo {
@@ -226,6 +228,8 @@ export interface ChatMessage {
   modelRef?: string;
   toolReceipts?: ToolReceipt[];
   citations?: WebSourceCitation[];
+  /** The question needed the web but no search service is configured (shown as a quiet hint under the reply). */
+  webSearchNotice?: 'not_configured';
   usage?: AiUsage;
   contextInfo?: AiContextInfo;
   attachments?: MessageAttachment[];
@@ -498,6 +502,8 @@ export interface AgentRunEvent {
   /** For 'thinking' heartbeats: ms since the current model round started. */
   elapsedMs?: number;
   progress?: AiRunProgress;
+  /** For 'tool_start': what the tool works on once known (a search query, a site), for the live status line. */
+  detail?: string;
 }
 
 export interface AiRunProgress {
@@ -646,8 +652,10 @@ export interface AiRunSnapshot {
   projectId?: string | null;
   styleId?: string | null;
   presetId?: string | null;
+  /** Legacy: runs before web search became automatic stored a mode. Ignored. */
   webSearchMode?: WebSearchMode;
   citations?: WebSourceCitation[];
+  webSearchNotice?: 'not_configured';
   /** The user's original instruction, carried through every "继续" so its authorization survives continuations. */
   rootInstruction?: string;
   /** Assistant message this run replaces ("重新生成"). */

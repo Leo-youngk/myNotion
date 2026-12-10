@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { AiActivityIndicator } from './AiActivityIndicator';
 import { PageIcon } from './PageIcon';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
   Check,
@@ -27,6 +27,8 @@ interface AiThinkingActivityProps {
   isStreaming: boolean;
   hasContent: boolean;
   activeToolName: string | null;
+  /** What the running tool works on (search query, site), from the tool_start event. */
+  activeToolDetail?: string | null;
   receipts: ToolReceipt[];
   elapsedMs?: number;
   hasBoundPages: boolean;
@@ -95,8 +97,8 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
   ask_user_choices: '正在生成选项',
   search_youtube_videos: '正在搜索 YouTube 视频',
   get_youtube_transcript: '正在提取 YouTube 原文',
-  web_search: '正在搜索互联网资料',
-  web_fetch: '正在阅读网页原文',
+  web_search: '正在联网搜索',
+  web_fetch: '正在阅读网页',
   workspace_batch: '正在批量执行工作区任务',
 };
 
@@ -144,6 +146,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
   isStreaming,
   hasContent,
   activeToolName,
+  activeToolDetail,
   receipts,
   elapsedMs,
   hasBoundPages,
@@ -217,8 +220,10 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
       });
   };
 
+  const reduceMotion = useReducedMotion();
   const liveProgress = describeRunProgress({ progress, connection, startedAt: runStartedAt, now: clock,
     activeToolLabel: activeToolName ? TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务' : undefined,
+    activeToolName, activeToolDetail, lastReceipt: receipts[receipts.length - 1],
     completedSteps: receipts.filter(receipt => receipt.status === 'success').length,
     hasContent, thinking: thinkingElapsedMs !== undefined });
   const activeLabel = liveProgress.label;
@@ -272,11 +277,28 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
           >
             {showLiveTrace ? (
               <>
-                <span role="status" aria-live="polite" className="min-w-0 inline-flex items-center gap-1.5">
+                <span role="status" aria-live="polite" className="min-w-0 inline-flex items-center gap-2">
                   <AiActivityIndicator label={activeLabel} />
-                  <span aria-hidden="true" data-ai-progress-label="" className="truncate">{activeLabel}</span>
+                  <span className="relative min-w-0 overflow-hidden">
+                    <AnimatePresence initial={false} mode="popLayout">
+                      <motion.span
+                        key={activeLabel}
+                        aria-hidden="true"
+                        data-ai-progress-label=""
+                        className="block truncate notion-shimmer-text"
+                        initial={reduceMotion ? false : { opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
+                        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+                      >
+                        {activeLabel}
+                      </motion.span>
+                    </AnimatePresence>
+                  </span>
                 </span>
-                <span aria-hidden="true" className="shrink-0 pl-1 text-[12px] tabular-nums text-[#A5A4A0]">{liveProgress.elapsedSeconds} 秒</span>
+                {liveProgress.showElapsed && (
+                  <span aria-hidden="true" className="shrink-0 pl-1 text-[12px] tabular-nums text-[#A5A4A0]">{liveProgress.elapsedSeconds} 秒</span>
+                )}
               </>
             ) : (
               <span className="truncate tabular-nums">
@@ -346,6 +368,7 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                     <div className="text-[13.5px] leading-[1.45]">
                       <span className="notion-shimmer-text">
                         {TOOL_STATUS_LABELS[activeToolName] || '正在处理工作区任务'}
+                        {activeToolDetail ? `：${activeToolDetail}` : ''}
                       </span>
                     </div>
                   )}

@@ -11,7 +11,6 @@ import type {
   PageWithBlocks,
   RulePreset,
   ThemePreference,
-  WebSearchMode,
   WebSearchSettingsSummary,
   WorkspaceProject,
 } from './types/workspace';
@@ -83,7 +82,6 @@ interface ChatSessionState {
   styleId: string | null;
   presetId: string | null;
   modelRef: string | null;
-  webSearchMode: WebSearchMode | null;
   focusKey: number;
 }
 
@@ -214,7 +212,6 @@ export default function App() {
     styleId: DEFAULT_STYLE_ID,
     presetId: null,
     modelRef: null,
-    webSearchMode: null,
     focusKey: 1,
   });
   const [pendingQuickAction, setPendingQuickAction] = useState<PendingQuickAction | null>(null);
@@ -844,7 +841,6 @@ export default function App() {
         styleId: proj?.defaultStyleId || DEFAULT_STYLE_ID,
         presetId: opts?.presetId ?? null,
         modelRef: proj?.defaultModelRef || null,
-        webSearchMode: proj?.defaultWebSearchMode || null,
         focusKey: Date.now(),
       };
       const apply = () => {
@@ -887,7 +883,6 @@ export default function App() {
       styleId: thread.styleId || DEFAULT_STYLE_ID,
       presetId: thread.activePresetId ?? null,
       modelRef: thread.modelRef || null,
-      webSearchMode: thread.webSearchMode ?? null,
       focusKey: Date.now(),
     });
     if (!isDesktopRef.current && stackRef.current.length > 0) popAllMobile();
@@ -1652,7 +1647,6 @@ export default function App() {
           initialScope={chatSession.scope}
           initialAgentId={chatSession.agentId}
           initialModelRef={chatSession.modelRef}
-          initialWebSearchMode={chatSession.webSearchMode}
           defaultModelRef={defaultModelRef}
           webSearchSettings={data?.webSearch}
           pages={pages}

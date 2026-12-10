@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkspaceStore } from '../db/store';
-import { WebSearchService, isTimelyOrWebQuery } from './service';
+import { WebSearchService } from './service';
+import { decideWebSearch } from './searchDecision';
 import { MockSearchProvider } from './providers';
 import {
   assertSafePublicUrl,
@@ -88,8 +89,8 @@ test('query sanitization and untrusted web content wrapper isolate external data
   assert.ok(wrapped.includes('发布日期: 2026-07-28'));
   assert.ok(wrapped.includes('<<<END_UNTRUSTED_EXTERNAL_WEB_DATA>>>'));
 
-  assert.equal(isTimelyOrWebQuery('分析微软最新财报'), true);
-  assert.equal(isTimelyOrWebQuery('帮我润色这段散文'), false);
+  assert.equal(decideWebSearch({ prompt: '分析微软最新财报' }).need, 'needed');
+  assert.equal(decideWebSearch({ prompt: '帮我润色这段散文' }).need, 'none');
 });
 
 test('WebSearchService encrypts vault key, enforces budget, handles unconfigured gracefully, and caches MockSearchProvider results', async () => {
