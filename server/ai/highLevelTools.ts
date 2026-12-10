@@ -191,8 +191,9 @@ export const COMPACT_TOOLS: readonly CompactToolSpec[] = [
   },
   {
     name: 'workspace_batch',
-    description: '在单轮内顺序执行多个工具步骤；后续步骤可用 "$prev.page_id" 或 "$step0.page_id" 引用前序结果，大幅减少往返轮次。',
+    description: '在单轮内顺序执行多个工具步骤；后续步骤可用 "$prev.page_id" 或 "$step0.page_id" 引用前序结果，大幅减少往返轮次。传 atomic: true 可在某步失败时自动回滚前面可撤销步骤。',
     schema: obj({
+      atomic: bool('可选，设为 true 时若中途报错会自动尝试回滚前面已完成的可撤销步骤'),
       steps: arr(obj({
         tool: str('工具名（如 create_page / edit_page / manage_pages / workspace_query）'),
         args: { type: 'object', description: '工具参数对象' },
@@ -596,8 +597,10 @@ export async function executeHighLevelTool(
 
   if (name === 'workspace_batch') {
     const steps = Array.isArray(args.steps) ? (args.steps as Array<{ tool?: unknown; args?: unknown }>) : [];
+    const atomicMode = args.atomic === true;
     if (!steps.length || steps.length > 12) return errResult('workspace_batch 需要 1~12 个步骤');
     const outputs: Record<string, unknown>[] = [];
+    const completedReceipts: ToolExecutionResult['receipt'][] = [];
     let lastReceipt = null as ToolExecutionResult['receipt'] | null;
     let lastClientAction: ToolExecutionResult['receipt']['clientAction'];
     let anyWorkspaceChanged = false;
@@ -612,12 +615,54 @@ export async function executeHighLevelTool(
       if (res.receipt.clientAction) lastClientAction = res.receipt.clientAction;
       if (res.receipt.workspaceChanged) anyWorkspaceChanged = true;
       if (res.receipt.status === 'pending_confirmation' || res.receipt.status === 'error') {
+        let rolledBack = false;
+        const rollbackErrors: string[] = [];
+        const reversibleOps = completedReceipts.filter((r) => r.reversible).map((r) => r.opId);
+        if (atomicMode && res.receipt.status === 'error' && reversibleOps.length > 0) {
+          rolledBack = true;
+          for (const subOpId of reversibleOps.slice().reverse()) {
+            const undoRes = await execLegacy('undo_operation', { operation_id: subOpId }, `rollback_${subOpId}`);
+            if (undoRes.receipt.status !== 'success') {
+              rolledBack = false;
+              rollbackErrors.push(undoRes.receipt.error || `回滚 ${subOpId} 失败`);
+            }
+          }
+        }
+        const partialNote =
+          completedReceipts.length > 0
+            ? rolledBack
+              ? `（前 ${completedReceipts.length} 步已自动回滚）`
+              : `（前 ${completedReceipts.length} 步已完成，第 ${i + 1} 步${res.receipt.status === 'pending_confirmation' ? '待确认' : '失败'}）`
+            : '';
         return {
-          receipt: res.receipt,
-          modelOutput: { ok: false, stopped_at_step: i, completed: i, results: outputs, error: res.receipt.error, status: res.receipt.status },
+          receipt: {
+            ...res.receipt,
+            summary: res.receipt.summary + partialNote,
+            batchSummary: {
+              completed: rolledBack ? 0 : completedReceipts.length,
+              total: steps.length,
+              failedStep: i + 1,
+              rolledBack,
+              undoOpIds: rolledBack ? [] : reversibleOps,
+            },
+          },
+          modelOutput: {
+            ok: false,
+            stopped_at_step: i,
+            completed: rolledBack ? 0 : completedReceipts.length,
+            total: steps.length,
+            rolled_back: rolledBack,
+            ...(rollbackErrors.length ? { rollback_errors: rollbackErrors } : {}),
+            undo_op_ids: rolledBack ? [] : reversibleOps,
+            results: outputs,
+            error: res.receipt.error,
+            status: res.receipt.status,
+          },
         };
       }
+      completedReceipts.push(res.receipt);
     }
+    const undoOpIds = completedReceipts.filter((r) => r.reversible).map((r) => r.opId);
     return {
       receipt: {
         opId,
@@ -629,8 +674,14 @@ export async function executeHighLevelTool(
         revision: lastReceipt?.revision,
         ...(lastClientAction ? { clientAction: lastClientAction } : {}),
         workspaceChanged: anyWorkspaceChanged || outputs.some(out => Boolean(out.page_id || out.project_id || out.workspace_changed)),
+        reversible: undoOpIds.length > 0,
+        batchSummary: {
+          completed: steps.length,
+          total: steps.length,
+          undoOpIds,
+        },
       },
-      modelOutput: { ok: true, completed: steps.length, results: outputs },
+      modelOutput: { ok: true, completed: steps.length, total: steps.length, undo_op_ids: undoOpIds, results: outputs },
     };
   }
 

@@ -1,12 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowUp, ChevronRight, MoreHorizontal, Plus, Search, X } from 'lucide-react';
-import { usePersistedScroll } from '../lib/hooks';
+import {
+  ArrowUp,
+  Check,
+  ChevronRight,
+  Copy,
+  FolderInput,
+  MoreHorizontal,
+  PenLine,
+  Pin,
+  Plus,
+  Search,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { ChatThread, Page } from '../types/workspace';
 import { NOTION_SPRINGS } from '../lib/motion';
+import { usePersistedScroll } from '../lib/hooks';
+import { wouldCreateCycle } from '../lib/workspaceLogic';
+import { ActionSheet } from './ActionSheet';
+import { ViewportSheet } from './ViewportSheet';
 import { ClaudeFilterIcon, ClaudeMenuIcon } from './ClaudeIcons';
 import { PageIcon } from './PageIcon';
-import { ActionSheet } from './ActionSheet';
 
 export function formatClaudeRelativeDate(iso: string): string {
   const ts = Date.parse(iso);
@@ -29,30 +45,34 @@ interface ClaudeChatsListViewProps {
   showSidebarToggle?: boolean;
   onOpenSidebar?: () => void;
   onSelectThread: (thread: ChatThread) => void;
-  onRenameThread: (id: string, title: string) => Promise<void>;
-  onTogglePinThread: (thread: ChatThread) => Promise<void>;
-  onDeleteThread: (id: string) => Promise<void>;
   onStartNewChat: (initialPrompt?: string) => void;
+  onTogglePinThread?: (thread: ChatThread) => Promise<void> | void;
+  onRenameThread?: (threadId: string, title: string) => Promise<void> | void;
+  onDeleteThread?: (threadId: string) => Promise<void> | void;
   onOpenSearch: () => void;
 }
 
-/** Exact replica of Screenshot 3: `对话` list view with floating top pills and bottom `开始新对话` pill bar */
+/** `对话` list view with floating top pills, item management menu, and bottom `开始新对话` pill bar */
 export function ClaudeChatsListView({
   threads,
   showSidebarToggle,
   onOpenSidebar,
   onSelectThread,
-  onRenameThread,
-  onTogglePinThread,
-  onDeleteThread,
   onStartNewChat,
+  onTogglePinThread,
+  onRenameThread,
+  onDeleteThread,
   onOpenSearch,
 }: ClaudeChatsListViewProps) {
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [quickPrompt, setQuickPrompt] = useState('');
-  const [menu, setMenu] = useState<{ thread: ChatThread; mode: 'actions' | 'rename' | 'delete' } | null>(null);
-  const [title, setTitle] = useState('');
-  const [renaming, setRenaming] = useState(false);
+  const [menuThread, setMenuThread] = useState<ChatThread | null>(null);
+  const [confirmDeleteThread, setConfirmDeleteThread] = useState<ChatThread | null>(null);
+  const [renamingThread, setRenamingThread] = useState<ChatThread | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [savingRename, setSavingRename] = useState(false);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const hasThreadActions = Boolean(onTogglePinThread || onRenameThread || onDeleteThread);
   const touch = useRef<{ timer: number; x: number; y: number } | null>(null);
   const longPressed = useRef(false);
   const cancelHold = () => {
@@ -63,8 +83,7 @@ export function ClaudeChatsListView({
   const scroll = usePersistedScroll<HTMLDivElement>('mynotion_scroll_chat_list');
 
   const visibleThreads = useMemo(() => {
-    const list = pinnedOnly ? threads.filter((t) => t.pinned) : threads;
-    return list;
+    return pinnedOnly ? threads.filter((t) => t.pinned) : threads;
   }, [threads, pinnedOnly]);
 
   const handleQuickSubmit = (e: React.FormEvent) => {
@@ -72,6 +91,20 @@ export function ClaudeChatsListView({
     const trimmed = quickPrompt.trim();
     setQuickPrompt('');
     onStartNewChat(trimmed || undefined);
+  };
+
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renamingThread || !onRenameThread) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) return;
+    setSavingRename(true);
+    try {
+      await onRenameThread(renamingThread.id, trimmed);
+      setRenamingThread(null);
+    } finally {
+      setSavingRename(false);
+    }
   };
 
   return (
@@ -145,16 +178,20 @@ export function ClaudeChatsListView({
           ) : (
             <div className="space-y-0.5">
               {visibleThreads.map((thread) => (
-                <div key={thread.id} className="flex items-center rounded-xl hover:bg-[var(--surface-hover)] [content-visibility:auto] [contain-intrinsic-block-size:48px]">
+                <div
+                  key={thread.id}
+                  className="group flex items-center gap-1 py-2.5 px-2.5 -mx-2.5 rounded-xl hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)] transition-colors [content-visibility:auto] [contain-intrinsic-block-size:48px]"
+                >
                   <button
                     type="button"
                     onPointerDown={(event) => {
+                      // Long press on touch opens the same menu as the ··· button (release iOS behaviour).
                       cancelHold();
                       longPressed.current = false;
-                      if (event.pointerType !== 'touch') return;
+                      if (event.pointerType !== 'touch' || !hasThreadActions) return;
                       const timer = window.setTimeout(() => {
                         longPressed.current = true;
-                        setMenu({ thread, mode: 'actions' });
+                        setMenuThread(thread);
                       }, 480);
                       touch.current = { timer, x: event.clientX, y: event.clientY };
                     }}
@@ -165,72 +202,45 @@ export function ClaudeChatsListView({
                     onPointerUp={cancelHold}
                     onPointerCancel={cancelHold}
                     onContextMenu={(event) => {
+                      if (!hasThreadActions) return;
                       event.preventDefault();
                       cancelHold();
-                      setMenu({ thread, mode: 'actions' });
+                      setMenuThread(thread);
                     }}
                     onClick={(event) => {
                       if (!longPressed.current || event.detail === 0) onSelectThread(thread);
                       longPressed.current = false;
                     }}
-                    className="min-w-0 flex-1 min-h-12 px-2.5 flex items-center justify-between gap-4 text-left rounded-xl active:bg-[var(--surface-pressed)]"
+                    className="flex-1 min-w-0 min-h-11 py-1 flex items-center justify-between gap-4 text-left"
                   >
-                    <span className="text-[15.5px] text-[var(--text-primary)] truncate">{thread.title || '新对话'}</span>
-                    <span className="text-[13.5px] text-[var(--text-tertiary)] shrink-0 tabular-nums">{formatClaudeRelativeDate(thread.updatedAt)}</span>
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className="text-[15.5px] text-[var(--text-primary)] truncate">
+                        {thread.title || '新对话'}
+                      </span>
+                      {thread.pinned && (
+                        <Pin className="w-3.5 h-3.5 text-[var(--accent-brand)] shrink-0" />
+                      )}
+                    </span>
+                    <span className="text-[13.5px] text-[var(--text-tertiary)] shrink-0 tabular-nums">
+                      {formatClaudeRelativeDate(thread.updatedAt)}
+                    </span>
                   </button>
-                  <button
-                    type="button"
-                    aria-label={`管理对话：${thread.title || '新对话'}`}
-                    onClick={() => setMenu({ thread, mode: 'actions' })}
-                    className="h-11 w-11 shrink-0 flex items-center justify-center text-[var(--text-tertiary)] rounded-xl active:bg-[var(--surface-pressed)]"
-                  >
-                    <MoreHorizontal className="h-4 w-4" />
-                  </button>
+                  {hasThreadActions && (
+                    <button
+                      type="button"
+                      onClick={() => setMenuThread(thread)}
+                      aria-label={`管理对话「${thread.title || '新对话'}」`}
+                      className="shrink-0 w-11 h-11 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-pressed)] sm:w-8 sm:h-8 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                    >
+                      <MoreHorizontal className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
           )}
         </div>
       </div>
-
-      <ActionSheet open={Boolean(menu)} title={menu?.mode === 'rename' ? '重命名对话' : menu?.thread.title || '对话操作'} onClose={() => setMenu(null)}>
-        {menu?.mode === 'actions' && (
-          <div className="grid gap-1 text-left">
-            <button type="button" className="min-h-11 rounded-xl px-3 text-left hover:bg-[var(--surface-hover)]" onClick={() => {
-              setTitle(menu.thread.title);
-              setMenu({ ...menu, mode: 'rename' });
-            }}>重命名</button>
-            <button type="button" className="min-h-11 rounded-xl px-3 text-left hover:bg-[var(--surface-hover)]" onClick={() => {
-              void onTogglePinThread(menu.thread);
-              setMenu(null);
-            }}>{menu.thread.pinned ? '取消置顶' : '置顶对话'}</button>
-            <button type="button" className="min-h-11 rounded-xl px-3 text-left text-red-500 hover:bg-red-500/10" onClick={() => setMenu({ ...menu, mode: 'delete' })}>删除对话</button>
-          </div>
-        )}
-        {menu?.mode === 'rename' && (
-          <form className="flex gap-2" onSubmit={(event) => {
-            event.preventDefault();
-            if (!title.trim() || renaming) return;
-            setRenaming(true);
-            void onRenameThread(menu.thread.id, title.trim())
-              .then(() => setMenu((current) => current === menu ? null : current))
-              .catch(() => {})
-              .finally(() => setRenaming(false));
-          }}>
-            <input aria-label="对话标题" className="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-tile)] px-3 text-base" value={title} onChange={(event) => setTitle(event.target.value)} />
-            <button type="submit" disabled={renaming || !title.trim()} className="min-h-11 px-3">保存</button>
-          </form>
-        )}
-        {menu?.mode === 'delete' && (
-          <div className="flex justify-end gap-2">
-            <button type="button" className="min-h-11 px-3" onClick={() => setMenu(null)}>取消</button>
-            <button type="button" className="min-h-11 px-3 text-red-500" onClick={() => {
-              void onDeleteThread(menu.thread.id);
-              setMenu(null);
-            }}>确认删除</button>
-          </div>
-        )}
-      </ActionSheet>
 
       {/* Bottom Floating Pill Composer (`+ 开始新对话`) */}
       <div className="shrink-0 px-4 sm:px-6 pt-2 pb-2.5">
@@ -251,7 +261,7 @@ export function ClaudeChatsListView({
             value={quickPrompt}
             onChange={(e) => setQuickPrompt(e.target.value)}
             placeholder="开始新对话"
-            className="flex-1 min-w-0 bg-transparent text-base text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-[16px] sm:text-[15.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
           />
           <button
             type="submit"
@@ -262,6 +272,138 @@ export function ClaudeChatsListView({
           </button>
         </form>
       </div>
+
+      {/* Thread Management ActionSheet */}
+      <ActionSheet
+        open={Boolean(menuThread)}
+        title={menuThread?.title || '新对话'}
+        onClose={() => setMenuThread(null)}
+      >
+        {menuThread && (
+          <div className="space-y-0.5 px-1 pb-1">
+            {onTogglePinThread && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuThread;
+                  setMenuThread(null);
+                  void onTogglePinThread(target);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <Pin className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>{menuThread.pinned ? '取消置顶' : '置顶对话'}</span>
+              </button>
+            )}
+            {onRenameThread && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuThread;
+                  setMenuThread(null);
+                  setRenameDraft(target.title || '');
+                  setRenamingThread(target);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <PenLine className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>重命名对话</span>
+              </button>
+            )}
+            {onDeleteThread && (
+              <>
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = menuThread;
+                    setMenuThread(null);
+                    setConfirmDeleteThread(target);
+                  }}
+                  className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] text-red-500 hover:bg-red-500/8"
+                >
+                  <Trash2 className="w-[17px] h-[17px]" />
+                  <span>删除对话</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </ActionSheet>
+
+      {/* Deleting a conversation cannot be undone, so it always takes a second, explicit tap. */}
+      <ActionSheet
+        open={Boolean(confirmDeleteThread)}
+        title="删除对话？"
+        subtitle={confirmDeleteThread ? `「${confirmDeleteThread.title || '新对话'}」及其消息会被永久删除，无法撤销。` : undefined}
+        onClose={() => setConfirmDeleteThread(null)}
+      >
+        {confirmDeleteThread && onDeleteThread && (
+          <div className="flex justify-end gap-2 px-1 pb-1">
+            <button type="button" className="min-h-11 px-4 rounded-xl hover:bg-[var(--surface-hover)]" onClick={() => setConfirmDeleteThread(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="min-h-11 px-4 rounded-xl text-red-500 hover:bg-red-500/8"
+              onClick={() => {
+                const id = confirmDeleteThread.id;
+                setConfirmDeleteThread(null);
+                void onDeleteThread(id);
+              }}
+            >
+              确认删除
+            </button>
+          </div>
+        )}
+      </ActionSheet>
+
+      {/* Keyboard-aware Rename Thread Sheet */}
+      <AnimatePresence>
+        {renamingThread && (
+          <ViewportSheet
+            ariaLabel="重命名对话"
+            maxWidthClass="sm:max-w-[420px]"
+            onClose={() => setRenamingThread(null)}
+            onSubmit={handleRenameSubmit}
+            initialFocusRef={renameInputRef}
+            header={(startDrag) => (
+              <div
+                onPointerDown={startDrag}
+                className="px-5 pt-2 sm:pt-4 pb-3 flex items-center justify-between touch-none"
+              >
+                <button
+                  type="button"
+                  onClick={() => setRenamingThread(null)}
+                  aria-label="关闭"
+                  className="claude-circle-btn !w-10 !h-10"
+                >
+                  <X className="w-[18px] h-[18px]" strokeWidth={1.9} />
+                </button>
+                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">重命名对话</h2>
+                <button
+                  type="submit"
+                  disabled={!renameDraft.trim() || savingRename}
+                  aria-label="保存标题"
+                  className="w-10 h-10 rounded-full bg-[var(--ink-cta)] text-[var(--ink-cta-text)] disabled:opacity-40 flex items-center justify-center active:scale-95 transition-transform"
+                >
+                  <Check className="w-[18px] h-[18px]" strokeWidth={2.2} />
+                </button>
+              </div>
+            )}
+          >
+            <input
+              ref={renameInputRef}
+              type="text"
+              required
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              placeholder="输入新的对话标题"
+              className="w-full h-12 px-4 rounded-full bg-[var(--surface-tile)] text-[16px] sm:text-[15.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--border-strong)]"
+            />
+          </ViewportSheet>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -269,29 +411,52 @@ export function ClaudeChatsListView({
 interface ClaudeNotesListViewProps {
   pages: Page[];
   activePageId?: string | null;
-  expandedIds: Record<string, boolean>;
-  onToggleExpanded: (id: string) => void;
+  /** Expanded tree rows, owned by App so they survive switching tabs (release iOS behaviour). */
+  expandedIds?: Record<string, boolean>;
+  onToggleExpanded?: (id: string) => void;
   showSidebarToggle?: boolean;
   onOpenSidebar?: () => void;
   onOpenPage: (pageId: string) => void;
   onCreatePage: (parentId?: string | null) => void;
+  onToggleFavoritePage?: (page: Page) => Promise<void> | void;
+  onRenamePage?: (pageId: string, title: string) => Promise<void> | void;
+  onMovePage?: (pageId: string, parentId: string | null) => Promise<void> | void;
+  onDuplicatePage?: (pageId: string) => Promise<void> | void;
+  onTrashPage?: (pageId: string) => Promise<void> | void;
   onOpenSearch: () => void;
 }
 
-/** 4th Tab (`笔记`): Matching Claude clean flat list + bottom-right solid black `+` FAB */
+/** 4th Tab (`笔记`): Clean flat/tree list + item management menu + bottom-right solid black `+` FAB */
 export function ClaudeNotesListView({
   pages,
   activePageId,
-  expandedIds,
+  expandedIds: controlledExpandedIds,
   onToggleExpanded,
   showSidebarToggle,
   onOpenSidebar,
   onOpenPage,
   onCreatePage,
+  onToggleFavoritePage,
+  onRenamePage,
+  onMovePage,
+  onDuplicatePage,
+  onTrashPage,
   onOpenSearch,
 }: ClaudeNotesListViewProps) {
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [localExpandedIds, setLocalExpandedIds] = useState<Record<string, boolean>>({});
+  const expandedIds = controlledExpandedIds ?? localExpandedIds;
+  const toggleExpanded = (id: string) => {
+    if (onToggleExpanded) onToggleExpanded(id);
+    else setLocalExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
   const scroll = usePersistedScroll<HTMLDivElement>('mynotion_scroll_notes');
+  const [menuPage, setMenuPage] = useState<Page | null>(null);
+  const [renamingPage, setRenamingPage] = useState<Page | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [savingRename, setSavingRename] = useState(false);
+  const [movingPage, setMovingPage] = useState<Page | null>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
 
   const activePages = useMemo(() => pages.filter((p) => !p.deletedAt), [pages]);
   const childrenByParent = useMemo(() => {
@@ -317,6 +482,31 @@ export function ClaudeNotesListView({
     return childrenByParent.get('__root__') || [];
   }, [activePages, childrenByParent, favoritesOnly]);
 
+  const moveTargets = useMemo(() => {
+    if (!movingPage) return [];
+    return activePages.filter(
+      (candidate) =>
+        candidate.id !== movingPage.id &&
+        !wouldCreateCycle(activePages, movingPage.id, candidate.id),
+    );
+  }, [activePages, movingPage]);
+
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renamingPage || !onRenamePage) return;
+    setSavingRename(true);
+    try {
+      await onRenamePage(renamingPage.id, renameDraft.trim());
+      setRenamingPage(null);
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
+  const hasRowActions = Boolean(
+    onToggleFavoritePage || onRenamePage || onMovePage || onDuplicatePage || onTrashPage,
+  );
+
   const renderNode = (page: Page, depth = 0): React.ReactNode => {
     const children = favoritesOnly ? [] : childrenByParent.get(page.id) || [];
     const hasChildren = children.length > 0;
@@ -326,7 +516,7 @@ export function ClaudeNotesListView({
     return (
       <div key={page.id}>
         <div
-          className={`group flex items-center gap-2 py-3 px-2.5 -mx-2.5 rounded-xl transition-[background-color,transform] duration-150 active:scale-[0.988] ${
+          className={`group flex items-center gap-1.5 py-2.5 px-2.5 -mx-2.5 rounded-xl transition-colors ${
             isSelected
               ? 'bg-[var(--surface-tile)]'
               : 'hover:bg-[var(--surface-hover)] active:bg-[var(--surface-pressed)]'
@@ -336,7 +526,7 @@ export function ClaudeNotesListView({
           {hasChildren ? (
             <button
               type="button"
-              onClick={() => onToggleExpanded(page.id)}
+              onClick={() => toggleExpanded(page.id)}
               aria-label={isExpanded ? '折叠子页面' : '展开子页面'}
               className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--surface-pressed)] shrink-0 transition-colors"
             >
@@ -351,18 +541,32 @@ export function ClaudeNotesListView({
           <button
             type="button"
             onClick={() => onOpenPage(page.id)}
-            className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left"
+            className="flex-1 min-w-0 py-0.5 flex items-center justify-between gap-3 text-left"
           >
             <div className="flex items-center gap-2.5 min-w-0">
               <PageIcon icon={page.icon} className="w-4 h-4 shrink-0" />
               <span className="text-[15.5px] text-[var(--text-primary)] truncate">
                 {page.title || '无标题'}
               </span>
+              {page.favorite && (
+                <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500 shrink-0" />
+              )}
             </div>
             <span className="text-[13px] text-[var(--text-tertiary)] shrink-0 tabular-nums">
               {formatClaudeRelativeDate(page.updatedAt)}
             </span>
           </button>
+
+          {hasRowActions && (
+            <button
+              type="button"
+              onClick={() => setMenuPage(page)}
+              aria-label={`管理笔记「${page.title || '无标题'}」`}
+              className="shrink-0 w-11 h-11 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-pressed)] sm:w-8 sm:h-8 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <AnimatePresence initial={false}>
@@ -464,6 +668,181 @@ export function ClaudeNotesListView({
       >
         <Plus className="w-[24px] h-[24px]" strokeWidth={2.1} />
       </button>
+
+      {/* Page Management ActionSheet */}
+      <ActionSheet
+        open={Boolean(menuPage)}
+        title={menuPage?.title || '无标题'}
+        onClose={() => setMenuPage(null)}
+      >
+        {menuPage && (
+          <div className="space-y-0.5 px-1 pb-1">
+            {onToggleFavoritePage && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuPage;
+                  setMenuPage(null);
+                  void onToggleFavoritePage(target);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <Star className={`w-[17px] h-[17px] ${menuPage.favorite ? 'text-amber-500 fill-amber-500' : 'text-[var(--text-secondary)]'}`} />
+                <span>{menuPage.favorite ? '取消收藏' : '收藏笔记'}</span>
+              </button>
+            )}
+            {onRenamePage && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuPage;
+                  setMenuPage(null);
+                  setRenameDraft(target.title || '');
+                  setRenamingPage(target);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <PenLine className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>重命名</span>
+              </button>
+            )}
+            {onMovePage && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuPage;
+                  setMenuPage(null);
+                  setMovingPage(target);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <FolderInput className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>移动到…</span>
+              </button>
+            )}
+            {onDuplicatePage && (
+              <button
+                type="button"
+                onClick={() => {
+                  const id = menuPage.id;
+                  setMenuPage(null);
+                  void onDuplicatePage(id);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <Copy className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>创建副本</span>
+              </button>
+            )}
+            {onTrashPage && (
+              <>
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = menuPage.id;
+                    setMenuPage(null);
+                    void onTrashPage(id);
+                  }}
+                  className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] text-red-500 hover:bg-red-500/8"
+                >
+                  <Trash2 className="w-[17px] h-[17px]" />
+                  <span>移入回收站</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </ActionSheet>
+
+      {/* Move Page Sheet */}
+      <ActionSheet
+        open={Boolean(movingPage)}
+        title="移动到"
+        subtitle={movingPage ? `选择「${movingPage.title || '无标题'}」的新父页面` : undefined}
+        onClose={() => setMovingPage(null)}
+      >
+        {movingPage && onMovePage && (
+          <div className="space-y-0.5 px-1 pb-1">
+            <button
+              type="button"
+              onClick={() => {
+                const id = movingPage.id;
+                setMovingPage(null);
+                void onMovePage(id, null);
+              }}
+              className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between text-[15px] hover:bg-[var(--surface-hover)]"
+            >
+              <span>工作区根目录</span>
+              {movingPage.parentId === null && <Check className="w-4 h-4 text-[var(--accent-brand)]" />}
+            </button>
+            {moveTargets.map((target) => (
+              <button
+                key={target.id}
+                type="button"
+                onClick={() => {
+                  const id = movingPage.id;
+                  setMovingPage(null);
+                  void onMovePage(id, target.id);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center justify-between gap-2 text-left text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <PageIcon icon={target.icon} className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{target.title || '无标题'}</span>
+                </span>
+                {movingPage.parentId === target.id && <Check className="w-4 h-4 text-[var(--accent-brand)] shrink-0" />}
+              </button>
+            ))}
+          </div>
+        )}
+      </ActionSheet>
+
+      {/* Keyboard-aware Rename Page Sheet */}
+      <AnimatePresence>
+        {renamingPage && (
+          <ViewportSheet
+            ariaLabel="重命名笔记"
+            maxWidthClass="sm:max-w-[420px]"
+            onClose={() => setRenamingPage(null)}
+            onSubmit={handleRenameSubmit}
+            initialFocusRef={renameInputRef}
+            header={(startDrag) => (
+              <div
+                onPointerDown={startDrag}
+                className="px-5 pt-2 sm:pt-4 pb-3 flex items-center justify-between touch-none"
+              >
+                <button
+                  type="button"
+                  onClick={() => setRenamingPage(null)}
+                  aria-label="关闭"
+                  className="claude-circle-btn !w-10 !h-10"
+                >
+                  <X className="w-[18px] h-[18px]" strokeWidth={1.9} />
+                </button>
+                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">重命名笔记</h2>
+                <button
+                  type="submit"
+                  disabled={savingRename}
+                  aria-label="保存标题"
+                  className="w-10 h-10 rounded-full bg-[var(--ink-cta)] text-[var(--ink-cta-text)] disabled:opacity-40 flex items-center justify-center active:scale-95 transition-transform"
+                >
+                  <Check className="w-[18px] h-[18px]" strokeWidth={2.2} />
+                </button>
+              </div>
+            )}
+          >
+            <input
+              ref={renameInputRef}
+              type="text"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              placeholder="输入笔记标题"
+              className="w-full h-12 px-4 rounded-full bg-[var(--surface-tile)] text-[16px] sm:text-[15.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--border-strong)]"
+            />
+          </ViewportSheet>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

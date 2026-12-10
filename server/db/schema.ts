@@ -300,7 +300,7 @@ export const writeChange = (sql: SqlDriver, event: Pick<WorkspaceEvent, 'seq' | 
     event.seq, event.type, event.entityId, event.source ?? 'user', event.operationId ?? null);
 
 /** Scalar workspace fields kept in `settings`, in their v1 names. */
-export const SETTING_FIELDS = ['theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'recent', 'providerVault', 'pendingBlobDeletes', 'aiTelemetry', 'globalRules', 'projects', 'rulePresets', 'outputStyles'] as const;
+export const SETTING_FIELDS = ['theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar', 'recent', 'providerVault', 'pendingBlobDeletes', 'aiTelemetry', 'globalRules', 'projects', 'rulePresets', 'outputStyles', 'webSearchConfig', 'webSearchUsage'] as const;
 export type SettingField = typeof SETTING_FIELDS[number];
 
 // ---------------------------------------------------------------------------------------------

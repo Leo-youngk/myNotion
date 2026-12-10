@@ -503,6 +503,8 @@ export function buildLedgerContextFrame(params: {
   enableEntityPrefetch?: boolean;
   /** Tool names used in hints; must match the tools declared on the request (default: compact tools). */
   vocabulary?: ToolVocabulary;
+  /** All bound project knowledge page IDs (may exceed per-turn injection cap). */
+  projectKnowledgePageIds?: readonly string[];
   /** Optional previous outline page map (held in-memory per thread for delta computation). */
   previousOutlinePages?: Map<string, { title: string; parentId: string | null; revision: number }>;
 }): ContextFrameBuildResult & {
@@ -600,15 +602,32 @@ export function buildLedgerContextFrame(params: {
       + `\n用 ${readPagesHint(vocabulary)} 按这些页面 ID 读取后再完成跨页比较或总结。`);
   }
   let remainingChars = 24_000;
+  const loadedFull: string[] = [];
+  const loadedTruncated: string[] = [];
+  const notLoaded: string[] = [];
+  const processedIds = new Set<string>();
+
+  const formatPageLabel = (pageId: string) => {
+    const meta = store.getPageMeta(pageId);
+    if (!meta || meta.deletedAt) return null;
+    return `${pageId}「${meta.title || '无标题'}」`;
+  };
 
   for (const id of targetPageIds) {
     const page = store.getPage(id);
-    if (!page || page.deletedAt || remainingChars <= 800) continue;
+    if (!page || page.deletedAt) continue;
+    processedIds.add(id);
+    if (remainingChars <= 800) {
+      const label = formatPageLabel(id);
+      if (label) notLoaded.push(label);
+      continue;
+    }
 
     const prevRev = cacheWarm ? ledger.pageRevisions.get(id) : undefined;
     if (prevRev !== undefined && prevRev === page.revision) {
       pageModes[id] = 'unchanged';
       pageRevisions[id] = page.revision;
+      loadedFull.push(`${id}「${page.title || '无标题'}」(沿用本轮前文)`);
       estimatedSavedChars += renderPageForContext(store, page, Math.min(12_000, remainingChars), vocabulary).length;
       continue;
     }
@@ -620,6 +639,7 @@ export function buildLedgerContextFrame(params: {
         if (diff.diffText && diff.diffText.length <= remainingChars) {
           pageModes[id] = 'diff';
           pageRevisions[id] = page.revision;
+          loadedFull.push(`${id}「${page.title || '无标题'}」(增量更新)`);
           const fullLen = renderPageForContext(store, page, Math.min(12_000, remainingChars), vocabulary).length;
           estimatedSavedChars += Math.max(0, fullLen - diff.diffText.length);
           parts.push(diff.diffText);
@@ -629,15 +649,36 @@ export function buildLedgerContextFrame(params: {
       }
     }
 
-    const rendered = renderPageForContext(store, page, Math.min(12_000, remainingChars), vocabulary);
+    const budgetForPage = Math.min(12_000, remainingChars);
+    const rendered = renderPageForContext(store, page, budgetForPage, vocabulary);
     pageModes[id] = 'full';
     pageRevisions[id] = page.revision;
+    if (!rendered.includes('，以下为完整内容')) {
+      loadedTruncated.push(`${id}「${page.title || '无标题'}」`);
+    } else {
+      loadedFull.push(`${id}「${page.title || '无标题'}」`);
+    }
     parts.push(rendered);
     remainingChars -= rendered.length;
   }
 
-  const unreadPageIds = scope.pageIds.filter((id) => !pageModes[id]);
-  if (unreadPageIds.length) parts.push(`[引用页面] 其余页面尚未预读：${unreadPageIds.join('、')}（用 ${readPagesHint(vocabulary)} 读取）`);
+  // Pages the user referenced or the project binds that were not attached (cap or budget). Pages already listed with
+  // their IDs in the deferred block above appear here by title only, so the summary stays complete without repeating IDs.
+  const allCandidateIds = Array.from(new Set([...scope.pageIds, ...(params.projectKnowledgePageIds || [])]));
+  for (const id of allCandidateIds) {
+    if (processedIds.has(id)) continue;
+    const label = formatPageLabel(id);
+    if (!label) continue;
+    notLoaded.push(deferredIds.includes(id) ? `「${store.getPageMeta(id)?.title || '无标题'}」` : label);
+  }
+
+  if (loadedTruncated.length > 0 || notLoaded.length > 0) {
+    const statusLines: string[] = ['[参考笔记读取状态]（请如实区分已读与未读，严禁声称已读完未加载的笔记）'];
+    if (loadedFull.length > 0) statusLines.push(`- 已完整加载：${loadedFull.join('、')}`);
+    if (loadedTruncated.length > 0) statusLines.push(`- 仅加载前段（已截断，需完整内容请用 ${readPagesHint(vocabulary)} 续读）：${loadedTruncated.join('、')}`);
+    if (notLoaded.length > 0) statusLines.push(`- 尚未加载（超出首轮字数/篇数上限，按需用 ${readPagesHint(vocabulary)} 读取）：${notLoaded.join('、')}`);
+    parts.push(statusLines.join('\n'));
+  }
 
   // 3. Selection (always included in full: it is what the user pointed at)
   if (scope.selection?.text) {

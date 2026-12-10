@@ -1,7 +1,24 @@
 import { useSyncExternalStore } from 'react';
 
+export interface ViewportMetrics {
+  height: number;
+  offsetTop: number;
+  keyboardHeight: number;
+  keyboardOpen: boolean;
+  safeTop: number;
+  safeBottom: number;
+}
+
 const listeners = new Set<() => void>();
 let keyboardOpen = false;
+let currentMetrics: ViewportMetrics = {
+  height: typeof window !== 'undefined' ? Math.round(window.visualViewport?.height ?? window.innerHeight) : 844,
+  offsetTop: 0,
+  keyboardHeight: 0,
+  keyboardOpen: false,
+  safeTop: 0,
+  safeBottom: 0,
+};
 let probeEl: HTMLDivElement | null = null;
 
 export interface IOSDeviceEnv {
@@ -107,6 +124,87 @@ export function computeKeyboardState(params: {
 }
 
 /**
+ * Computes full keyboard + VisualViewport metrics used by sheets, modals, and composers.
+ */
+export function computeKeyboardMetrics(params: {
+  restingHeight: number;
+  visualHeight: number;
+  layoutHeight: number;
+  offsetTop: number;
+  isEditableFocused: boolean;
+  wasOpen: boolean;
+  blurSettled?: boolean;
+}): {
+  open: boolean;
+  nextRestingHeight: number;
+  keyboardHeight: number;
+  viewportHeight: number;
+  viewportOffsetTop: number;
+} {
+  const state = computeKeyboardState(params);
+  const viewportHeight = Math.max(160, Math.round(params.visualHeight));
+  const viewportOffsetTop = state.open ? Math.max(0, Math.round(params.offsetTop)) : 0;
+  const keyboardHeight = state.open
+    ? Math.max(0, Math.round(Math.max(params.layoutHeight, state.nextRestingHeight) - viewportHeight))
+    : 0;
+  return {
+    open: state.open,
+    nextRestingHeight: state.nextRestingHeight,
+    keyboardHeight,
+    viewportHeight,
+    viewportOffsetTop,
+  };
+}
+
+/**
+ * Computes the maximum safe height for a modal/sheet inside the current visual viewport,
+ * guaranteeing Dynamic Island / status-bar clearance at top and full visibility above the keyboard.
+ */
+export function computeSheetMaxHeight(params: {
+  viewportHeight: number;
+  safeTop: number;
+  keyboardOpen: boolean;
+  isDesktop?: boolean;
+  preferredRatio?: number;
+}): number {
+  const { viewportHeight, safeTop, keyboardOpen, isDesktop = false, preferredRatio = 0.88 } = params;
+  const topClearance = isDesktop ? 32 : Math.max(12, Math.round(safeTop) + 8);
+  const available = Math.max(180, Math.round(viewportHeight) - topClearance);
+  if (keyboardOpen) {
+    // When keyboard is open, use nearly all available visual height above keyboard so header + input + CTA stay visible.
+    return Math.max(180, available - 4);
+  }
+  const capped = Math.round(Math.min(available, viewportHeight * preferredRatio));
+  return Math.max(220, capped);
+}
+
+/**
+ * Ensures the currently focused input/textarea stays visible inside a scrollable sheet container
+ * without interrupting IME composition or jittering when already comfortably in view.
+ */
+export function scrollFocusedFieldIntoView(
+  scrollContainer: HTMLElement | null,
+  field: HTMLElement | null,
+  isComposing = false,
+): void {
+  if (!scrollContainer || !field || isComposing) return;
+  if (!scrollContainer.contains(field)) return;
+  const containerRect = scrollContainer.getBoundingClientRect();
+  const fieldRect = field.getBoundingClientRect();
+  const padding = 20;
+  if (fieldRect.top >= containerRect.top + padding && fieldRect.bottom <= containerRect.bottom - padding) {
+    return;
+  }
+  const deltaBottom = fieldRect.bottom - (containerRect.bottom - padding);
+  const deltaTop = fieldRect.top - (containerRect.top + padding);
+  if (deltaBottom > 0) {
+    scrollContainer.scrollTop += deltaBottom;
+  } else if (deltaTop < 0) {
+    scrollContainer.scrollTop += deltaTop;
+  }
+}
+
+/**
  * Native Notion iOS dock: the 48pt capsules end 29pt above the glass on Face ID iPhones.
  * Matches CSS `--dock-bottom: max(12px, calc(var(--safe-bottom) - 5px))`.
  */
@@ -164,6 +262,10 @@ export function subscribeVisualViewport(listener: () => void): () => void {
 
 export function useKeyboardOpen(): boolean {
   return useSyncExternalStore(subscribe, () => keyboardOpen, () => false);
+}
+
+export function useViewportMetrics(): ViewportMetrics {
+  return useSyncExternalStore(subscribe, () => currentMetrics, () => currentMetrics);
 }
 
 function subscribe(listener: () => void) {
@@ -309,10 +411,30 @@ export function installViewportController(): void {
     }
   };
 
+  let lastSafeTop = 0;
+  let lastSafeBottom = 0;
+
+  const publishMetrics = (nextMetrics: ViewportMetrics) => {
+    if (
+      currentMetrics.height === nextMetrics.height &&
+      currentMetrics.offsetTop === nextMetrics.offsetTop &&
+      currentMetrics.keyboardHeight === nextMetrics.keyboardHeight &&
+      currentMetrics.keyboardOpen === nextMetrics.keyboardOpen &&
+      currentMetrics.safeTop === nextMetrics.safeTop &&
+      currentMetrics.safeBottom === nextMetrics.safeBottom
+    ) {
+      return;
+    }
+    currentMetrics = nextMetrics;
+    listeners.forEach((listener) => listener());
+  };
+
   const syncSafeAreaFallbacks = () => {
     const probe = ensureProbe();
     const env = readCurrentEnv(probe);
     const computed = computeSafeAreaInsets(env);
+    lastSafeTop = computed.effectiveSafeTop;
+    lastSafeBottom = computed.effectiveSafeBottom;
     const isIOS = /iPhone|iPad|iPod/.test(env.ua) || (/Macintosh/.test(env.ua) && env.maxTouchPoints > 2);
     root.toggleAttribute('data-ios', isIOS);
 
@@ -366,10 +488,11 @@ export function installViewportController(): void {
     }
 
     const blurSettled = !editable && blurAt > 0 && performance.now() - blurAt >= 320;
-    const next = computeKeyboardState({
+    const next = computeKeyboardMetrics({
       restingHeight: restingVvHeight,
       visualHeight: height,
       layoutHeight: window.innerHeight,
+      offsetTop: top,
       isEditableFocused: editable,
       wasOpen: keyboardOpen,
       blurSettled,
@@ -377,18 +500,19 @@ export function installViewportController(): void {
     restingVvHeight = next.nextRestingHeight;
 
     if (next.open) {
-      setPixelVariable('--viewport-height', height);
-      setPixelVariable('--viewport-offset-top', top);
+      setPixelVariable('--viewport-height', next.viewportHeight);
+      setPixelVariable('--viewport-offset-top', next.viewportOffsetTop);
+      setPixelVariable('--keyboard-height', next.keyboardHeight);
     } else {
       root.style.removeProperty('--viewport-height');
       root.style.removeProperty('--viewport-offset-top');
+      setPixelVariable('--keyboard-height', 0);
     }
 
     const wasOpen = keyboardOpen;
     if (wasOpen !== next.open) {
       keyboardOpen = next.open;
       root.toggleAttribute('data-keyboard-open', next.open);
-      listeners.forEach((listener) => listener());
     }
     // After the frame shrinks for the keyboard (or changes while it is open), keep the field being typed in visible.
     if (next.open && (!wasOpen || height !== lastRevealHeight)) {
@@ -412,6 +536,15 @@ export function installViewportController(): void {
         }, 340);
       }
     }
+
+    publishMetrics({
+      height: next.viewportHeight,
+      offsetTop: next.viewportOffsetTop,
+      keyboardHeight: next.keyboardHeight,
+      keyboardOpen: next.open,
+      safeTop: lastSafeTop,
+      safeBottom: next.open ? 0 : lastSafeBottom,
+    });
   };
 
   const schedule = () => {

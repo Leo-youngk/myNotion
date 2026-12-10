@@ -8,7 +8,7 @@ import { WorkspaceStore } from '../db/store';
 import { AgentOrchestrator, clipSelection } from './orchestrator';
 import { runAgentTurn } from './providers';
 import { executeWorkspaceTool, getCompactSchemasForAllowed } from './tools';
-import { getAllowedToolNamesForAgent } from './agentProfiles';
+import { getAllowedToolNamesForAgent, WEB_SEARCH_TOOL_NAMES } from './agentProfiles';
 import { workspaceTools } from './tools';
 import { renderPageForContext } from './context';
 import { blockRefFormatter, expandBlockRefs } from './blockRefs';
@@ -134,8 +134,13 @@ test('F10: the system prompt names only tools the request declares, and the six 
     assert.deepEqual(UNDECLARED_TOOL(bodies[0].messages[0].content, declared), [], agentId);
     t.mock.restoreAll();
   }
-  const admin = getCompactSchemasForAllowed(getAllowedToolNamesForAgent({ id: 'agent-personal' } as any, workspaceTools.map((tool) => tool.name))).openai.map((tool) => tool.function.name);
+  // web_search / web_fetch are declared only when the orchestrator enables web search for the run.
+  const allowed = getAllowedToolNamesForAgent({ id: 'agent-personal' } as any, workspaceTools.map((tool) => tool.name));
+  const withoutWeb = allowed && new Set([...allowed].filter((name) => !WEB_SEARCH_TOOL_NAMES.has(name)));
+  const admin = getCompactSchemasForAllowed(withoutWeb).openai.map((tool) => tool.function.name);
   assert.deepEqual(admin, ['workspace_query', 'create_page', 'edit_page', 'manage_pages', 'manage_workspace', 'workspace_batch', 'ask_user_choices', 'read_conversation']);
+  const withWeb = getCompactSchemasForAllowed(new Set([...(withoutWeb ?? []), ...WEB_SEARCH_TOOL_NAMES])).openai.map((tool) => tool.function.name);
+  assert.deepEqual(withWeb, [...admin, 'web_search', 'web_fetch']);
 });
 
 test('F10: markdown-first page rules replace the contradictory block-level format rules in compact mode', async (t) => {

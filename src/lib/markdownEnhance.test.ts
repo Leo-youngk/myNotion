@@ -81,3 +81,31 @@ test('selectMarkdownPluginTier selects minimal plugin tier for plain, code, math
   assert.equal(selectMarkdownPluginTier('~~~py\nprint(1)\n~~~'), 'code');
   assert.equal(selectMarkdownPluginTier('```ts\nconst price = "$5";\n```'), 'full');
 });
+
+test('stabilizeStreamingMarkdown smooths incomplete links, workspace mentions, and partial table separators', () => {
+  // Incomplete trailing Markdown link hides raw URL/syntax until closing paren arrives
+  assert.equal(
+    stabilizeStreamingMarkdown('参考 [微软 Q4 财报](https://investor.microsoft.com/fy26'),
+    '参考 微软 Q4 财报',
+  );
+  assert.equal(
+    stabilizeStreamingMarkdown('参考 [微软 Q4 财报](https://investor.microsoft.com/fy26)'),
+    '参考 [微软 Q4 财报](https://investor.microsoft.com/fy26)',
+  );
+
+  // Incomplete workspace page mention hides raw internal ID
+  assert.equal(
+    stabilizeStreamingMarkdown('已关联 [[page-abc123|微软研究'),
+    '已关联 微软研究',
+  );
+  assert.equal(
+    stabilizeStreamingMarkdown('已关联 [[page-abc123'),
+    '已关联 ',
+  );
+
+  // Incomplete trailing table delimiter line is held cleanly until finished
+  assert.equal(
+    stabilizeStreamingMarkdown('| 指标 | 同比 |\n| --- |'),
+    '| 指标 | 同比 |',
+  );
+});

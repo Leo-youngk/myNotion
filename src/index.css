@@ -84,6 +84,7 @@
     --app-height: 100vh;
     --viewport-height: 100vh;
     --viewport-offset-top: 0px;
+    --keyboard-height: 0px;
   }
 
   @supports (height: 100dvh) {
@@ -228,6 +229,14 @@
   textarea,
   select {
     font-size: 16px;
+  }
+
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    textarea:not(.notion-title),
+    select {
+      font-size: max(16px, 1rem);
+    }
   }
 
   button,

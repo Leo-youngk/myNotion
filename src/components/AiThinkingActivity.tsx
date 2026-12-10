@@ -95,6 +95,9 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
   ask_user_choices: '正在生成选项',
   search_youtube_videos: '正在搜索 YouTube 视频',
   get_youtube_transcript: '正在提取 YouTube 原文',
+  web_search: '正在搜索互联网资料',
+  web_fetch: '正在阅读网页原文',
+  workspace_batch: '正在批量执行工作区任务',
 };
 
 const WRITE_TOOL_NAMES = new Set([
@@ -123,6 +126,7 @@ const WRITE_TOOL_NAMES = new Set([
   'export_page',
   'restore_backup',
   'navigate_workspace',
+  'workspace_batch',
 ]);
 
 function formatElapsedZh(ms: number): string {
@@ -320,6 +324,11 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                         <span className="w-1.5 h-1.5 rounded-full bg-amber-500/80 shrink-0" aria-hidden="true" />
                       )}
                       <span className="truncate">{rec.summary}</span>
+                      {rec.citations && rec.citations.length > 0 && (
+                        <span className="shrink-0 text-[12px] text-[#A5A4A0] tabular-nums">
+                          · {rec.citations.length} 个来源
+                        </span>
+                      )}
                       {rec.pageId && rec.pageTitle && (
                         <button
                           type="button"
@@ -456,6 +465,14 @@ export const AiThinkingActivity: React.FC<AiThinkingActivityProps> = ({
                     </span>
                   </div>
                 </div>
+
+                {rec.batchSummary && (
+                  <p className="text-[12.5px] text-[#787774] dark:text-[#9B9A97] tabular-nums">
+                    共 {rec.batchSummary.total} 项 · 完成 {rec.batchSummary.completed} 项
+                    {rec.batchSummary.failedStep !== undefined ? ` · 第 ${rec.batchSummary.failedStep + 1} 项失败` : ''}
+                    {rec.batchSummary.rolledBack ? '（已原子回滚）' : ''}
+                  </p>
+                )}
 
                 {rec.status === 'success' && (rec.pageId || rec.reversible) && (
                   <div className="flex items-center gap-2">

@@ -26,7 +26,9 @@ import type {
   StyleWriteMode,
   ThemePreference,
   ToolReceipt,
+  WebSearchMode,
   WorkspaceProject,
+  BlockInput,
 } from '../../src/types/workspace';
 import { BUILT_IN_OUTPUT_STYLES, BUILT_IN_RULE_PRESETS } from '../../src/lib/workspaceRules';
 import { isAiAvatarId, normalizeAiAvatarId } from '../../src/lib/aiAvatar';
@@ -62,6 +64,9 @@ import {
 
 /** Names of workspace parts, as in the backup format; used for cache dependency versions. */
 export type WorkspaceField = keyof WorkspaceDatabase;
+
+const isWebSearchMode = (mode: unknown): mode is WebSearchMode =>
+  mode === 'auto' || mode === 'force' || mode === 'deep_research' || mode === 'off';
 
 export class WorkspacePersistenceError extends Error {
   constructor(cause: unknown) { super('保存工作区失败，请重试。', { cause }); }
@@ -395,7 +400,7 @@ export class WorkspaceStore {
     this.cursor = null;
     this.titleIndex.clear();
     for (const field of ['pages', 'blocks', 'revisions', 'threads', 'messages', 'agents', 'attachments', 'recent', 'theme', 'defaultModelRef', 'fastModelRef', 'aiAvatar',
-      'providerVault', 'pendingBlobDeletes', 'aiTelemetry', 'globalRules', 'projects', 'rulePresets', 'outputStyles', 'aiRuns', 'toolOperations', 'appliedOps', 'workspaceEvents', 'eventCursor'] as WorkspaceField[]) this.bump(field);
+      'providerVault', 'pendingBlobDeletes', 'aiTelemetry', 'globalRules', 'projects', 'rulePresets', 'outputStyles', 'webSearchConfig', 'webSearchUsage', 'aiRuns', 'toolOperations', 'appliedOps', 'workspaceEvents', 'eventCursor'] as WorkspaceField[]) this.bump(field);
   }
 
   private bump(field: WorkspaceField): void {
@@ -709,6 +714,8 @@ export class WorkspaceStore {
         appliedOps: {},
         toolOperations: {},
         providerVault: this.getProviderVault() === EMPTY_VAULT ? undefined : this.getProviderVault(),
+        // Search settings and usage belong to this deployment (like the key vault), not to the restored notes.
+        webSearchConfig: this.getWebSearchConfig(), webSearchUsage: this.getWebSearchUsage(),
         pendingBlobDeletes,
       });
       this.pages = this.threads = this.attachments = this.settings = null;
@@ -768,6 +775,7 @@ export class WorkspaceStore {
         rulePresets: rulePresets ?? this.listRulePresets(),
         outputStyles: outputStyles ?? this.listOutputStyles(),
         providerVault: vault === EMPTY_VAULT ? undefined : vault,
+        webSearchConfig: this.getWebSearchConfig(), webSearchUsage: this.getWebSearchUsage(),
         appliedOps: {},
       });
       for (const block of source.rows<Block>('blocks')) {
@@ -1367,6 +1375,7 @@ export class WorkspaceStore {
     projectId?: string | null;
     styleId?: string | null;
     activePresetId?: string | null;
+    webSearchMode?: WebSearchMode | null;
   }): ChatThread {
     if (!this.depth) return this.atomic(() => this.createThread(input));
     const now = new Date().toISOString();
@@ -1383,6 +1392,7 @@ export class WorkspaceStore {
       ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
       ...(input.styleId !== undefined ? { styleId: input.styleId } : {}),
       ...(input.activePresetId !== undefined ? { activePresetId: input.activePresetId } : {}),
+      ...(input.webSearchMode !== undefined ? { webSearchMode: input.webSearchMode } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1393,7 +1403,7 @@ export class WorkspaceStore {
 
   updateThread(
     threadId: string,
-    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'projectId' | 'styleId' | 'activePresetId' | 'contextCheckpoint'>>
+    patch: Partial<Pick<ChatThread, 'title' | 'modelRef' | 'reasoningEffort' | 'agentId' | 'scope' | 'pinned' | 'draft' | 'state' | 'linkedPageId' | 'projectId' | 'styleId' | 'activePresetId' | 'webSearchMode' | 'contextCheckpoint'>>
   ): ChatThread {
     return this.atomic(() => {
       const current = this.threadMap().get(threadId);
@@ -1418,6 +1428,7 @@ export class WorkspaceStore {
       // A preset bound to one project never follows the thread into another project (or out of all projects).
       const preset = thread.activePresetId ? this.getRulePreset(thread.activePresetId) : null;
       if (preset?.projectId && preset.projectId !== (thread.projectId ?? null)) thread.activePresetId = null;
+      if (patch.webSearchMode !== undefined) thread.webSearchMode = isWebSearchMode(patch.webSearchMode) ? patch.webSearchMode : null;
       thread.updatedAt = new Date().toISOString();
       this.saveThread(thread);
       if (patch.contextCheckpoint !== undefined) writeCheckpoint(this.sql, threadId, structuredClone(patch.contextCheckpoint));
@@ -1592,6 +1603,7 @@ export class WorkspaceStore {
     defaultStyleId?: string | null;
     defaultAgentId?: string | null;
     defaultModelRef?: string | null;
+    defaultWebSearchMode?: WebSearchMode | null;
     pinned?: boolean;
   }): WorkspaceProject {
     // Validate the request before touching anything, so a bad field is a clear 400 instead of a TypeError.
@@ -1636,6 +1648,7 @@ export class WorkspaceStore {
       if (defaultStyleId !== undefined) existing.defaultStyleId = validStyle(defaultStyleId);
       if (defaultAgentId !== undefined) existing.defaultAgentId = validAgent(defaultAgentId);
       if (defaultModelRef !== undefined) existing.defaultModelRef = defaultModelRef || null;
+      if (input.defaultWebSearchMode !== undefined) existing.defaultWebSearchMode = isWebSearchMode(input.defaultWebSearchMode) ? input.defaultWebSearchMode : null;
       if (input.pinned !== undefined) existing.pinned = input.pinned;
       existing.updatedAt = now;
       this.atomic(() => this.saveSetting('projects', projects));
@@ -1653,6 +1666,7 @@ export class WorkspaceStore {
       defaultStyleId: validStyle(defaultStyleId),
       defaultAgentId: validAgent(defaultAgentId),
       defaultModelRef: defaultModelRef || null,
+      defaultWebSearchMode: isWebSearchMode(input.defaultWebSearchMode) ? input.defaultWebSearchMode : null,
       pinned: Boolean(input.pinned),
       createdAt: now,
       updatedAt: now,
@@ -1673,6 +1687,32 @@ export class WorkspaceStore {
       ? [...project.knowledgePageIds, pageId]
       : project.knowledgePageIds.filter((id) => id !== pageId);
     return this.upsertProject({ id: projectId, name: project.name, knowledgePageIds });
+  }
+
+  /** Creates a new reference note and binds it to the project's knowledge list in one transaction. */
+  createProjectKnowledgePage(
+    projectId: string,
+    input: { title?: string; icon?: string | null; blocks?: BlockInput[]; opId?: string } = {},
+  ): { page: PageWithBlocks; project: WorkspaceProject } {
+    return this.atomic(() => {
+      const project = this.getProject(projectId);
+      if (!project) throw new Error('项目空间不存在');
+      const live = (id: string | null | undefined): id is string => Boolean(id && this.getPageMeta(id) && !this.getPageMeta(id)?.deletedAt);
+      // A retried request (same opId) returns the page it already created instead of adding a second one.
+      const retried = input.opId ? this.appliedOp(input.opId) : undefined;
+      const knowledge = project.knowledgePageIds.filter(live);
+      if (!retried && knowledge.length >= 30) throw new Error('项目最多可添加 30 篇参考笔记');
+      const page = this.createPage({
+        title: (typeof input.title === 'string' ? input.title : '').trim().slice(0, 120),
+        icon: input.icon ?? null,
+        parentId: live(project.defaultParentPageId) ? project.defaultParentPageId : null,
+        blocks: input.blocks,
+        opId: input.opId,
+        actor: 'user',
+      });
+      const updated = knowledge.includes(page.id) ? project : this.upsertProject({ id: project.id, knowledgePageIds: [...knowledge, page.id] });
+      return { page, project: updated };
+    }, { source: 'user', operationId: input.opId });
   }
 
   deleteProject(projectId: string): void {
@@ -2067,6 +2107,24 @@ export class WorkspaceStore {
     this.atomic(() => this.saveSetting('providerVault', vault));
   }
 
+  getWebSearchConfig(): WorkspaceDatabase['webSearchConfig'] {
+    const saved = this.setting<WorkspaceDatabase['webSearchConfig']>('webSearchConfig', undefined);
+    return saved ? { ...saved } : undefined;
+  }
+
+  setWebSearchConfig(config: NonNullable<WorkspaceDatabase['webSearchConfig']>) {
+    this.atomic(() => this.saveSetting('webSearchConfig', { ...config }));
+  }
+
+  getWebSearchUsage(): WorkspaceDatabase['webSearchUsage'] {
+    const saved = this.setting<WorkspaceDatabase['webSearchUsage']>('webSearchUsage', undefined);
+    return saved ? { ...saved } : undefined;
+  }
+
+  setWebSearchUsage(usage: NonNullable<WorkspaceDatabase['webSearchUsage']>) {
+    this.atomic(() => this.saveSetting('webSearchUsage', { ...usage }));
+  }
+
   /**
    * A successful write from this run's ancestry with the same arguments, or (when `effect` is given) the same
    * effect against an older revision: a regenerated reply re-issues its edit with the newer base revision.
@@ -2076,7 +2134,8 @@ export class WorkspaceStore {
     let current: string | undefined = runId;
     while (current && !seen.has(current)) {
       seen.add(current);
-      const stored = this.listToolOperations(current).find((item) => item.receipt.status === 'success'
+      // An undone write no longer exists in the workspace, so a regenerated reply may apply it again.
+      const stored = this.listToolOperations(current).find((item) => item.receipt.status === 'success' && !item.undoneAt
         && (item.fingerprint === fingerprint || (effect !== undefined && item.effect === effect)));
       if (stored) return stored;
       // Follow both "继续" and "重新生成" ancestry: a twice-regenerated reply must still see the first write.
@@ -2281,7 +2340,7 @@ export class WorkspaceStore {
         recent: this.setting<RecentItem[]>('recent', []),
         eventCursor: this.eventCursor(),
         providerVault: undefined, pendingBlobDeletes: undefined, workspaceEvents: undefined,
-        aiRuns: undefined, toolOperations: undefined, aiTelemetry: undefined, appliedOps: {},
+        aiRuns: undefined, toolOperations: undefined, aiTelemetry: undefined, webSearchConfig: undefined, webSearchUsage: undefined, appliedOps: {},
       },
       markdownFiles,
     };

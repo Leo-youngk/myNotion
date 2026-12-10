@@ -1,6 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeDockBottomPx, computeKeyboardState, computeSafeAreaInsets, computeStandaloneAppHeight } from './viewport';
+import {
+  computeDockBottomPx,
+  computeKeyboardMetrics,
+  computeKeyboardState,
+  computeSafeAreaInsets,
+  computeSheetMaxHeight,
+  computeStandaloneAppHeight,
+} from './viewport';
 
 describe('computeSafeAreaInsets', () => {
   it('provides 59px Dynamic Island top and 34px bottom fallback for a translucent iPhone 15/16 install when env() reports 0', () => {
@@ -231,5 +238,61 @@ describe('computeStandaloneAppHeight', () => {
   it('leaves opaque status bar installs alone: the status bar legitimately takes that height', () => {
     assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, envTop: 0, translucent: false }, 894, false), null);
     assert.equal(computeStandaloneAppHeight({ ...proMaxEnv, envTop: 0, translucent: true }, 894, false), 956);
+  });
+});
+
+describe('computeKeyboardMetrics & computeSheetMaxHeight', () => {
+  it('computes accurate keyboard height and visual viewport bounds on iPhone portrait when creating a project', () => {
+    const metrics = computeKeyboardMetrics({
+      restingHeight: 852,
+      visualHeight: 516,
+      layoutHeight: 852,
+      offsetTop: 0,
+      isEditableFocused: true,
+      wasOpen: false,
+    });
+    assert.equal(metrics.open, true);
+    assert.equal(metrics.keyboardHeight, 336);
+    assert.equal(metrics.viewportHeight, 516);
+    assert.equal(metrics.viewportOffsetTop, 0);
+
+    const sheetMax = computeSheetMaxHeight({
+      viewportHeight: metrics.viewportHeight,
+      safeTop: 59,
+      keyboardOpen: metrics.open,
+      isDesktop: false,
+    });
+    // Must stay strictly inside the 516px visual viewport with Dynamic Island clearance
+    assert.ok(sheetMax <= 516 - 67, `expected sheetMax <= 449, got ${sheetMax}`);
+    assert.ok(sheetMax >= 400, `expected generous usable height above keyboard, got ${sheetMax}`);
+  });
+
+  it('restores resting ratio when keyboard closes and clamps cleanly in landscape', () => {
+    const closed = computeKeyboardMetrics({
+      restingHeight: 852,
+      visualHeight: 852,
+      layoutHeight: 852,
+      offsetTop: 0,
+      isEditableFocused: false,
+      wasOpen: true,
+    });
+    assert.equal(closed.open, false);
+    assert.equal(closed.keyboardHeight, 0);
+
+    const restingMax = computeSheetMaxHeight({
+      viewportHeight: 852,
+      safeTop: 59,
+      keyboardOpen: false,
+      isDesktop: false,
+    });
+    assert.equal(restingMax, Math.round(852 * 0.88));
+
+    const landscapeMax = computeSheetMaxHeight({
+      viewportHeight: 240,
+      safeTop: 0,
+      keyboardOpen: true,
+      isDesktop: false,
+    });
+    assert.ok(landscapeMax >= 180 && landscapeMax <= 228);
   });
 });

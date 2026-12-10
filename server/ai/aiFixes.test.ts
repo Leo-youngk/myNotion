@@ -327,14 +327,28 @@ test('parseMarkdownToBlocks handles nesting, #### headings, toggles and callouts
   assert.equal(noTitle.blocks[0].type, 'heading_1');
 });
 
-test('chat-only assistant creates new notes at root and never edits existing pages', async () => {
+test('chat-only assistant can create child notes under a filing folder while never editing existing pages', async () => {
   const store = new WorkspaceStore();
   const parent = store.createPage({ title: '《臣服实验》｜深度带读' });
   const allowedTools = getAllowedToolNames('dialogue_notes');
-  const created = await executeWorkspaceTool(store, 'create_page', { title: '万字精读指南', parent_id: parent.id }, ctx('继续上一项任务，保留已完成的操作。', { allowedTools, capabilityProfile: 'dialogue_notes' }));
+  // The filing folder is the one configured on the project or template (the orchestrator passes it as defaultParentPageId).
+  const created = await executeWorkspaceTool(store, 'create_page', { title: '万字精读指南', parent_id: parent.id }, ctx('继续上一项任务，保留已完成的操作。', { allowedTools, capabilityProfile: 'dialogue_notes', defaultParentPageId: parent.id }));
   assert.equal(created.receipt.status, 'success', created.receipt.summary);
-  assert.equal(store.getPage(String(created.receipt.pageId))!.parentId, null);
-  assert.equal(store.getPage(parent.id)!.revision, parent.revision, 'parent page is not modified');
+  assert.equal(store.getPage(String(created.receipt.pageId))!.parentId, parent.id);
+  // Any other existing page as parent would get a link block, i.e. be edited: the note goes to the root instead.
+  const other = store.createPage({ title: '别的笔记' });
+  const otherRevision = store.getPage(other.id)!.revision;
+  const elsewhere = await executeWorkspaceTool(store, 'create_page', { title: '随手记', parent_id: other.id }, ctx('存成笔记', { allowedTools, capabilityProfile: 'dialogue_notes', defaultParentPageId: parent.id }));
+  assert.equal(elsewhere.receipt.status, 'success', elsewhere.receipt.summary);
+  assert.equal(store.getPage(String(elsewhere.receipt.pageId))!.parentId, null);
+  assert.equal(store.getPage(other.id)!.revision, otherRevision, 'an unrelated page is not modified');
+  const editAttempt = await executeWorkspaceTool(
+    store,
+    'patch_blocks',
+    { page_id: parent.id, base_revision: store.getPage(parent.id)!.revision, operations: [{ type: 'insert', block: { type: 'paragraph', content: '不应写入' } }] },
+    ctx('改写父页面', { allowedTools, capabilityProfile: 'dialogue_notes' }),
+  );
+  assert.equal(editAttempt.receipt.status, 'error', 'existing page content edits remain blocked for dialogue_notes');
   assert.equal(BUILT_IN_AGENTS.find((agent) => agent.id === DEEP_CHAT_AGENT_ID)!.name, '自由聊天');
 });
 

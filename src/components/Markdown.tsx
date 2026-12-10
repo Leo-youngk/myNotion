@@ -700,6 +700,7 @@ export const StreamingMarkdown: React.FC<StreamingMarkdownProps> = memo(
             onOpenPage={onOpenPage}
             onInsert={onInsert}
             wrapped
+            animateEnter={presenting && i === blocks.length - 1}
             defaultCodeExpanded
             deferHighlight={presenting && i === blocks.length - 1}
           />
