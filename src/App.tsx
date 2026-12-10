@@ -1079,6 +1079,22 @@ export default function App() {
     }
   });
 
+  const handleMoveThreadToProject = useStableCallback(async (thread: ChatThread, projectId: string | null) => {
+    if ((thread.projectId ?? null) === projectId) return;
+    try {
+      await api.updateThread(thread.id, { projectId });
+      if (chatSession.threadId === thread.id) {
+        setChatSession((prev) => ({ ...prev, projectId }));
+        setActiveProjectId(projectId);
+      }
+      await handleWorkspaceMutated();
+      const name = projectId ? projects.find((project) => project.id === projectId)?.name : null;
+      notify(name ? `已移到「${name}」` : '已移出项目');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '移动对话失败');
+    }
+  });
+
   const handleDeleteThread = useStableCallback(async (threadId: string) => {
     try {
       await api.deleteThread(threadId);
@@ -1554,14 +1570,16 @@ export default function App() {
   };
 
   const showSidebarToggle = !isDesktop || !sidebarOpen;
+  // A project link that no longer resolves falls back to the chat, as before.
+  const chatStageActive = mainView === 'chat' || (mainView === 'project' && !activeProject);
+  const [chatStageVisited, setChatStageVisited] = useState(chatStageActive);
+  if (chatStageActive && !chatStageVisited) setChatStageVisited(true);
   const openSidebarHandler = () => {
     if (isDesktop) setSidebarOpen(true);
     else setMobileDrawerOpen(true);
   };
 
   const renderMainStage = () => {
-    const ActiveAiChatPanel = resolvedAiChatPanel ?? AiChatPanel;
-
     if (mainView === 'chats') {
       return (
         <ClaudeChatsListView
@@ -1572,6 +1590,8 @@ export default function App() {
           onRenameThread={handleRenameThread}
           onTogglePinThread={handleTogglePinThread}
           onDeleteThread={handleDeleteThread}
+          onMoveThreadToProject={handleMoveThreadToProject}
+          projects={projects}
           onStartNewChat={handleStartNewChatWithPrompt}
           onOpenSearch={handleOpenSearch}
         />
@@ -1639,6 +1659,11 @@ export default function App() {
       );
     }
 
+    return null;
+  };
+
+  const renderChatStage = () => {
+    const ActiveAiChatPanel = resolvedAiChatPanel ?? AiChatPanel;
     return (
       <Suspense fallback={screenFallback}>
         <ActiveAiChatPanel
@@ -1876,21 +1901,38 @@ export default function App() {
             {!(isDesktop && splitPageId && splitExpanded) && (
               <div className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden">
                 <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
-                  <ErrorBoundary
-                    key={`stage-${mainView}-${activeProjectId || ''}`}
-                    fallbackTitle="主视图出现异常"
-                    onReset={() => setMainView('chat')}
-                  >
-                    <motion.div
-                      key={mainView === 'project' ? `project:${activeProjectId || ''}` : mainView}
-                      initial={mainView === 'project' ? { opacity: 0, x: 16 } : { opacity: 0, y: 4 }}
-                      animate={{ opacity: 1, x: 0, y: 0 }}
-                      transition={NOTION_SPRINGS.tabSwitch}
-                      className="flex-1 min-h-0 flex flex-col overflow-hidden"
+                  {!chatStageActive && (
+                    <ErrorBoundary
+                      key={`stage-${mainView}-${activeProjectId || ''}`}
+                      fallbackTitle="主视图出现异常"
+                      onReset={() => setMainView('chat')}
                     >
-                      {renderMainStage()}
-                    </motion.div>
-                  </ErrorBoundary>
+                      <motion.div
+                        key={mainView === 'project' ? `project:${activeProjectId || ''}` : mainView}
+                        initial={mainView === 'project' ? { opacity: 0, x: 16 } : { opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, x: 0, y: 0 }}
+                        transition={NOTION_SPRINGS.tabSwitch}
+                        className="flex-1 min-h-0 flex flex-col overflow-hidden"
+                      >
+                        {renderMainStage()}
+                      </motion.div>
+                    </ErrorBoundary>
+                  )}
+                  {/* The chat stays mounted once opened: hidden (not unmounted) while another tab is shown, so a reply
+                      that is still streaming, the reading position and the draft are all there when you come back. */}
+                  {(chatStageActive || chatStageVisited) && (
+                    <div
+                      className="claude-stage-pane"
+                      data-pane="chat"
+                      data-active={chatStageActive ? '' : undefined}
+                      inert={!chatStageActive}
+                      aria-hidden={chatStageActive ? undefined : true}
+                    >
+                      <ErrorBoundary key="stage-chat" fallbackTitle="主视图出现异常" onReset={() => setMainView('chat')}>
+                        {renderChatStage()}
+                      </ErrorBoundary>
+                    </div>
+                  )}
                 </div>
 
                 {/* Mobile tab bar. The keyboard hides it in CSS (:root[data-keyboard-open]) in the same frame as the

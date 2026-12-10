@@ -29,6 +29,7 @@
 ## 导航
 
 - **N1** 只有 `App.tsx` 调用 `history.pushState / replaceState / back / go`。
+- 对话页打开过一次后常驻：切到笔记、项目等标签时只隐藏（`.claude-stage-pane` + `inert`），不卸载，所以正在输出的回答、阅读位置和草稿都保留。隐藏只用 `visibility` / `opacity`，不用 `transform`（会改变子元素的定位参照）。（旧问题：切换标签卸载对话面板，回来后重新加载、回到底部。）
 
 ## 输入框
 

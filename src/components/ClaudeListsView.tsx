@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   FolderInput,
+  FolderKanban,
   MoreHorizontal,
   PenLine,
   Pin,
@@ -15,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ChatThread, Page } from '../types/workspace';
+import type { ChatThread, Page, WorkspaceProject } from '../types/workspace';
 import { NOTION_SPRINGS } from '../lib/motion';
 import { usePersistedScroll } from '../lib/hooks';
 import { wouldCreateCycle } from '../lib/workspaceLogic';
@@ -49,6 +50,9 @@ interface ClaudeChatsListViewProps {
   onTogglePinThread?: (thread: ChatThread) => Promise<void> | void;
   onRenameThread?: (threadId: string, title: string) => Promise<void> | void;
   onDeleteThread?: (threadId: string) => Promise<void> | void;
+  /** Files a conversation under a project (or takes it out with `null`); it then follows that project's rules. */
+  onMoveThreadToProject?: (thread: ChatThread, projectId: string | null) => Promise<void> | void;
+  projects?: WorkspaceProject[];
   onOpenSearch: () => void;
 }
 
@@ -62,17 +66,20 @@ export function ClaudeChatsListView({
   onTogglePinThread,
   onRenameThread,
   onDeleteThread,
+  onMoveThreadToProject,
+  projects = [],
   onOpenSearch,
 }: ClaudeChatsListViewProps) {
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [quickPrompt, setQuickPrompt] = useState('');
   const [menuThread, setMenuThread] = useState<ChatThread | null>(null);
   const [confirmDeleteThread, setConfirmDeleteThread] = useState<ChatThread | null>(null);
+  const [movingThread, setMovingThread] = useState<ChatThread | null>(null);
   const [renamingThread, setRenamingThread] = useState<ChatThread | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [savingRename, setSavingRename] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const hasThreadActions = Boolean(onTogglePinThread || onRenameThread || onDeleteThread);
+  const hasThreadActions = Boolean(onTogglePinThread || onRenameThread || onDeleteThread || onMoveThreadToProject);
   const touch = useRef<{ timer: number; x: number; y: number } | null>(null);
   const longPressed = useRef(false);
   const cancelHold = () => {
@@ -310,6 +317,20 @@ export function ClaudeChatsListView({
                 <span>重命名对话</span>
               </button>
             )}
+            {onMoveThreadToProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuThread;
+                  setMenuThread(null);
+                  setMovingThread(target);
+                }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <FolderKanban className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>{menuThread.projectId ? '移到其他项目' : '移到项目'}</span>
+              </button>
+            )}
             {onDeleteThread && (
               <>
                 <div className="my-1 border-t border-[var(--border-hairline)]" />
@@ -326,6 +347,43 @@ export function ClaudeChatsListView({
                   <span>删除对话</span>
                 </button>
               </>
+            )}
+          </div>
+        )}
+      </ActionSheet>
+
+      {/* Filing a conversation under a project: it continues with that project's instructions and permissions. */}
+      <ActionSheet
+        open={Boolean(movingThread)}
+        title="移到项目"
+        subtitle="对话会按目标项目的指令和权限继续"
+        onClose={() => setMovingThread(null)}
+      >
+        {movingThread && onMoveThreadToProject && (
+          <div className="space-y-0.5 px-1 pb-1" data-move-thread-sheet="">
+            {movingThread.projectId && (
+              <button
+                type="button"
+                onClick={() => { const target = movingThread; setMovingThread(null); void onMoveThreadToProject(target, null); }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <X className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span>移出项目</span>
+              </button>
+            )}
+            {projects.filter((project) => project.id !== movingThread.projectId).map((project) => (
+              <button
+                key={project.id}
+                type="button"
+                onClick={() => { const target = movingThread; setMovingThread(null); void onMoveThreadToProject(target, project.id); }}
+                className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-[15px] hover:bg-[var(--surface-hover)]"
+              >
+                <FolderKanban className="w-[17px] h-[17px] text-[var(--text-secondary)]" />
+                <span className="truncate">{project.name}</span>
+              </button>
+            ))}
+            {projects.filter((project) => project.id !== movingThread.projectId).length === 0 && !movingThread.projectId && (
+              <p className="px-3 py-4 text-[14px] text-[var(--text-tertiary)]">还没有项目，可以在「项目」里创建</p>
             )}
           </div>
         )}

@@ -200,3 +200,33 @@ test('long pressing a thread row opens its menu once and the following click doe
     assert.deepEqual(opened, ['t0'], 'the next tap opens the thread normally');
   } finally { await view.close(); }
 });
+
+test('a conversation can be filed under a project from the list, and taken out again', async () => {
+  const { ClaudeChatsListView } = await import('../components/ClaudeListsView');
+  const moved: Array<[string, string | null]> = [];
+  const projects = [{ id: 'p1', name: '读书笔记' }, { id: 'p2', name: '周报' }] as never;
+  const props = (thread: ChatThread) => ({ threads: [thread], projects, onSelectThread: noop, onStartNewChat: noop, onOpenSearch: noop,
+    onMoveThreadToProject: (target: ChatThread, projectId: string | null) => { moved.push([target.id, projectId]); } });
+  const sheetButton = (text: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-modal=true] button')).find((b) => b.textContent?.trim() === text);
+  const pause = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  const view = await mount(React.createElement(ClaudeChatsListView, props(mkThread(0))));
+  try {
+    await act(async () => view.host.querySelector<HTMLButtonElement>('[aria-label="管理对话「对话 0」"]')!.click());
+    await pause();
+    await act(async () => sheetButton('移到项目')!.click());
+    await pause();
+    assert.equal(sheetButton('移出项目'), undefined, 'a conversation outside any project has nothing to take it out of');
+    await act(async () => sheetButton('读书笔记')!.click());
+    assert.deepEqual(moved, [['t0', 'p1']]);
+    await pause();
+    await view.rerender(React.createElement(ClaudeChatsListView, props({ ...mkThread(0), projectId: 'p1' })));
+    await act(async () => view.host.querySelector<HTMLButtonElement>('[aria-label="管理对话「对话 0」"]')!.click());
+    await pause();
+    await act(async () => sheetButton('移到其他项目')!.click());
+    await pause();
+    assert.equal(sheetButton('读书笔记'), undefined, 'the current project is not offered as a target');
+    assert.ok(sheetButton('周报'));
+    await act(async () => sheetButton('移出项目')!.click());
+    assert.deepEqual(moved, [['t0', 'p1'], ['t0', null]]);
+  } finally { await view.close(); }
+});
