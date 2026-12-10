@@ -675,7 +675,7 @@ export class AgentOrchestrator {
       } else if (!webSearchConfigured && searchDecision.need === 'needed') {
         // Only a turn that really needs the web mentions the missing key; everything else works as usual.
         snapshot.webSearchNotice = 'not_configured';
-        webPreNotes.push('[联网判断] 这个问题需要实时或外部资料，但联网搜索尚未配置，本轮无法检索。请说明可能不是最新信息，凭已有知识谨慎回答，不要编造来源、数据或链接；可以提示用户在「设置 › 联网搜索」接入搜索服务后自动启用。');
+        webPreNotes.push('[联网判断] 这个问题需要实时或外部资料，但联网搜索尚未配置，本轮无法检索。用一句话说明这次没能联网、信息可能不是最新，再凭已有知识谨慎回答，不要编造来源、数据或链接。界面会在回答下方提示用户接入搜索，回答里不用讲设置方法。');
       }
       const extraContextNotes = [...youtubeNotes, ...webPreNotes];
       const now = new Date();
